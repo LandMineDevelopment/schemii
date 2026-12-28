@@ -158,7 +158,7 @@ class AiService:
             self._check_delivery(current.binding)
         if not self._delivery_allowed(owner, chat_id, sources, current.binding):
             return {}
-        return result if self.repository.turns.active(current.admission) else {}
+        return result if self._stream_active(current.admission) else {}
 
     def _delivery_allowed(self, owner, chat_id, sources, binding, *, capture=None, grants=()):
         required = set(sources)
@@ -311,6 +311,18 @@ class AiService:
         operations = self.repository.list_operations(owner, chat_id) if needs_workspace else ()
         return historical_messages(messages, proposals, operations)
 
+    def _stream_active(self, attempt):
+        if not self.repository.turns.active(attempt):
+            return False
+        with self._transient_lock:
+            stream = self._streams.get((attempt.actor, attempt.chat, attempt.turn))
+            return stream is not None and stream.admission == attempt
+
+    def _pause_turn(self, owner, chat_id, turn_id):
+        # Retire local bytes before any node can resume this logical turn.
+        self._discard_stream((owner, chat_id, turn_id))
+        self.repository.pause_turn(owner, chat_id, turn_id)
+
     def _discard_stream(self, key: tuple[str, str, str], expected: TurnStream | None = None) -> None:
         with self._transient_lock:
             stream = self._streams.get(key)
@@ -368,9 +380,7 @@ class AiService:
                 p.turn_id == page.turn_id and (p.status == "executing" or p.id in observed)
                 for p in page.proposals
             )
-        responses = []
-        if page.messages is not None:
-            responses = self._response_candidates(owner, chat_id, page.messages)
+        responses = self._response_candidates(owner, chat_id, page.messages) if page.messages is not None else []
         stream_sources = set()
         stream_attempt = None
         if page.status == "working" and page.turn_status == "running" and page.turn_id:
@@ -386,7 +396,7 @@ class AiService:
         allowed = self._current_sources(owner, chat_id, evidence, page.proposals or ())
         if page.messages is not None:
             page.responses = [response for response, sources in responses if sources <= allowed]
-        if page.stream and (not stream_sources <= allowed or not self.repository.turns.active(stream_attempt)):
+        if page.stream and (not stream_sources <= allowed or not self._stream_active(stream_attempt)):
             page.stream = None
         if page.proposals is not None:
             page.proposals, page.operations = self._project_history(page.proposals, page.operations, allowed)
@@ -1138,10 +1148,7 @@ class AiService:
             pending = [self.repository.get_proposal(owner, chat_id, pid) for pid in state.get("pendingProposalIds", [])]
             if any(p.status in {"pending", "executing"} for p in pending):
                 return None
-            resumed = self.repository.resume_turn(owner, chat_id, proposal.turn_id)
-            if resumed:
-                self._discard_stream((owner, chat_id, proposal.turn_id))
-            return resumed
+            return self.repository.resume_turn(owner, chat_id, proposal.turn_id)
         return None
 
     def _read_tool_result(self, owner, chat_id, name, arguments, turn_id, *, expected=None, sources=None):

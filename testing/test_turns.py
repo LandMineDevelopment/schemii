@@ -178,9 +178,13 @@ class AssistantTurns(TestCase):
                 datetime(2099, 1, 1, tzinfo=timezone.utc),
             )
             repo.save_continuation(*identity, {"pendingProposalIds": []})
-            repo.pause_turn(*identity)
-            resumed = Context().run(ai.ready_continuation, "owner", chat.id)
+            self.assertTrue(repo.register_turn_runtime(*identity, chat.revision))
+            self.assertEqual(ai.stream("owner", chat.id)["text"], "old")
+            ai._pause_turn(*identity)
             self.assertNotIn(identity, ai._streams)
+            resumed = Context().run(ai.ready_continuation, "owner", chat.id)
+            self.assertFalse(ai._stream_active(turn.admission))
+            self.assertEqual(ai.stream("owner", chat.id), {})
             self.assertFalse(old.data)
             self.assertEqual(ai._stream_bytes, 0)
         with repo.turns.run(resumed.admission, repo.interrupt):
