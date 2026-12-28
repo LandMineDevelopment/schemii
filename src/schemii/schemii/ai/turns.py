@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from schemii.common.ai.turns import Attempt
+from schemii.common.metadata.maintenance import Page
 from .models import SchemiiStreamDelta, SchemiiTurn
 
 if TYPE_CHECKING:
@@ -86,6 +87,38 @@ def interrupted(cursor, key):
         """,
         (*args, key.turn),
     )
+
+
+def prune_chats(cursor, days, owner=None, workspace=None, *, chat_id=None, limit=None):
+    # Request-time quota reclamation is scoped to one authorized workspace or
+    # document. The scheduler does bounded deployment-wide housekeeping.
+    cursor.execute(
+        """
+        DELETE FROM schemii.ai_chats WHERE id IN (
+            SELECT id FROM schemii.ai_chats c
+             WHERE (status = 'deleted' OR
+                    (status <> 'working' AND updated_at < statement_timestamp() - %s * interval '1 day'))
+               AND (%s::text IS NULL OR owner_id = %s)
+               AND (%s::text IS NULL OR workspace_id = %s)
+               AND (%s::text IS NULL OR id = %s)
+               AND NOT EXISTS (SELECT FROM metadata.ai_attempts a
+                   WHERE a.product = 'schemii' AND a.actor = c.owner_id AND a.chat_id = c.id)
+             ORDER BY updated_at, id LIMIT %s FOR UPDATE OF c SKIP LOCKED
+        )
+        """,
+        (days, owner, owner, workspace, workspace, chat_id, chat_id, limit),
+    )
+    return cursor.rowcount
+
+
+def maintain_chats(cursor, turns, days):
+    if turns.permits is None:
+        raise RuntimeError("Shared retention requires an admitted assistant")
+    stale = turns.interrupted(cursor, "schemii")
+    for key in stale:
+        interrupted(cursor, key)
+    count = prune_chats(cursor, days, limit=64)
+    return Page(count + len(stale), count == 64 or len(stale) == 64)
 
 
 def recover_single(cursor):

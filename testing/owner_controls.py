@@ -14,6 +14,7 @@ from uuid import uuid4
 from bulk_cancellation import SLEEP, wait_for_sleep
 from owner_capacity import lanes
 from owner_permits import FixtureOwner, refused, provision, bind, verify_handle
+from owner_maintenance import hold_maintenance, independent, renewal, takeover
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.console import (
     ConsoleTransactionCommand,
@@ -314,7 +315,8 @@ def recover_during_renewal(state, member):
 
 
 def inspect_loss(state, claim, key, recovered):
-    state.console.recover()
+    if not recovered:
+        state.console.recover()
     workspace, tx, revision = claim
     actual = state.console.get_transaction(ACTOR, workspace, tx)
     assert actual.status == ("uncertain" if recovered else "open")
@@ -449,6 +451,8 @@ def exercise_controls(
         call(remote, verify_handle, key, second, None)
         call(issuer, bind, False)
     ws = call(issuer, create_workspace)
+    with stage("migration-renewal"):
+        call(issuer, renewal, ws.id)
     with stage("request-fetch"):
         key, request = call(issuer, start_blocked, False, ws, True)
         call(observer, blocked, False)
@@ -471,6 +475,10 @@ def exercise_controls(
         if observer != issuer:
             call(observer, recover_during_renewal, joined[issuer])
         call(observer, inspect_loss, claim, key, False)
+    with stage("independent-maintenance"):
+        call(issuer, hold_maintenance)
+        if observer != issuer:
+            call(observer, independent)
     with stage("replace-query-owner"):
         peers = owners.lose(issuer)
         members = owners.grow(count)
@@ -478,5 +486,6 @@ def exercise_controls(
         report.update(lost=issuer, replacements=[replacement], survivors=peers)
         call(replacement, enroll, contract, joined[issuer])
         call(replacement, start, profile)
+        call(replacement, takeover, joined[issuer])
         call(replacement, inspect_loss, claim, key, True)
         owners.call(members, finish)

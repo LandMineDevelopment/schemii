@@ -15,7 +15,7 @@ from pydantic import Field
 from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.turns import Attempt, TurnOwners, current_attempt
 from schemii.common.metadata.permits import PermitBusy
-from .turns import QueuedTurn, interrupted, recover_single
+from .turns import QueuedTurn, interrupted, maintain_chats, prune_chats, recover_single
 
 from .models import (
     AiCapabilities,
@@ -774,7 +774,7 @@ class PostgresAiRepository:
 
     def save_preferences(self, owner_id, chat_id, expected_settings_revision, expected_chat_revision, provider_id, model_id, capabilities, reasoning_effort=None):
         with self._transaction() as connection, connection.cursor() as cursor:
-            self._cleanup(cursor)
+            prune_chats(cursor, self._policy.chat_retention_days, owner_id, chat_id=chat_id)
             cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"ai-settings:{owner_id}",))
             cursor.execute("SELECT * FROM schemii.ai_settings WHERE owner_id=%s FOR UPDATE", (owner_id,))
             settings_row = cursor.fetchone()
@@ -824,7 +824,7 @@ class PostgresAiRepository:
     def create_chat(self, owner_id, workspace_id, title, provider_id, model_id, capabilities, reasoning_effort=None):
         chat_id=f"chat_{secrets.token_hex(16)}"
         with self._transaction() as connection, connection.cursor() as cursor:
-            self._cleanup(cursor)
+            prune_chats(cursor, self._policy.chat_retention_days, owner_id, workspace_id)
             cursor.execute(
                 "SELECT count(*) AS total FROM schemii.ai_chats WHERE owner_id=%s AND workspace_id=%s AND status<>'deleted'",
                 (owner_id, workspace_id),
@@ -1331,11 +1331,8 @@ class PostgresAiRepository:
                     self.interrupt(cursor,key)
                 return []
             sessions = recover_single(cursor)
-            self._cleanup(cursor)
+            prune_chats(cursor, self._policy.chat_retention_days)
             return sessions
 
-    def _cleanup(self, cursor):
-        cursor.execute(
-            "DELETE FROM schemii.ai_chats WHERE status='deleted' OR (status<>'working' AND updated_at < clock_timestamp() - (%s * interval '1 day'))",
-            (self._policy.chat_retention_days,),
-        )
+    def maintain(self, cursor):
+        return maintain_chats(cursor, self.turns, self._policy.chat_retention_days)

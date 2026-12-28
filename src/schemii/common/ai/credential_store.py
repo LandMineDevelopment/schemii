@@ -14,6 +14,7 @@ from schemii.common.ai.credential_lease import (
 )
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
+from schemii.common.metadata.maintenance import Page
 
 
 def _validate(owner: str, credential_id: str, provider_id: str | None = None) -> None:
@@ -232,6 +233,21 @@ class PostgresAiCredentialStore(_Encryption):
     def touch_activity(self, owner: str) -> None:
         with self._transaction() as cursor:
             self._owner_activity(cursor, owner, touch=True)
+
+    def maintain(self, cursor) -> Page:
+        """One account per transaction. Never steal a pending rotation."""
+        if not self._expiration_enabled:
+            return Page(0)
+        cursor.execute("""
+            SELECT owner_id FROM metadata.ai_credential_activity
+             WHERE NOT credentials_expired
+               AND last_active_at <= statement_timestamp() - %s * interval '1 day'
+             ORDER BY last_active_at, owner_id LIMIT 1 FOR UPDATE SKIP LOCKED
+        """, (self._inactivity_days,))
+        row = cursor.fetchone()
+        if row and self._owner_activity(cursor, row["owner_id"]):
+            return Page(1, more=True)
+        return Page(0)
 
     def expire_inactive(self) -> int:
         if not self._expiration_enabled:

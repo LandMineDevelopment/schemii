@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 from schemii.common.ai.turns import Attempt, TurnOwners, current_attempt
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.permits import PermitBusy
+from schemii.common.metadata.maintenance import Page
 from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.metadata.users import ensure_local_metadata_user
@@ -49,7 +50,7 @@ class ConversationStore:
         self.prune()
         with self.session(owner) as cursor:
             if cursor is not None:
-                cursor.execute("SELECT document - ARRAY['messages','activity','pending'] AS document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND (%s::text IS NULL OR subject_id=%s) ORDER BY updated_at DESC", (owner,self.product,subject,subject))
+                cursor.execute("SELECT document - ARRAY['messages','activity','pending'] AS document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND updated_at >= %s AND (%s::text IS NULL OR subject_id=%s) ORDER BY updated_at DESC", (owner,self.product,self._cutoff(),subject,subject))
                 return [row["document"] for row in cursor.fetchall()]
             return [deepcopy({k: val for k, val in value.items() if k not in {"messages", "activity", "pending"}})
                     for (actor, _), value in self.memory.items()
@@ -124,8 +125,8 @@ class ConversationStore:
             if cursor is None:
                 count = sum(actor == owner for actor, _ in self.memory)
             else:
-                cursor.execute("SELECT count(*) AS count FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s",
-                               (owner, self.product))
+                cursor.execute("SELECT count(*) AS count FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND (updated_at >= %s OR document->>'status'='working')",
+                               (owner, self.product, self._cutoff()))
                 count = cursor.fetchone()["count"]
             if count >= self.policy.maximum_chats_per_workspace:
                 raise ApiProblem(409,"ai_chat_limit",f"The configured conversation limit across your {self.product.title()} resources has been reached. Delete an old chat first.",
@@ -184,8 +185,35 @@ class ConversationStore:
             if cursor is None: del self.memory[owner,chat_id]
             else: cursor.execute("DELETE FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s", (owner,self.product,chat_id))
 
+    def maintain(self, cursor) -> Page:
+        if self.turns.permits is None:
+            raise RuntimeError("Shared retention requires an admitted product")
+        stale = self.turns.interrupted(cursor, self.product)
+        for item in stale:
+            self.interrupt(cursor, item)
+        cursor.execute("""
+            DELETE FROM metadata.ai_conversations WHERE id IN (
+                SELECT id FROM metadata.ai_conversations c
+                 WHERE product=%s AND document->>'status' IS DISTINCT FROM 'working'
+                   AND updated_at < statement_timestamp() - %s * interval '1 day'
+                   AND NOT EXISTS (SELECT FROM metadata.ai_attempts a
+                       WHERE a.product=c.product AND a.actor=c.owner_id AND a.chat_id=c.id)
+                 ORDER BY updated_at, id LIMIT 64 FOR UPDATE OF c SKIP LOCKED
+            )
+        """, (self.product, self.policy.chat_retention_days))
+        count = cursor.rowcount
+        return Page(count + len(stale), count == 64 or len(stale) == 64)
+
     def prune(self, recover=False):
         self.turns.settle_pending()
+        if self.turns.permits is not None:
+            # The fleet scheduler owns persisted expiry. Local refresh and
+            # requests must never delete another member's active chat.
+            if recover:
+                with self.factory() as connection, connection.cursor() as cursor:
+                    for item in self.turns.interrupted(cursor, self.product):
+                        self.interrupt(cursor, item)
+            return
         cutoff = self._cutoff()
         with self.lock:
             if self.factory is None:
@@ -196,12 +224,7 @@ class ConversationStore:
                 with self.factory() as connection, connection.cursor() as cursor:
                     cursor.execute("DELETE FROM metadata.ai_conversations WHERE product=%s AND updated_at < %s", (self.product,cutoff))
                     if recover:
-                        stale = self.turns.interrupted(cursor, self.product)
-                        cluster = self.turns.permits is not None
-                        for item in stale:
-                            self.interrupt(cursor, item)
-                        if cluster:
-                            return
+                        self.turns.interrupted(cursor, self.product)
                         cursor.execute("SELECT owner_id,document FROM metadata.ai_conversations WHERE product=%s AND document->>'status'='working' FOR UPDATE", (self.product,))
                         for row in cursor.fetchall():
                             value=row["document"]; self._recover(value); self._save(cursor,row["owner_id"],value)

@@ -22,7 +22,7 @@ from .receipts import (
     ConsoleConflictError, ConsoleExecutionRecord, ConsoleLimitReachedError,
     ConsoleNotFoundError, ConsoleRepositoryError as ConsoleRepositoryError,
     ConsoleResultGoneError, ConsoleStorageUnavailableError as ConsoleStorageUnavailableError,
-    ConsoleTarget, ConsoleTransactionRecord, StopReceipt,
+    ConsoleTarget, ConsoleTransactionRecord, StopReceipt, prune_receipts,
 )
 from .transaction_store import TransactionStore
 
@@ -820,29 +820,8 @@ class PostgresConsoleRepository(TransactionStore):
                     raise ConsoleConflictError("console_settings_changed", "Console preferences changed; reload them before saving")
 
     def prune_operational_receipts(self, before):
-        with self._transaction() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    DELETE FROM schemii.console_executions
-                    WHERE status NOT IN ('reserved', 'running')
-                      AND (runtime_id IS NULL OR delivery_finished_at IS NOT NULL OR owner_lost_at IS NOT NULL)
-                      AND updated_at < %s
-                    """,
-                    (before,),
-                )
-                cursor.execute(
-                    """
-                    DELETE FROM schemii.console_transactions AS transaction
-                    WHERE status NOT IN ('open', 'failed', 'uncertain')
-                      AND updated_at < %s
-                      AND NOT EXISTS (
-                          SELECT 1 FROM schemii.console_executions AS execution
-                          WHERE execution.transaction_id = transaction.id
-                      )
-                    """,
-                    (before,),
-                )
+        with self._transaction() as connection, connection.cursor() as cursor:
+            prune_receipts(cursor, before)
 
     def prune_history(self, limit):
         with self._transaction() as connection:
@@ -906,17 +885,17 @@ class PostgresConsoleRepository(TransactionStore):
                     INSERT INTO schemii.console_executions (
                         id, owner_id, workspace_id, console_id, workspace_revision,
                         connection_id, connection_revision, database_name, namespace,
-                        transaction_id, status, statements, page_size, created_at, updated_at, connection_owner_id,
+                        transaction_id, status, statements, page_size, connection_owner_id,
                         report_only, runtime_id
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                              %s, 'reserved', %s::jsonb, %s, %s, %s, %s, %s, %s)
+                              %s, 'reserved', %s::jsonb, %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
                         identifier, owner_id, workspace_id, console_id,
                         workspace_revision, target.connection_id,
                         target.connection_revision, target.database, target.namespace,
-                        transaction_id, json.dumps(statements), page_size, now, now, target.connection_owner_id or owner_id,
+                        transaction_id, json.dumps(statements), page_size, target.connection_owner_id or owner_id,
                         report_only, self._runtime_id,
                     ),
                 )

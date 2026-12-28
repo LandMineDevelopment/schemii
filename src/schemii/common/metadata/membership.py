@@ -131,7 +131,8 @@ class Membership:
                 ON CONFLICT (route_id) DO UPDATE SET
                     epoch = EXCLUDED.epoch, incarnation = EXCLUDED.incarnation,
                     service_id = EXCLUDED.service_id, roles = EXCLUDED.roles,
-                    state = 'joining', expires_at = EXCLUDED.expires_at
+                    state = 'joining', expires_at = EXCLUDED.expires_at,
+                    drain_started_at = NULL, retired_at = NULL
                 WHERE current_member.state = 'retired'
                    OR current_member.expires_at <= clock_timestamp()
                 RETURNING incarnation
@@ -179,10 +180,14 @@ class Membership:
                 """
                 UPDATE metadata.app_members
                    SET state = COALESCE(%s, state),
+                       drain_started_at = CASE WHEN %s = 'draining'
+                           THEN statement_timestamp() ELSE drain_started_at END,
+                       retired_at = CASE WHEN %s = 'retired'
+                           THEN statement_timestamp() ELSE retired_at END,
                        expires_at = clock_timestamp() + make_interval(secs => %s)
                  WHERE route_id = %s AND expires_at > clock_timestamp()
                 """,
-                (target, LEASE_SECONDS, ref.route_id),
+                (target, target, target, LEASE_SECONDS, ref.route_id),
             )
             if cursor.rowcount != 1:
                 raise MembershipLost("Member lease expired")
