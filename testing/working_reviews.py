@@ -269,12 +269,12 @@ def checkpoint(factory, plan, outcome, approval):
 def overlapping_save(editor, before, saved):
     from schemii.schemii.working_claims import WorkingClaim
 
-    admitted, release = Event(), Event()
+    ready, release = Event(), Event()
     reserve = WorkingClaim.reserve
 
-    def pause(*args):
-        nonce = reserve(*args)  # The real transaction committed and returned its connection.
-        admitted.set()
+    def pause(*args, **kwargs):
+        nonce = reserve(*args, **kwargs)  # The real transaction committed and returned its connection.
+        ready.set()
         assert release.wait(5)
         return nonce
 
@@ -283,7 +283,11 @@ def overlapping_save(editor, before, saved):
         try:
             with patch.object(WorkingClaim, "reserve", pause):
                 writer = pool.submit(editor.save, saved, "committed")
-                assert admitted.wait(5)
+                writer.add_done_callback(lambda _: ready.set())
+                assert ready.wait(5)
+                if writer.done():
+                    writer.result()
+                    raise AssertionError("writer completed before the reservation barrier")
             editor.save(saved, "uncertain")
             editor.save(other, "busy")
             assert not writer.done()
