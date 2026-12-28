@@ -13,7 +13,6 @@ test("view outputs highlight complete expressions across line breaks and quoted 
 });
 
 test("a late Stop explains released pages without hiding available rows or unrelated failures", async () => {
-  const replay = { code: "console_result_replay_required" };
   const page = { columns: [{ name: "id" }], rows: [[1]] };
   const errors = [];
   let current;
@@ -27,12 +26,18 @@ test("a late Stop explains released pages without hiding available rows or unrel
     await paging.first(current);
     return current;
   }
-  assert.equal((await read(Promise.resolve(true), replay)).resultSet.cancellation.code, "console_result_released");
+  for (const code of ["console_result_replay_required", "console_result_gone"]) {
+    const failure = { code };
+    const stopped = await read(Promise.resolve(true), failure);
+    assert.equal(stopped.resultSet.cancellation?.code, "console_result_released", code);
+    assert.deepEqual(errors, []);
+    await read(undefined, failure);
+    await read(Promise.resolve(false), failure);
+    assert.deepEqual(errors.splice(0), [failure, failure]);
+  }
   assert.equal((await read(Promise.resolve(true))).page, page);
   assert.deepEqual(errors, []);
-  await read(undefined, replay);
-  await read(Promise.resolve(false), replay);
   const denied = { code: "denied" };
   await read(Promise.resolve(true), denied);
-  assert.deepEqual(errors, [replay, replay, denied]);
+  assert.deepEqual(errors, [denied]);
 });

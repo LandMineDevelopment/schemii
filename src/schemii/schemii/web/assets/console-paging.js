@@ -1,6 +1,10 @@
 import { installAutoPageLoader } from "#common/data-grid.js";
 import { parseQueryPlan } from "#common/query-plan.js";
 
+export function cursorUnavailable(error) {
+  return error.code === "console_result_gone" || error.code === "console_result_replay_required";
+}
+
 export function pageErrorPhase(error) {
   if (error.code === "postgres_console_cancelled") return "cancelled";
   if (error.code === "console_result_released") return "released";
@@ -17,7 +21,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
   async function pageFailed(tab, error) {
     // A late Stop can release a completed read. Keep available pages and only
     // attribute a missing cursor to Stop after this execution's acknowledgement.
-    if (error.code === "console_result_replay_required" && await tab.info?.stopped) {
+    if (cursorUnavailable(error) && await tab.info?.stopped) {
       error = { code: "console_result_released", message: "The query finished before Stop released its results." };
     }
     if (pageErrorPhase(error) !== "failed") {

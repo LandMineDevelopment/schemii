@@ -2,6 +2,7 @@ import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
 import { appendDataGridRows, createDataGrid } from "#common/data-grid.js";
 import { createIconButton } from "./ui.js";
+import { cursorUnavailable } from "./console-paging.js";
 
 export function statePanel(mark, title, message, { error = false } = {}) {
   return element("div", { className: `sql-results-state${error ? " error" : ""}` }, [
@@ -10,8 +11,7 @@ export function statePanel(mark, title, message, { error = false } = {}) {
 }
 
 function resultUnavailable(error) {
-  return [404, 410].includes(error.status)
-    || ["console_result_gone", "console_result_replay_required", "console_execution_not_found"].includes(error.code);
+  return cursorUnavailable(error) || [404, 410].includes(error.status) || error.code === "console_execution_not_found";
 }
 
 function progressText({ page, summary, loadingMore }) {
