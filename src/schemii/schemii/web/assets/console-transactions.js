@@ -1,37 +1,139 @@
 import { element } from "#common/dom.js";
 import { requestJson } from "#common/http.js";
 import { confirmAction } from "#common/confirmation.js";
+import { createIconButton, createIconElement } from "./ui.js";
 import { formatElapsed } from "#common/elapsed-time.js";
 
 const isOpen = session => ["intrans", "inerror"].includes(session.transactionStatus) || (session.status === "running" && Boolean(session.transactionStartedAt));
 
+export function createTransactionBar({ transactionBar, transactionStatus, commitButton, rollbackButton, onChange, onBegin }) {
+  const beginButton = createIconButton({ icon: "begin", label: "Begin", tooltip: "Begin transaction", className: "compact" });
+  const autoCommit = element("input", { type: "checkbox", attrs: { "aria-label": "Auto-commit" } });
+  const commitTiming = element("select", { attrs: { "aria-label": "Auto-commit timing" } }, [
+    element("option", { text: "Each statement", attrs: { value: "each_statement" } }),
+    element("option", { text: "Whole run", attrs: { value: "whole_run" } }),
+  ]);
+  const commitChoice = element("div", { className: "sql-commit-choice" }, [element("label", {}, [autoCommit, "Auto-commit"]), commitTiming]);
+  transactionBar?.querySelector(".sql-transaction-controls")?.append(commitChoice, beginButton, rollbackButton, commitButton);
+  autoCommit.onchange = commitTiming.onchange = onChange;
+  beginButton.onclick = onBegin;
+  const selectedCommitMode = () => autoCommit.checked ? commitTiming.value : "manual";
+
+  function render({ transaction, isWrite, busy, open, uncertain }) {
+    if (transactionBar) {
+      transactionBar.hidden = !isWrite;
+      transactionBar.dataset.state = transaction?.transactionStatus || "idle";
+    }
+
+    commitButton.hidden = !isWrite;
+    rollbackButton.hidden = !isWrite;
+    beginButton.hidden = !isWrite;
+    commitButton.disabled = busy || uncertain || !open || transaction?.transactionStatus === "inerror";
+    rollbackButton.disabled = busy || uncertain || !open;
+    beginButton.disabled = busy || open || uncertain;
+    autoCommit.disabled = busy || open || uncertain;
+    commitTiming.disabled = busy || open || uncertain || !autoCommit.checked;
+    if (!isWrite) transactionStatus.textContent = "Read-only · database changes are not permitted";
+    else if (transaction?.status === "running" && transaction.transactionStartedAt) {
+      transactionStatus.textContent = "Transaction open · statement running";
+    } else if (transaction?.transactionStatus === "inerror") {
+      transactionStatus.textContent = "Transaction aborted · use ROLLBACK or ROLLBACK TO SAVEPOINT";
+    } else if (transaction?.transactionStatus === "intrans") {
+      transactionStatus.textContent = "Transaction open · changes uncommitted";
+    } else if (uncertain) {
+      transactionStatus.textContent = "Session status unconfirmed · check the session before continuing";
+    } else transactionStatus.textContent = autoCommit.checked
+      ? `No transaction open · auto-commit ${commitTiming.value === "whole_run" ? "after the whole run" : "after each statement"}`
+      : "No transaction open · next Run starts a transaction";
+    transactionStatus.dataset.compact = transaction?.transactionStatus === "inerror" ? "Aborted"
+      : transaction?.status === "running" ? "Running" : open ? "Uncommitted"
+      : transaction?.transactionStatus === "unknown" ? "Unknown" : "Idle";
+    transactionStatus.title = `${transactionStatus.textContent}${transaction?.idleTimeoutSeconds ? ` · Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back.` : ""}`;
+  }
+  return { render, selectedCommitMode };
+}
+
+export function createTransactionControl({ api, workspace, sessionId, onChange }) {
+  const button = createIconButton({ icon: "transactions", label: "Open transactions", className: "compact" });
+  const badge = element("span", { className: "sql-transaction-count", hidden: true, attrs: { "aria-hidden": "true" } });
+  button.append(badge);
+  let request = 0;
+  function display(count) {
+    const text = count === null ? "?" : count ? String(count) : "";
+    badge.textContent = text;
+    badge.hidden = !text;
+    button.dataset.uiTooltip = text ? `Open transactions (${text})` : "Open transactions";
+    button.setAttribute("aria-label", button.dataset.uiTooltip);
+    button.classList.toggle("has-open-transactions", count > 0);
+  }
+  async function refresh() {
+    const pending = ++request, id = workspace()?.id;
+    if (!id || !api.listRawSessions) return display(0);
+    try {
+      const result = await api.listRawSessions(id);
+      if (request === pending && workspace()?.id === id) display(result.sessions.filter(isOpen).length);
+    } catch {
+      if (request === pending && workspace()?.id === id) display(null);
+    }
+  }
+  button.onclick = () => {
+    const id = workspace()?.id;
+    if (!id) return;
+    return openConsoleTransactions({
+      workspaceId: id, currentSessionId: sessionId(), onChange,
+      onCount(count) {
+        if (workspace()?.id !== id) return;
+        ++request;
+        display(count);
+      },
+    });
+  };
+  return { button, refresh };
+}
+
+function transactionButton(label, icon) {
+  const button = element("button", { type: "button", className: "ui-button", text: label });
+  const glyph = createIconElement(icon);
+  glyph.classList.add("ui-leading-icon");
+  button.prepend(glyph);
+  return button;
+}
+
+const eligible = (session, action) => session.status === "open" &&
+  (session.transactionStatus === "intrans" || (session.transactionStatus === "inerror" && action === "ROLLBACK"));
+
 /** Transaction controls act on a reviewed session revision, never on row guesses. */
-export function openConsoleTransactions({ workspaceId, currentSessionId, onChange = () => {} }) {
+export function openConsoleTransactions({ workspaceId, currentSessionId, onChange = () => {}, onCount = () => {} }) {
   const base = `/api/v1/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions`;
   const previousFocus = document.activeElement;
   const dialog = element("dialog", { className: "ui-dialog console-transactions-dialog", attrs: { "aria-label": "Open transactions" } });
   const list = element("div", { className: "console-transactions-list" });
-  const status = element("p", { attrs: { role: "status" } });
+  const status = element("p", { text: "Loading transactions…", attrs: { role: "status" } });
+  const connectionError = element("p", { attrs: { role: "alert" } });
   const error = element("p", { attrs: { role: "alert" } });
   const close = element("button", { type: "button", className: "ui-button", text: "Close" });
   const refresh = element("button", { type: "button", className: "ui-button", text: "Refresh" });
-  const commitAll = element("button", { type: "button", className: "ui-button", text: "Commit all" });
-  const rollbackAll = element("button", { type: "button", className: "ui-button", text: "Roll back all" });
+  const commitAll = transactionButton("Commit all", "check");
+  const rollbackAll = transactionButton("Roll back all", "undo");
   dialog.append(element("header", { className: "ui-dialog__head" }, [element("h2", { text: "Open transactions" })]),
     element("div", { className: "console-transactions-body" }, [
       element("p", { text: "Your console transactions in this workspace, including other tabs. Each transaction commits or rolls back as a whole." }),
-      status, list, error,
-    ]), element("footer", { className: "ui-dialog__actions" }, [commitAll, rollbackAll, refresh, close]));
+      status, connectionError, list, error,
+    ]), element("footer", { className: "ui-dialog__actions" }, [
+      element("div", {}, [rollbackAll, commitAll]), element("div", {}, [refresh, close]),
+    ]));
   let sessions = [], busy = false, disposed = false, timer, requestGeneration = 0, renderKey = null;
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   function controls() {
-    commitAll.disabled = busy || !sessions.length || sessions.some(item => item.status === "running" || item.transactionStatus === "inerror");
-    rollbackAll.disabled = busy || !sessions.length || sessions.some(item => item.status === "running");
-    refresh.disabled = busy; close.disabled = busy;
+    const focused = document.activeElement;
+    commitAll.disabled = busy || !sessions.length || !sessions.every(item => eligible(item, "COMMIT"));
+    rollbackAll.disabled = busy || !sessions.length || !sessions.every(item => eligible(item, "ROLLBACK"));
+    refresh.disabled = close.disabled = busy;
+    if (!busy && (focused === commitAll || focused === rollbackAll) && focused.disabled) refresh.focus();
   }
   async function runAction(action, selected) {
-    if (busy) return;
+    if (disposed || busy || !selected.length || !selected.every(item => sessions.includes(item) && eligible(item, action))) return;
     busy = true; clearTimeout(timer); controls();
     try {
       await confirmAction({ title: selected.length > 1 ? `${action === "COMMIT" ? "Commit" : "Roll back"} all transactions?` : `${action === "COMMIT" ? "Commit" : "Roll back"} transaction?`,
@@ -56,12 +158,20 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
           await onChange();
           error.textContent = failures.join("\n");
         } });
-    } finally { busy = false; renderKey = null; await load(); }
+    } finally {
+      busy = false;
+      sessions = [];
+      renderKey = null;
+      list.replaceChildren();
+      controls();
+      refresh.focus();
+      await load();
+    }
   }
-  function render() {
+  function render(key) {
     status.textContent = sessions.length ? `${sessions.length} open transaction${sessions.length === 1 ? "" : "s"}` : "No open transactions.";
-    const key = JSON.stringify(sessions.map(session => [session.id, session.revision, session.status, session.transactionStatus, session.expiresAt]));
     if (key !== renderKey) {
+      if (list.contains(document.activeElement)) refresh.focus();
       renderKey = key; list.replaceChildren();
       for (const session of sessions) {
         const article = element("article", { dataset: { sessionId: session.id } });
@@ -75,13 +185,13 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
         for (const statement of statements) sql.append(element("pre", { text: typeof statement === "string" ? statement : statement.sql }));
         if (!statements.length) sql.append(element("p", { text: "No statement history available." }));
         if (session.pendingStatementsTruncated) sql.append(element("p", { text: "Earlier statement history was omitted to keep this view bounded." }));
-        const commit = element("button", { type: "button", className: "ui-button", text: "Commit" });
-        const rollback = element("button", { type: "button", className: "ui-button", text: "Roll back" });
-        commit.disabled = session.status === "running" || session.transactionStatus === "inerror";
-        rollback.disabled = session.status === "running";
+        const commit = transactionButton("Commit", "check");
+        const rollback = transactionButton("Roll back", "undo");
+        commit.disabled = !eligible(session, "COMMIT");
+        rollback.disabled = !eligible(session, "ROLLBACK");
         commit.onclick = () => void runAction("COMMIT", [session]);
         rollback.onclick = () => void runAction("ROLLBACK", [session]);
-        article.append(title, state, age, expiry, sql, element("div", { className: "query-plan-actions" }, [commit, rollback]));
+        article.append(title, state, age, expiry, sql, element("div", { className: "query-plan-actions" }, [rollback, commit]));
         list.append(article);
       }
     }
@@ -103,16 +213,31 @@ export function openConsoleTransactions({ workspaceId, currentSessionId, onChang
     try {
       const result = await requestJson(base);
       if (disposed || busy || generation !== requestGeneration) return;
-      sessions = result.sessions.filter(isOpen); render();
-    } catch (failure) { if (!disposed) error.textContent = `${failure.message} Use Refresh to reconnect.`; }
-    finally { if (!disposed && !busy && generation === requestGeneration) timer = setTimeout(load, 1500); }
+      connectionError.textContent = "";
+      const next = result.sessions.filter(isOpen);
+      const key = JSON.stringify(next.map(session => [session.id, session.revision, session.status, session.transactionStatus, session.expiresAt]));
+      if (key !== renderKey) sessions = next;
+      onCount(next.length);
+      render(key);
+    } catch (failure) {
+      if (disposed || busy || generation !== requestGeneration) return;
+      sessions = [];
+      renderKey = null;
+      if (list.contains(document.activeElement)) refresh.focus();
+      list.replaceChildren();
+      status.textContent = "Transaction list unavailable.";
+      connectionError.textContent = `${failure.message} Use Refresh to reconnect.`;
+      onCount(null);
+      controls();
+    } finally { if (!disposed && !busy && generation === requestGeneration) timer = setTimeout(load, 1500); }
   }
   commitAll.onclick = () => void runAction("COMMIT", [...sessions]);
   rollbackAll.onclick = () => void runAction("ROLLBACK", [...sessions]);
-  refresh.onclick = () => { error.textContent = ""; void load(); };
+  refresh.onclick = load;
   close.onclick = () => dialog.close();
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   dialog.addEventListener("close", () => { disposed = true; clearTimeout(timer); dialog.remove(); if (previousFocus?.isConnected) previousFocus.focus(); resolveClosed(); }, { once: true });
-  document.body.append(dialog); dialog.showModal(); void load();
+  controls();
+  document.body.append(dialog); dialog.showModal(); refresh.focus(); void load();
   return closed;
 }

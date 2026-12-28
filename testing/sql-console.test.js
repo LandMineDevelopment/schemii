@@ -5,6 +5,8 @@ import { setImmediate as settle } from "node:timers/promises";
 import { ApiError } from "#common/http.js";
 import { createSqlConsole } from "../src/schemii/schemii/web/assets/sql-console.js";
 import { createResultPreferences } from "../src/schemii/schemii/web/assets/console-preferences.js";
+import { copyDirection } from "../src/schemii/schemii/web/assets/sql-statements.js";
+import { openConsoleTransactions } from "../src/schemii/schemii/web/assets/console-transactions.js";
 import { openConsoleCopy } from "../src/schemii/schemii/web/assets/console-copy.js";
 
 // Exercise the actual click, input, submit and stream handlers without an app instance.
@@ -12,12 +14,16 @@ class Control extends EventTarget {
   children = [];
   style = {};
   dataset = {};
-  classList = { add() {} };
+  classList = { add() {}, toggle() {} };
   value = "";
   textContent = "";
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
-  before() {}
+  prepend(...nodes) { this.children.unshift(...nodes); }
+  before(node) { this.previous = node; }
+  closest() { return null; }
+  contains(node) { return !!this.find(child => child === node); }
+  querySelectorAll() { return []; }
   remove() { this.isConnected = false; }
   focus() { document.activeElement = this; }
   select() {}
@@ -46,7 +52,7 @@ function controls(t) {
   const body = new Control();
   install(t, "Node", Control);
   install(t, "document", {
-    body, createElement: tag => Object.assign(new Control(), { tag, content: {} }),
+    body, createElement: tag => Object.assign(new Control(), { tag, content: { firstElementChild: new Control() } }),
     createTextNode: text => Object.assign(new Control(), { textContent: text }),
     createDocumentFragment: () => new Control(),
   });
@@ -54,8 +60,11 @@ function controls(t) {
   return body;
 }
 
-function library(t, api) {
+function library(t, api, optionsOverride = {}) {
   const body = controls(t);
+  const bulk = new Control();
+  document.getElementById = id => id === "bulk-jobs-tool" ? bulk : null;
+  install(t, "addEventListener", () => {});
   const workspace = { id: "work", database: "example", namespace: "main", connectionId: "db" };
   const saved = { id: "copy", name: "Draft only", sql: "SELECT 1", revision: 7 };
   const filter = new Control(), nameError = new Control(), notices = [];
@@ -66,7 +75,7 @@ function library(t, api) {
     editorStatus: new Control(), results: new Control(), queryTabs: new Control(),
     queryDrawer: new Control(), queryDrawerClose: new Control(), queryDrawerToggle: new Control(),
     savedQueries: new Control(), queryHistory: new Control(), saveQueryButton: new Control(),
-    saveDialog: new Control(), saveForm: new Control(), saveName: new Control(),
+    saveDialog: new Control(), saveForm: new Control(), saveName: new Control(), ...optionsOverride,
   };
   options.queryDrawer.querySelector = () => filter;
   options.saveForm.querySelector = () => nameError;
@@ -74,7 +83,7 @@ function library(t, api) {
   editor.syncWorkspace(workspace);
   editor.setDraft(saved.sql);
   const remove = () => options.savedQueries.find(node => node.dataset.uiIcon === "delete");
-  return { ...options, nameError, notices, workspace, editor, remove, modal: () => body.children.at(-1) };
+  return { ...options, bulk, nameError, notices, workspace, editor, remove, modal: () => body.children.at(-1) };
 }
 
 test("saved query review names the copy, allows cancellation and keeps the trigger behind the modal until deletion", async t => {
@@ -232,6 +241,7 @@ test("Stop after a partial write interrupts before cancel returns, keeps failure
   for (const succeeded of [true, false]) {
     const transfer = ui.download.onclick();
     await settle();
+    assert.equal(document.activeElement, ui.stop);
     const stopping = ui.stop.onclick();
     assert.equal(signal.aborted, true);
     await settle();
@@ -243,6 +253,7 @@ test("Stop after a partial write interrupts before cancel returns, keeps failure
     assert.deepEqual(calls.splice(0), ["session"]);
     assert.equal(ui.download.disabled, false);
     assert.match(ui.status.textContent, /interrupted/);
+    assert.equal(document.activeElement.textContent, "Close");
     assert.deepEqual(ui.errors.map(error => error.message), succeeded ? [] : ["Cancel failed"]);
     if (!succeeded) assert.match(ui.error.textContent, /Cancel failed/);
   }
@@ -278,4 +289,150 @@ test("a missing ticket or unexpected transport failure aborts the file and surfa
   assert.deepEqual(ui.events, ["aborted", "aborted"]);
   assert.equal(ui.errors[1], fault);
   assert.equal(ui.error.textContent, fault.message);
+});
+
+test("COPY direction ignores comments, quoted names, values and nested SELECTs", () => {
+  assert.equal(copyDirection('/* TO STDOUT */ COPY "TO STDOUT" (id) FROM /* help */ stdin WITH CSV'), "upload");
+  assert.equal(copyDirection("copy (select 'FROM STDIN', $$to stdout$$ from x) to stdout with csv; -- trailing comment"), "download");
+  assert.equal(copyDirection("COPY demo FROM '/tmp/data'"), null);
+  assert.equal(copyDirection("COPY a FROM STDIN; COPY b TO STDOUT"), null);
+  assert.equal(copyDirection("SELECT 'COPY demo FROM STDIN'"), null);
+});
+
+test("transactions require a fresh eligible list, recover automatically and retain dialog focus", async t => {
+  const body = controls(t);
+  const counts = [];
+  let answer, poll;
+  const schedule = globalThis.setTimeout;
+  install(t, "setTimeout", (callback, delay, ...args) => {
+    if (delay !== 1500) return schedule(callback, delay, ...args);
+    poll = callback;
+  });
+  install(t, "fetch", async () => new Promise(resolve => { answer = resolve; }));
+  const completion = openConsoleTransactions({ workspaceId: "work", onCount: count => counts.push(count) });
+  const lookup = label => body.find(node => node.textContent === label);
+  const commit = lookup("Commit all"), rollback = lookup("Roll back all"), refresh = lookup("Refresh");
+  assert.ok(commit.disabled && rollback.disabled);
+  commit.onclick();
+  assert.equal(body.children.length, 1);
+  answer(Response.json({ error: { message: "Unavailable" } }, { status: 503 }));
+  await settle();
+  assert.match(body.find(node => node.role === "alert").textContent, /reconnect/);
+  assert.ok(commit.disabled && rollback.disabled);
+  rollback.onclick();
+  assert.equal(body.children.length, 1);
+  async function respond(sessions) {
+    const loaded = poll();
+    answer(Response.json({ sessions }));
+    await loaded;
+  }
+  const pending = { ...session, transactionStatus: "intrans", revision: 1 };
+  await respond([pending]);
+  assert.equal(body.find(node => node.role === "alert").textContent, "");
+  assert.ok(!commit.disabled && !rollback.disabled);
+  commit.focus();
+  await respond([{ ...pending, transactionStatus: "inerror" }]);
+  assert.ok(commit.disabled && !rollback.disabled);
+  assert.equal(document.activeElement, refresh);
+  await respond([]);
+  assert.ok(commit.disabled && rollback.disabled);
+  assert.deepEqual(counts, [null, 1, 1, 0]);
+  lookup("Close").onclick();
+  await completion;
+});
+
+function writeConsole(t, api, confirm = null) {
+  const ui = library(t, {
+    getConsoleSettings: async () => ({ revision: 1 }), createRawSession: async () => session,
+    explainConsoleQuery: assert.fail, ...api,
+  }, {
+    confirm, writeModeToggleButton: new Control(), transactionStatus: new Control(), commitButton: new Control(),
+    rollbackButton: new Control(), resultTabs: new Control(), runAllButton: new Control(),
+  });
+  assert.equal(ui.bulk.disabled, true);
+  ui.writeModeToggleButton.emit("click");
+  return { ...ui, copy: ui.draft.previous.find(node => node.dataset.uiIcon === "copy-file") };
+}
+
+test("Write opens existing bulk job management without starting a batch", async t => {
+  const requests = [];
+  const ui = writeConsole(t);
+  install(t, "fetch", async (url, options) => {
+    requests.push([options.method, url]);
+    return Response.json({ jobs: [] });
+  });
+  assert.equal(ui.bulk.disabled, false);
+  ui.bulk.onclick();
+  const dialog = ui.modal();
+  t.after(() => dialog.close());
+  await settle();
+  assert.equal(dialog["aria-label"], "Bulk jobs");
+  assert.equal(dialog.find(node => node.tag === "textarea").value, "SELECT 1");
+  assert.deepEqual(requests, [["GET", "/api/v1/schemii/workspaces/work/console/bulk-jobs"]]);
+});
+
+test("COPY upload preserves its receipt, returns focus and updates the badge through rollback and switch", async t => {
+  let current = session, review;
+  const ui = writeConsole(t, {
+    listRawSessions: async () => ({ sessions: [current] }),
+    closeRawSession: async () => { current = session; },
+  }, value => { review = value; });
+  install(t, "fetch", async url => {
+    if (url.endsWith("uploads")) return Response.json({ id: "upload" });
+    if (url.endsWith("uploads/upload")) {
+      current = { ...session, transactionStatus: "intrans" };
+      return Response.json({ command: "COPY 2", transactionStatus: "intrans", status: "succeeded" });
+    }
+    return Response.json(current);
+  });
+  ui.editor.setDraft("COPY demo FROM STDIN");
+  const closed = ui.copy.onclick();
+  await settle();
+  const dialog = ui.modal();
+  const file = dialog.find(node => node.type === "file");
+  const upload = dialog.find(node => node.textContent.startsWith("Upload"));
+  assert.ok(dialog.find(node => node.textContent.startsWith("Download")).hidden);
+  await upload.onclick();
+  assert.equal(document.activeElement, file);
+  file.files = [new Blob(["a\nb\n"])];
+  file.emit("change");
+  assert.equal(dialog.find(node => node.role === "alert").textContent, "");
+  await upload.onclick();
+  assert.equal(document.activeElement.textContent, "Close");
+  dialog.close();
+  await closed;
+  await settle();
+  const badge = ui.draft.previous.find(node => node.className === "sql-transaction-count");
+  assert.equal(badge.textContent, "1");
+  assert.equal(document.activeElement, ui.copy);
+  assert.ok(ui.results.find(node => node.textContent === "COPY 2"));
+  ui.writeModeToggleButton.emit("click");
+  await review.callback();
+  await settle();
+  assert.equal(badge.hidden, true);
+});
+
+test("an unresolved COPY state exposes a session check that never executes the draft", async t => {
+  let checks = 0;
+  const ui = writeConsole(t, { getRawSession: async () => { checks++; return session; }, runRawSql: assert.fail });
+  install(t, "fetch", async url => {
+    if (url.endsWith("download")) return new Response("data", { headers });
+    if (url.endsWith("status")) return Response.json({ status: "succeeded", id: "transfer" });
+    return Response.json({ ...session, status: "running" });
+  });
+  install(t, "showSaveFilePicker", async () => ({ createWritable: () => new WritableStream() }));
+  ui.editor.setDraft("COPY demo TO STDOUT");
+  const closed = ui.copy.onclick();
+  await settle();
+  const dialog = ui.modal();
+  assert.ok(dialog.find(node => node.textContent.startsWith("Upload")).hidden);
+  await dialog.find(node => node.textContent.startsWith("Download")).onclick();
+  dialog.close();
+  await closed;
+  assert.equal(ui.runButton["aria-label"], "Check session");
+  assert.equal(ui.runAllButton.hidden, true);
+  assert.equal(document.activeElement, ui.draft);
+  await ui.editor.run();
+  assert.equal(checks, 1);
+  assert.equal(ui.runButton["aria-label"], "Run current statement");
 });

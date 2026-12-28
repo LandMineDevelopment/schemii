@@ -12,9 +12,10 @@ import { ApiError } from "#common/http.js";
 import { element, replace } from "#common/dom.js";
 import { formatDataCell } from "#common/data-grid.js";
 import { createStatementIndex, sqlForRun } from "./sql-statements.js";
-import { createIconButton } from "./ui.js";
-import { canStartCopy, openConsoleCopy, sessionSettled } from "./console-copy.js";
-import { openConsoleTransactions } from "./console-transactions.js";
+import { createIconButton, createIconElement } from "./ui.js";
+import { canStartCopy, copyUploadTab, openConsoleCopy, sessionSettled } from "./console-copy.js";
+import { openBulkJobs } from "./bulk-jobs.js";
+import { createTransactionBar, createTransactionControl } from "./console-transactions.js";
 
 const TERMINAL_EXECUTION_STATUSES = new Set(["succeeded", "failed", "cancelled", "uncertain", "partial_committed"]);
 
@@ -238,43 +239,26 @@ export function createSqlConsole({
   const explainButton = createIconButton({ icon: "explain", label: "Explain", tooltip: "Explain query plan", className: "compact" });
   const analyzeButton = createIconButton({ icon: "analyze", label: "Run & Analyze", tooltip: "Run and analyze query plan", className: "compact" });
   const planActions = element("div", { className: "query-plan-actions" }, [explainButton, analyzeButton]);
-  const transactionCount = element("span", { className: "sql-transaction-count", hidden: true, attrs: { "aria-hidden": "true" } });
-  const transactionsButton = createIconButton({ icon: "transactions", label: "Open transactions", className: "compact" });
-  transactionsButton.append(transactionCount);
-  if (supportsWrite) planActions.append(transactionsButton);
-  async function refreshOpenTransactions() {
-    const current = workspace();
-    if (!supportsWrite || !available(current) || !api.listRawSessions) return;
-    try {
-      const response = await api.listRawSessions(current.id);
-      if (workspace()?.id !== current.id) return;
-      const count = response.sessions.filter(session => transactionOpen(session) || (session.status === "running" && session.transactionStartedAt)).length;
-      transactionCount.textContent = count ? String(count) : "";
-      transactionCount.hidden = !count;
-      transactionsButton.dataset.uiTooltip = count ? `Open transactions (${count})` : "Open transactions";
-      transactionsButton.classList.toggle("has-open-transactions", count > 0);
-    } catch { transactionCount.textContent = "?"; transactionCount.hidden = false; }
-  }
-  transactionsButton.onclick = () => {
-    if (!available()) return;
-    void openConsoleTransactions({ workspaceId, currentSessionId: transaction?.id,
-      onChange: async () => { await refreshTransaction(workspace(), generation); await refreshOpenTransactions(); updateControls(); } });
+  const { button: transactionsButton, refresh: refreshOpenTransactions } = createTransactionControl({
+    api, workspace: () => supportsWrite && available() ? workspace() : null,
+    sessionId: () => transaction?.id,
+    onChange: async () => { await refreshTransaction(workspace(), generation); updateControls(); },
+  });
+  const bulkJobs = supportsWrite && document.getElementById("bulk-jobs-tool");
+  if (bulkJobs) bulkJobs.onclick = () => {
+    if (mode !== "explicit" || busy || operationActive() || !available()) return;
+    openBulkJobs({ workspace: workspace(), consoleId: consoleIdentifier, initialSql: selectedSource() });
   };
-  if (supportsWrite) globalThis.addEventListener("focus", () => void refreshOpenTransactions());
-  const beginButton = createIconButton({ icon: "begin", label: "Begin", tooltip: "Begin transaction", className: "compact" });
-  const autoCommit = element("input", { type: "checkbox", attrs: { "aria-label": "Auto-commit" } });
-  const commitTiming = element("select", { attrs: { "aria-label": "Auto-commit timing" } }, [
-    element("option", { text: "Each statement", attrs: { value: "each_statement" } }),
-    element("option", { text: "Whole run", attrs: { value: "whole_run" } }),
-  ]);
-  const commitChoice = element("div", { className: "sql-commit-choice" }, [element("label", {}, [autoCommit, "Auto-commit"]), commitTiming]);
-  if (supportsWrite) transactionBar?.querySelector(".sql-transaction-controls")?.append(commitChoice, beginButton, rollbackButton, commitButton);
-  autoCommit.onchange = () => updateControls();
-  commitTiming.onchange = () => updateControls();
-  const selectedCommitMode = () => autoCommit.checked ? commitTiming.value : "manual";
+  if (supportsWrite) {
+    planActions.append(transactionsButton);
+    globalThis.addEventListener("focus", refreshOpenTransactions);
+  }
+  const transactionControls = createTransactionBar({
+    transactionBar, transactionStatus, commitButton, rollbackButton, onChange: updateControls,
+    onBegin: () => void executeControl("BEGIN"),
+  });
   const copyButton = createIconButton({ icon: "copy-file", label: "COPY file", tooltip: "Upload or download a COPY file", className: "compact" });
   if (supportsWrite) planActions.append(copyButton);
-  beginButton.onclick = () => void executeControl("BEGIN");
   copyButton.onclick = async () => {
     if (busy || operationActive() || mode !== "explicit") return;
     if (sessionUncertain(transaction)) return reconcileSession();
@@ -290,14 +274,27 @@ export function createSqlConsole({
         showToast("Check the write session and resolve any aborted transaction before using COPY.");
         return;
       }
-      await openConsoleCopy({ workspaceId: current.id, sessionId: session.id, sql, commitMode: selectedCommitMode(),
-        onError, onStatus(state) {
+      await openConsoleCopy({ workspaceId: current.id, sessionId: session.id, sql, commitMode: transactionControls.selectedCommitMode(),
+        onError, onUpload(receipt) {
+          if (copyGeneration !== generation || transaction?.id !== session.id) return;
+          const query = activeQuery();
+          const tab = copyUploadTab(query, receipt);
+          query.resultTabs.push(tab);
+          query.activeResultTabId = tab.id;
+          renderResults();
+        }, onStatus(state) {
           if (copyGeneration !== generation || transaction?.id !== state.id) return;
           transaction = { ...transaction, ...state };
           updateModeControls();
         } });
     } catch (error) { if (copyGeneration === generation) onError(error); }
-    finally { if (copyGeneration === generation) { busy = false; updateControls(); } }
+    finally {
+      if (copyGeneration === generation) {
+        busy = false; updateControls();
+        void refreshOpenTransactions();
+        (copyButton.disabled ? draft : copyButton).focus();
+      }
+    }
   };
   if (api.explainConsoleQuery) {
     const editorActions = draft.closest(".sql-editor-panel")?.querySelector(".sql-pane-actions");
@@ -694,6 +691,10 @@ export function createSqlConsole({
     if (!supportsWrite) return;
     const isWrite = mode === "explicit";
     const active = operationActive();
+    if (bulkJobs) {
+      bulkJobs.disabled = !isWrite || busy || active || !available();
+      bulkJobs.dataset.uiTooltip = isWrite ? "Bulk jobs" : "Switch to Write to manage bulk jobs";
+    }
     readModeButton?.classList.toggle("active", !isWrite);
     writeModeButton?.classList.toggle("active", isWrite);
     readModeButton?.setAttribute("aria-pressed", String(!isWrite));
@@ -710,37 +711,9 @@ export function createSqlConsole({
     }
 
     if (modeRoot) modeRoot.dataset.writeMode = String(isWrite);
-    if (transactionBar) {
-      transactionBar.hidden = !isWrite;
-      transactionBar.dataset.state = transaction?.transactionStatus || "idle";
-    }
-
-    const open = transactionOpen(transaction);
-    const uncertain = sessionUncertain(transaction);
-    commitButton.hidden = !isWrite;
-    rollbackButton.hidden = !isWrite;
-    beginButton.hidden = !isWrite;
-    commitButton.disabled = busy || active || !open || transaction?.transactionStatus === "inerror";
-    rollbackButton.disabled = busy || active || !open;
-    beginButton.disabled = busy || active || open || uncertain;
-    autoCommit.disabled = busy || active || open || uncertain;
-    commitTiming.disabled = busy || active || open || uncertain || !autoCommit.checked;
-    if (!isWrite) transactionStatus.textContent = "Read-only · database changes are not permitted";
-    else if (transaction?.status === "running" && transaction.transactionStartedAt) {
-      transactionStatus.textContent = "Transaction open · statement running";
-    } else if (transaction?.transactionStatus === "inerror") {
-      transactionStatus.textContent = "Transaction aborted · use ROLLBACK or ROLLBACK TO SAVEPOINT";
-    } else if (transaction?.transactionStatus === "intrans") {
-      transactionStatus.textContent = "Transaction open · changes uncommitted";
-    } else if (uncertain) {
-      transactionStatus.textContent = "Session status unconfirmed · use Run to check before continuing";
-    } else transactionStatus.textContent = autoCommit.checked
-      ? `No transaction open · auto-commit ${commitTiming.value === "whole_run" ? "after the whole run" : "after each statement"}`
-      : "No transaction open · next Run starts a transaction";
-    transactionStatus.dataset.compact = transaction?.transactionStatus === "inerror" ? "Aborted"
-      : transaction?.status === "running" ? "Running" : open ? "Uncommitted"
-      : transaction?.transactionStatus === "unknown" ? "Unknown" : "Idle";
-    transactionStatus.title = `${transactionStatus.textContent}${transaction?.idleTimeoutSeconds ? ` · Idle sessions close after ${transaction.idleTimeoutSeconds / 60} minutes; uncommitted changes roll back.` : ""}`;
+    transactionControls.render({
+      transaction, isWrite, busy: busy || active, open: transactionOpen(transaction), uncertain: sessionUncertain(transaction),
+    });
   }
 
   let editorSource, hadSelection;
@@ -758,19 +731,26 @@ export function createSqlConsole({
     const hasText = Boolean(source.trim());
     const count = selection ? 0 : index(source, draft.selectionStart).length;
     const runnable = selection ? Boolean(selectedSource()) : count > 0;
-    const runDisabled = busy || active || !available(current) || !runnable;
-    const runLabel = selection ? "Run selection" : "Run current statement";
+    const check = mode === "explicit" && sessionUncertain(transaction);
+    const runDisabled = busy || active || !available(current) || (!check && !runnable);
+    const runLabel = check ? "Check session" : selection ? "Run selection" : "Run current statement";
+    const icon = check ? "refresh" : "run";
+    if (supportsWrite && runButton.dataset.uiIcon !== icon) {
+      runButton.dataset.uiIcon = icon;
+      runButton.dataset.label = check ? "Check session" : "Run";
+      runButton.replaceChildren(createIconElement(icon));
+    }
     runButton.hidden = active;
     runButton.disabled = runDisabled;
     runButton.setAttribute("aria-label", runLabel);
     runButton.dataset.uiTooltip = runLabel;
     if (runAllButton) {
-      runAllButton.hidden = active;
-      runAllButton.disabled = busy || active || !available(current) || !hasText;
+      runAllButton.hidden = active || check;
+      runAllButton.disabled = check || busy || active || !available(current) || !hasText;
     }
-    explainButton.disabled = runDisabled;
+    explainButton.disabled = check || runDisabled;
     analyzeButton.disabled = explainButton.disabled;
-    copyButton.disabled = !available() || active || busy || mode !== "explicit" || !runnable;
+    copyButton.disabled = check || !available() || active || busy || mode !== "explicit" || !runnable;
     if (modeRoot) {
       modeRoot.querySelector("#new-sql-draft-button").disabled = busy || active || !draft.value;
       document.getElementById("new-query-tool").disabled = busy || active;
@@ -1089,6 +1069,11 @@ export function createSqlConsole({
   }
 
   function displayResult(tab) {
+    if (tab.kind === "copy") {
+      displayInfo(null);
+      setResultsSummary("COPY upload completed");
+      return view.show(statePanel("COPY", tab.meta, tab.message), tab);
+    }
     const columns = tab.page?.columns?.length;
     const shape = columns ? ` · ${columns} column${columns === 1 ? "" : "s"}` : "";
     setResultsSummary(tab.kind === "error" ? tab.meta : `Statement ${tab.summary.statementIndex + 1}${shape}`);
@@ -1195,6 +1180,7 @@ export function createSqlConsole({
     const unknown = transaction?.status === "open" && transaction.transactionStatus === "unknown";
     if (onUnknown && (failure || unknown)) return onUnknown(transaction);
     if (failure) return onError(failure);
+    void refreshOpenTransactions();
     showToast(sessionUncertain(transaction)
       ? "Session status is still unconfirmed. Check again before continuing."
       : "Session refreshed. Review the transaction before continuing.");
@@ -1301,7 +1287,7 @@ export function createSqlConsole({
     });
   }
 
-  async function submitTransaction(current, policy, source, runGeneration, explain = null, commitMode = selectedCommitMode()) {
+  async function submitTransaction(current, policy, source, runGeneration, explain = null, commitMode = transactionControls.selectedCommitMode()) {
     const session = await ensureTransaction(current, policy, runGeneration);
     if (!session || runGeneration !== generation) return false;
     return explain === null
@@ -1312,8 +1298,9 @@ export function createSqlConsole({
   async function run(all = false, explain = null, controlSql = null) {
     const current = workspace();
     const source = controlSql ?? selectedSource(all);
-    if (!available(current) || busy || operationActive() || !source) return;
+    if (!available(current) || busy || operationActive()) return;
     if (sessionUncertain(transaction)) return reconcileSession();
+    if (!source) return;
     toggleQueryDrawer(false);
     if (typeof onRunStart === "function") onRunStart();
     stopPolling();
@@ -1341,7 +1328,7 @@ export function createSqlConsole({
       if (!policy || runGeneration !== generation) return;
       let submitted;
       if (mode === "explicit") {
-        submitted = await submitTransaction(current, policy, source, runGeneration, explain, controlSql ? "manual" : selectedCommitMode());
+        submitted = await submitTransaction(current, policy, source, runGeneration, explain, controlSql ? "manual" : transactionControls.selectedCommitMode());
       } else if (explain !== null) {
         explainRequest.settings = policy;
         submitted = await api.explainConsoleQuery(current.id, {
@@ -1524,6 +1511,7 @@ export function createSqlConsole({
         transaction = null;
         storeValue(consoleStorageKey(workspaceId, "raw-session-id"), null);
         mode = next;
+        void refreshOpenTransactions();
       } catch (error) { if (expected === generation) onError(error); }
       finally { if (expected === generation) { busy = false; updateControls(); } }
     };

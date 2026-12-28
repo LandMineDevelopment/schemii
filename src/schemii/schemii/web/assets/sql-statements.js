@@ -53,7 +53,8 @@ export function sqlStatementRanges(source) {
   return scan(sql, 0, []).map(({ start, end }) => ({ start, end, sql: sql.slice(start, end) }));
 }
 
-function scan(sql, start, ranges) {
+function scan(sql, start, ranges, onWord) {
+  let depth = 0;
   let quote = null;
   let escapeString = false;
   let dollarQuote = null;
@@ -119,7 +120,9 @@ function scan(sql, start, ranges) {
     // Consume the whole identifier before checking for a dollar delimiter
     // or an E prefix. Tags follow the same name rules except for embedded $.
     if (nameStart.test(character)) {
-      index = nameEnd(sql, index, true) - 1;
+      const end = nameEnd(sql, index, true);
+      if (onWord && depth === 0) onWord(sql.slice(index, end).toUpperCase(), ranges.length);
+      index = end - 1;
       continue;
     }
     if (character === "'" || character === '"') {
@@ -134,6 +137,8 @@ function scan(sql, start, ranges) {
         continue;
       }
     }
+    if (character === "(") depth++;
+    if (character === ")") depth--;
     if (character === ";") {
       append(index);
       start = index + 1;
@@ -141,6 +146,22 @@ function scan(sql, start, ranges) {
   }
   append(sql.length);
   return ranges;
+}
+
+// A UI hint only. The provider validates the exact statement before transfer.
+// Ignore nested SELECTs, literals, comments and quoted identifiers.
+export function copyDirection(sql) {
+  const words = [];
+  let multiple = false;
+  scan(sql, 0, [], (word, statement) => {
+    if (statement) multiple = true;
+    else words.push(word);
+  });
+  if (multiple || words[0] !== "COPY") return null;
+  const marker = words.findIndex(word => word === "FROM" || word === "TO");
+  if (words[marker] === "FROM" && words[marker + 1] === "STDIN") return "upload";
+  if (words[marker] === "TO" && words[marker + 1] === "STDOUT") return "download";
+  return null;
 }
 
 // A caret in whitespace belongs to the preceding statement, except before
