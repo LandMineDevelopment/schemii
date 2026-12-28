@@ -26,10 +26,14 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def transaction(connection: DuckDBPyConnection, budget: ReadBudget) -> Iterator[ReadBudget]:
+def transaction(
+    connection: DuckDBPyConnection, budget: ReadBudget
+) -> Iterator[ReadBudget]:
     import duckdb
 
-    query = ReadBudget.start(min(budget.deadline, monotonic() + QUERY_SECONDS), budget.cancel)
+    query = ReadBudget.start(
+        min(budget.deadline, monotonic() + QUERY_SECONDS), budget.cancel
+    )
     with query.cancel.attach(connection.interrupt):
         timeout = Timer(query.deadline - monotonic(), connection.interrupt)
         timeout.start()
@@ -58,7 +62,8 @@ def validate(statements: tuple[Statement, ...], operation: Op) -> None:
     if (
         type(statements) is not tuple
         or not 1 <= len(statements) <= MAX_CONSOLE_STATEMENTS
-        or operation in (Op.CONSOLE_READ, Op.REPORT_EXPORT) and len(statements) != 1
+        or operation in (Op.CONSOLE_READ, Op.REPORT_EXPORT)
+        and len(statements) != 1
     ):
         raise SnapshotReadError("snapshot_denied")
     generated = operation is not Op.CONSOLE_READ
@@ -66,7 +71,8 @@ def validate(statements: tuple[Statement, ...], operation: Op) -> None:
         if type(item) is not Statement:
             raise SnapshotReadError("snapshot_denied")
         if item.purpose != ("analytics" if generated else "user") or (
-            generated and (
+            generated
+            and (
                 item.engine != DuckDBDialect.engine
                 or type(item.dialect_version) is not int
                 or item.dialect_version != DuckDBDialect.version
@@ -93,12 +99,17 @@ def execute(
     schema = catalog.inspect(connection, scope.binding.identity, budget)
     allowed = catalog.readable(schema).allowed_columns
     tables = frozenset(
-        table.name for table in schema.tables
-        if table.columns and all((table.name, col.name) in allowed for col in table.columns)
+        table.name
+        for table in schema.tables
+        if table.columns
+        and all((table.name, col.name) in allowed for col in table.columns)
     )
     for item in statements:
         budget.check()
-        if item.purpose == "analytics" and item.catalog_fingerprint != schema.fingerprint:
+        if (
+            item.purpose == "analytics"
+            and item.catalog_fingerprint != schema.fingerprint
+        ):
             raise TargetChangedError()
         validate_statement(item, allowed_tables=tables)
         # Require the native parser to agree about the statement boundary and

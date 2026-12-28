@@ -129,20 +129,27 @@ def _relation(table: Table) -> SchemaObject:
         kind = family(column.data_type)
         if position != column.ordinal or kind == "unknown":
             raise ValueError("Invalid DuckDB column")
-        columns.append(SchemaColumn(
-            **column.model_dump(), family=kind,
-            collation_name="BINARY" if kind == "text" else None,
-        ))
+        columns.append(
+            SchemaColumn(
+                **column.model_dump(),
+                family=kind,
+                collation_name="BINARY" if kind == "text" else None,
+            )
+        )
     primary = None
     unique = []
     checks = []
     for constraint in table.constraints:
         names = tuple(fields[_fold(c)] for c in constraint.columns)
         if constraint.kind == "CHECK":
-            checks.append(SchemaCheck(
-                name=constraint.name, columns=names, definition=constraint.definition,
-                validated=True,
-            ))
+            checks.append(
+                SchemaCheck(
+                    name=constraint.name,
+                    columns=names,
+                    definition=constraint.definition,
+                    validated=True,
+                )
+            )
             continue
         if not names or len(set(names)) != len(names):
             raise ValueError("Invalid DuckDB key")
@@ -156,9 +163,16 @@ def _relation(table: Table) -> SchemaObject:
         else:
             unique.append(key)
     return SchemaObject(
-        namespace="main", name=table.name, kind="table", columns=tuple(columns),
-        browsable=True, primary_key=primary, unique_constraints=tuple(unique),
-        checks=tuple(checks), checks_complete=True, definition=table.sql,
+        namespace="main",
+        name=table.name,
+        kind="table",
+        columns=tuple(columns),
+        browsable=True,
+        primary_key=primary,
+        unique_constraints=tuple(unique),
+        checks=tuple(checks),
+        checks_complete=True,
+        definition=table.sql,
         fingerprint=sha256(table.model_dump_json().encode()).hexdigest(),
     )
 
@@ -169,9 +183,7 @@ def normalize(catalog: Catalog) -> SchemaModel:
         raise SnapshotReadError("snapshot_limit")
     names = _names(tuple(t.name for t in catalog.objects))
     tables = {t.name: _relation(t) for t in catalog.objects}
-    fields = {
-        t.name: {_fold(c.name): c for c in t.columns} for t in tables.values()
-    }
+    fields = {t.name: {_fold(c.name): c for c in t.columns} for t in tables.values()}
     relationships = []
     for child in catalog.objects:
         for key in child.constraints:
@@ -179,7 +191,9 @@ def normalize(catalog: Catalog) -> SchemaModel:
                 continue
             parent = tables[names[_fold(key.referenced_table or "")]]
             source = tuple(fields[child.name][_fold(c)] for c in key.columns)
-            target = tuple(fields[parent.name][_fold(c)] for c in key.referenced_columns)
+            target = tuple(
+                fields[parent.name][_fold(c)] for c in key.referenced_columns
+            )
             # The native FK arrays preserve declaration order, even when the
             # parent key order differs from its physical column ordinals.
             referenced = tuple(c.name for c in target)
@@ -193,17 +207,29 @@ def normalize(catalog: Catalog) -> SchemaModel:
                 or any(a.data_type != b.data_type for a, b in zip(source, target))
             ):
                 raise ValueError("Invalid DuckDB foreign key")
-            relationships.append(SchemaRelationship(
-                name=key.name, source_namespace="main", source_table=child.name,
-                source_columns=tuple(c.name for c in source),
-                target_namespace="main", target_table=parent.name,
-                target_columns=referenced, validated=True,
-            ))
+            relationships.append(
+                SchemaRelationship(
+                    name=key.name,
+                    source_namespace="main",
+                    source_table=child.name,
+                    source_columns=tuple(c.name for c in source),
+                    target_namespace="main",
+                    target_table=parent.name,
+                    target_columns=referenced,
+                    validated=True,
+                )
+            )
     return SchemaModel(
-        engine="duckdb", version=catalog.version, namespace=catalog.namespace,
-        identity=catalog.identity, database=catalog.identity.resource.parts[0],
-        objects=tuple(tables.values()), relationships=tuple(relationships),
-        warnings=catalog.warnings, fingerprint=catalog.fingerprint, evidence=evidence,
+        engine="duckdb",
+        version=catalog.version,
+        namespace=catalog.namespace,
+        identity=catalog.identity,
+        database=catalog.identity.resource.parts[0],
+        objects=tuple(tables.values()),
+        relationships=tuple(relationships),
+        warnings=catalog.warnings,
+        fingerprint=catalog.fingerprint,
+        evidence=evidence,
     )
 
 
@@ -216,17 +242,30 @@ def readable(schema: SchemaModel) -> ReadableSchema:
             for column in table.columns
         )
         required = {c.name for c in columns if c.nullable is False}
-        tables.append(SchemaObject(
-            namespace=table.namespace, name=table.name, kind=table.kind,
-            columns=columns, primary_key=table.primary_key, fingerprint=table.fingerprint,
-            unique_constraints=tuple(
-                k for k in table.unique_constraints if required.issuperset(k.columns)
-            ),
-        ))
+        tables.append(
+            SchemaObject(
+                namespace=table.namespace,
+                name=table.name,
+                kind=table.kind,
+                columns=columns,
+                primary_key=table.primary_key,
+                fingerprint=table.fingerprint,
+                unique_constraints=tuple(
+                    k
+                    for k in table.unique_constraints
+                    if required.issuperset(k.columns)
+                ),
+            )
+        )
     projected = SchemaModel(
-        engine=schema.engine, version=schema.version, namespace=schema.namespace,
-        identity=schema.identity, database=schema.database, fingerprint=schema.fingerprint,
-        objects=tuple(tables), relationships=schema.relationships,
+        engine=schema.engine,
+        version=schema.version,
+        namespace=schema.namespace,
+        identity=schema.identity,
+        database=schema.database,
+        fingerprint=schema.fingerprint,
+        objects=tuple(tables),
+        relationships=schema.relationships,
     )
     return ReadableSchema(
         projected, frozenset((t.name, c.name) for t in tables for c in t.columns)

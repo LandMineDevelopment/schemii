@@ -3,7 +3,12 @@
 import unittest
 from unittest.mock import Mock
 
-from schemii.common.backends.design import DesignColumn, DesignTable, DesignView, SchemiiDesignContent
+from schemii.common.backends.design import (
+    DesignColumn,
+    DesignTable,
+    DesignView,
+    SchemiiDesignContent,
+)
 from schemii.schemii.designs.models import DesignViewAnalysisRequest
 from schemii.schemii.designs.routes import analyze_workspace_view
 
@@ -13,21 +18,36 @@ class WorkspaceViewAnalysisTest(unittest.TestCase):
         services = Mock()
         services.workspaces.get.return_value.namespace = "shop"
         services.designs.get.return_value.content = SchemiiDesignContent(
-            tables=[DesignTable(
-                id="tbl_" + "1" * 32, name="books",
-                columns=[DesignColumn(id="col_" + "2" * 32, name="id", data_type="integer")],
-            )],
-            views=[DesignView(
-                id="view_" + "3" * 32, name="summary", kind="view",
-                definition="SELECT id FROM shop.catalog",
-            )],
+            tables=[
+                DesignTable(
+                    id="tbl_" + "1" * 32,
+                    name="books",
+                    columns=[
+                        DesignColumn(
+                            id="col_" + "2" * 32, name="id", data_type="integer"
+                        )
+                    ],
+                )
+            ],
+            views=[
+                DesignView(
+                    id="view_" + "3" * 32,
+                    name="summary",
+                    kind="view",
+                    definition="SELECT id FROM shop.catalog",
+                )
+            ],
         )
         request = Mock()
         request.app.state.services = services
 
         def analyze(source):
-            body = DesignViewAnalysisRequest(name="catalog", definition=f"SELECT b.id FROM {source} b")
-            return analyze_workspace_view("workspace", body, request, Mock(user_id="owner"))
+            body = DesignViewAnalysisRequest(
+                name="catalog", definition=f"SELECT b.id FROM {source} b"
+            )
+            return analyze_workspace_view(
+                "workspace", body, request, Mock(user_id="owner")
+            )
 
         for source in ("books", '"shop"."books"'):
             with self.subTest(source=source):

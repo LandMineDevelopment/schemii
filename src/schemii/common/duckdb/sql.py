@@ -42,10 +42,16 @@ def _check_arguments(node: exp.Expression) -> None:
                 continue
             if kind is exp.Identifier and key == "this" and value:
                 continue
-            if kind is exp.Placeholder and key == "this" and re.fullmatch(r"[1-9][0-9]{0,2}", value):
+            if (
+                kind is exp.Placeholder
+                and key == "this"
+                and re.fullmatch(r"[1-9][0-9]{0,2}", value)
+            ):
                 continue
-            if kind is exp.Literal and key == "this" and (
-                node.is_string or re.fullmatch(r"[0-9]{1,19}(?:\.[0-9]+)?", value)
+            if (
+                kind is exp.Literal
+                and key == "this"
+                and (node.is_string or re.fullmatch(r"[0-9]{1,19}(?:\.[0-9]+)?", value))
             ):
                 continue
         raise ValueError("Unsupported generated DuckDB syntax")
@@ -58,7 +64,9 @@ def render(request: exp.Select, parameters: tuple[object, ...]) -> str:
             _check_arguments(node)
         # The DuckDB generator preserves the original $n positions and reuse.
         return request.sql(
-            dialect="duckdb", identify=True, comments=False,
+            dialect="duckdb",
+            identify=True,
+            comments=False,
             unsupported_level=ErrorLevel.RAISE,
         )
     except (SqlglotError, SnapshotReadError, TypeError, RecursionError):

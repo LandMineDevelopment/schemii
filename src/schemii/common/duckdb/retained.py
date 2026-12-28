@@ -125,25 +125,44 @@ class _Read:
         return self._rows[index]
 
     def page(
-        self, statement_index: int, offset: int, page_size: int, *, session: DatabaseSession
+        self,
+        statement_index: int,
+        offset: int,
+        page_size: int,
+        *,
+        session: DatabaseSession,
     ) -> tuple[Row, ...]:
         return self._page(statement_index, offset, page_size, session, export=False)
 
     def export_page(
-        self, statement_index: int, offset: int, page_size: int, *, session: DatabaseSession
+        self,
+        statement_index: int,
+        offset: int,
+        page_size: int,
+        *,
+        session: DatabaseSession,
     ) -> tuple[Row, ...]:
         return self._page(statement_index, offset, page_size, session, export=True)
 
     def _page(
-        self, index: int, offset: int, size: int, session: DatabaseSession, *, export: bool
+        self,
+        index: int,
+        offset: int,
+        size: int,
+        session: DatabaseSession,
+        *,
+        export: bool,
     ) -> tuple[Row, ...]:
         with self._using(session, export=export) as current:
             rows = self._statement(index)
             download = self._operation is Op.REPORT_EXPORT
             if (
-                type(offset) is not int or not 0 <= offset <= len(rows)
-                or type(size) is not int or not 1 <= size <= MAX_ROWS
-                or download and offset != self._next
+                type(offset) is not int
+                or not 0 <= offset <= len(rows)
+                or type(size) is not int
+                or not 1 <= size <= MAX_ROWS
+                or download
+                and offset != self._next
             ):
                 raise SnapshotReadError("snapshot_invalid")
             page = []
@@ -155,12 +174,15 @@ class _Read:
                 self._next = offset + size if len(page) == size else None
             return tuple(page)
 
-    def has_buffered_rows(self, statement_index: int, *, session: DatabaseSession) -> bool:
+    def has_buffered_rows(
+        self, statement_index: int, *, session: DatabaseSession
+    ) -> bool:
         with self._using(session):
             rows = self._statement(statement_index)
             return (
                 self._operation is Op.REPORT_EXPORT
-                and self._next is not None and self._next < len(rows)
+                and self._next is not None
+                and self._next < len(rows)
             )
 
     def activity(self, *, session: DatabaseSession, started_before: datetime) -> dict:
@@ -181,7 +203,9 @@ def open_read(
     if type(page_memory_bytes) is not int or page_memory_bytes < 1:
         raise SnapshotReadError("snapshot_denied")
     limit = min(page_memory_bytes, 4 * MAX_BYTES)
-    allowance = Allowance(memory=limit, encoded=limit, preview=operation is Op.REPORT_READ)
+    allowance = Allowance(
+        memory=limit, encoded=limit, preview=operation is Op.REPORT_READ
+    )
     read = _Read(session, operation)
     try:
         with read._using(session, preparing=True):
@@ -191,8 +215,12 @@ def open_read(
             results = session._read(statements, operation, allowance)
             download = operation is Op.REPORT_EXPORT
             metadata = tuple(
-                replace(item, rows=(), row_count=None if download else len(item.rows),
-                        replayable=download)
+                replace(
+                    item,
+                    rows=(),
+                    row_count=None if download else len(item.rows),
+                    replayable=download,
+                )
                 for item in results
             )
             with read._lock:

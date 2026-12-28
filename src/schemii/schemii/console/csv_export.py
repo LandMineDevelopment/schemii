@@ -12,7 +12,9 @@ def _field(value: object) -> object:
     if isinstance(value, str) and value.lstrip("\\") == "N" and value.startswith("\\"):
         return "\\" + value
     if isinstance(value, (dict, list, tuple, bool)):
-        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return json.dumps(
+            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
     return value
 
 

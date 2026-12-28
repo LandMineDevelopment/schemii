@@ -19,7 +19,8 @@ def _interval(unit: str) -> exp.Interval:
 
 def _period(unit: str, week_start: str) -> None:
     if unit not in ("day", "week", "month", "year") or week_start not in (
-        "monday", "sunday"
+        "monday",
+        "sunday",
     ):
         raise ValueError("Unsupported time bucket")
 
@@ -49,7 +50,11 @@ class DuckDBDialect(catalog.CatalogCodec):
     def validate_read_only(
         statements: list[str], *, statement_limit: int
     ) -> tuple[str, ...]:
-        if type(statement_limit) is not int or statement_limit < 1 or len(statements) != 1:
+        if (
+            type(statement_limit) is not int
+            or statement_limit < 1
+            or len(statements) != 1
+        ):
             raise SnapshotReadError("snapshot_denied")
         validate_statement(Statement(statements[0]))
         return tuple(statements)
@@ -64,7 +69,10 @@ class DuckDBDialect(catalog.CatalogCodec):
         rendered = sql.render(request, parameters)
         if catalog_fingerprint is not None:
             result = Statement._compiled(
-                rendered, parameters, engine=self.engine, dialect_version=self.version,
+                rendered,
+                parameters,
+                engine=self.engine,
+                dialect_version=self.version,
                 catalog_fingerprint=catalog_fingerprint,
             )
         else:
@@ -123,8 +131,10 @@ class DuckDBDialect(catalog.CatalogCodec):
     ) -> exp.Expression:
         _period(unit, week_start)
         if (
-            type(zone) is not str or not 1 <= len(zone) <= 100
-            or zone in ("localtime", "posixrules") or zone.startswith(("posix/", "right/"))
+            type(zone) is not str
+            or not 1 <= len(zone) <= 100
+            or zone in ("localtime", "posixrules")
+            or zone.startswith(("posix/", "right/"))
         ):
             raise ValueError("Unsupported time zone")
         try:

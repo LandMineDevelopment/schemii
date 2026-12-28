@@ -14,16 +14,24 @@ class AdminNames(unittest.TestCase):
         token = token_urlsafe()
         auth = AuthService(enabled=True, setup_token=token)
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(auth=auth)))
-        user = AccountProvision(username="Alex", display_name="Alex", password=token_urlsafe())
+        user = AccountProvision(
+            username="Alex", display_name="Alex", password=token_urlsafe()
+        )
         actor = auth.create_user(user, setup_token=token)["id"]
         with self.assertRaises(ApiProblem) as raised:
             auth.create_user(user.model_copy(update={"username": "ALEX"}), actor=actor)
-        self.assertEqual((raised.exception.status_code, raised.exception.code), (409, "username_taken"))
+        self.assertEqual(
+            (raised.exception.status_code, raised.exception.code),
+            (409, "username_taken"),
+        )
         self.assertNotIn("ALEX", raised.exception.message)
 
         role = RoleInput(name="Analysts")
         save_role(request, role, actor)
         with self.assertRaises(ApiProblem) as raised:
             save_role(request, role, actor)
-        self.assertEqual((raised.exception.status_code, raised.exception.code), (409, "role_name_taken"))
+        self.assertEqual(
+            (raised.exception.status_code, raised.exception.code),
+            (409, "role_name_taken"),
+        )
         self.assertNotIn(role.name, raised.exception.message)

@@ -15,9 +15,17 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from pydantic import BaseModel
 
-from schemii.common.backends import BackendUnavailableError, TargetIdentity, TargetResource
+from schemii.common.backends import (
+    BackendUnavailableError,
+    TargetIdentity,
+    TargetResource,
+)
 from schemii.common.backends.budgets import ReadBudget
-from schemii.common.backends.files import FileRegistration, SnapshotInfo, SnapshotReadError
+from schemii.common.backends.files import (
+    FileRegistration,
+    SnapshotInfo,
+    SnapshotReadError,
+)
 from schemii.common.connections.models import (
     ManagedFileMetadata,
     ManagedFileProfile,
@@ -32,7 +40,10 @@ if TYPE_CHECKING:
 
 def identity_for(profile: BaseModel) -> TargetIdentity:
     if (
-        (type(profile) is not ManagedFileProfile and type(profile) is not ResolvedManagedFile)
+        (
+            type(profile) is not ManagedFileProfile
+            and type(profile) is not ResolvedManagedFile
+        )
         or profile.backend != "duckdb"
         or type(profile.profile_version) is not int
         or profile.profile_version != 1
@@ -42,7 +53,10 @@ def identity_for(profile: BaseModel) -> TargetIdentity:
         raise BackendUnavailableError()
     return TargetIdentity(
         TargetResource("duckdb", (profile.database,), profile.generation),
-        profile.owner_id, profile.id, profile.revision, "read_only",
+        profile.owner_id,
+        profile.id,
+        profile.revision,
+        "read_only",
     )
 
 
@@ -90,8 +104,14 @@ def _stamp(directory: os.stat_result, info: os.stat_result) -> _Stamp:
     if not 0 < info.st_size <= 64 * 1024**2:
         raise SnapshotReadError("snapshot_limit")
     return _Stamp(
-        directory.st_dev, directory.st_ino, directory.st_ctime_ns, info.st_ino,
-        info.st_uid, info.st_size, info.st_ctime_ns, info.st_mtime_ns,
+        directory.st_dev,
+        directory.st_ino,
+        directory.st_ctime_ns,
+        info.st_ino,
+        info.st_uid,
+        info.st_size,
+        info.st_ctime_ns,
+        info.st_mtime_ns,
     )
 
 
@@ -136,7 +156,9 @@ def _current(path: Path, expected: FileIdentity, budget: ReadBudget) -> None:
 
 @contextmanager
 def verified_file(
-    path: Path, budget: ReadBudget, expected: FileIdentity | None = None,
+    path: Path,
+    budget: ReadBudget,
+    expected: FileIdentity | None = None,
 ) -> Iterator[tuple[int, FileIdentity]]:
     budget.check()
     with _descriptor(path) as (fd, stamp):
@@ -166,7 +188,8 @@ def verified_file(
 
 @contextmanager
 def _mounted(
-    budget: ReadBudget, expected: FileIdentity | None = None,
+    budget: ReadBudget,
+    expected: FileIdentity | None = None,
 ) -> Iterator[tuple[int, FileIdentity]]:
     with verified_file(DATABASE, budget, expected) as (fd, source):
         try:
@@ -194,7 +217,9 @@ def _configure(db: duckdb.DuckDBPyConnection) -> None:
         "SELECT 1 FROM system.main.duckdb_functions() WHERE NOT internal LIMIT 1"
     ).fetchone():
         raise SnapshotReadError("snapshot_denied")
-    if db.execute("SELECT current_setting('lock_configuration')").fetchone() == (False,):
+    if db.execute("SELECT current_setting('lock_configuration')").fetchone() == (
+        False,
+    ):
         db.execute("SET GLOBAL TimeZone = 'UTC'")
         db.execute("SET lock_configuration = true")
     if db.execute(
@@ -207,7 +232,9 @@ def _configure(db: duckdb.DuckDBPyConnection) -> None:
 
 @contextmanager
 def _native(
-    fd: int, source: FileIdentity, budget: ReadBudget,
+    fd: int,
+    source: FileIdentity,
+    budget: ReadBudget,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
     try:
         import duckdb
@@ -226,9 +253,15 @@ def _native(
                     raise SnapshotReadError("snapshot_stale")
                 _active.append(source)
                 handles.callback(_release, source)
-                db = handles.enter_context(closing(duckdb.connect(
-                    f"/proc/self/fd/{fd}", read_only=True, config=SETTINGS,
-                )))
+                db = handles.enter_context(
+                    closing(
+                        duckdb.connect(
+                            f"/proc/self/fd/{fd}",
+                            read_only=True,
+                            config=SETTINGS,
+                        )
+                    )
+                )
                 _configure(db)
                 _current(DATABASE, source, budget)
             finally:
@@ -248,9 +281,13 @@ class DuckFiles:
         budget = ReadBudget.start()
         with _mounted(budget) as (fd, source), _native(fd, source, budget):
             self._source = source
-            updated = datetime.fromtimestamp(source.stamp.modified_ns // 10**9, timezone.utc)
+            updated = datetime.fromtimestamp(
+                source.stamp.modified_ns // 10**9, timezone.utc
+            )
             self._info = SnapshotInfo(
-                source.resource_id, source.generation, "DuckDB snapshot",
+                source.resource_id,
+                source.generation,
+                "DuckDB snapshot",
                 updated.strftime("%Y-%m-%dT%H:%M:%SZ"),
             )
 
@@ -262,28 +299,41 @@ class DuckFiles:
         self.list_available(ReadBudget.start())
 
     def register(
-        self, actor_id: str, resource: str, budget: ReadBudget,
-        *, generation: int | None = None,
+        self,
+        actor_id: str,
+        resource: str,
+        budget: ReadBudget,
+        *,
+        generation: int | None = None,
     ) -> FileRegistration:
         budget.check()
         if not actor_id:
             raise SnapshotReadError("snapshot_denied")
         if (
-            type(resource) is not str or resource != self._source.resource_id
-            or type(generation) is not int or generation != self._source.generation
+            type(resource) is not str
+            or resource != self._source.resource_id
+            or type(generation) is not int
+            or generation != self._source.generation
         ):
             raise SnapshotReadError("snapshot_stale")
         with _mounted(budget, self._source):
-            return FileRegistration(ManagedFileMetadata(
-                backend="duckdb", profile_version=1, resource_id=resource,
-                generation=generation, name=self._info.label,
-            ))
+            return FileRegistration(
+                ManagedFileMetadata(
+                    backend="duckdb",
+                    profile_version=1,
+                    resource_id=resource,
+                    generation=generation,
+                    name=self._info.label,
+                )
+            )
 
     def _require(self, target: BaseModel, actor_id: str) -> None:
         if type(target) is not ResolvedManagedFile or not actor_id:
             raise SnapshotReadError("snapshot_denied")
         resource = identity_for(target).resource
-        if resource != TargetResource("duckdb", (self._source.resource_id,), self._source.generation):
+        if resource != TargetResource(
+            "duckdb", (self._source.resource_id,), self._source.generation
+        ):
             raise SnapshotReadError("snapshot_stale")
 
     def validate(self, target: BaseModel, actor_id: str, budget: ReadBudget) -> None:
@@ -293,8 +343,14 @@ class DuckFiles:
 
     @contextmanager
     def connect(
-        self, target: ResolvedManagedFile, actor_id: str, budget: ReadBudget,
+        self,
+        target: ResolvedManagedFile,
+        actor_id: str,
+        budget: ReadBudget,
     ) -> Iterator[duckdb.DuckDBPyConnection]:
         self._require(target, actor_id)
-        with _mounted(budget, self._source) as (fd, source), _native(fd, source, budget) as db:
+        with (
+            _mounted(budget, self._source) as (fd, source),
+            _native(fd, source, budget) as db,
+        ):
             yield db
