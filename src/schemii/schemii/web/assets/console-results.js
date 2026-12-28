@@ -85,7 +85,7 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
 
   function updateDownload() {
     const card = cards.get(visible);
-    if (card) card.download.disabled = !canDownload(visible);
+    if (card?.download) card.download.disabled = !canDownload(visible);
   }
 
   function updateProgress(tab) {
@@ -149,15 +149,18 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
       } else {
         card.append(statePanel("COMPLETED", summary.command, "PostgreSQL returned no result set."));
       }
-      if (page.columns.length) {
-        const download = createIconButton({
+      // PostgreSQL can return a row for each match without projecting any columns.
+      if (grid || page.columns.length) {
+        const download = page.columns.length ? createIconButton({
           icon: "download",
           label: tab.rawSessionId ? "Export displayed rows as CSV" : "Export complete result as CSV",
           tooltip: tab.rawSessionId ? "Export displayed rows · use COPY for a full download" : "Export CSV", className: "compact",
-        });
-        download.addEventListener("click", () => exportResult(tab));
+        }) : null;
+        download?.addEventListener("click", () => exportResult(tab));
         const progress = element("div", { attrs: { "data-result-progress": "", role: "status" } });
-        card.append(element("footer", {}, [progress, download]));
+        const footer = element("footer", {}, [progress]);
+        if (download) footer.append(download);
+        card.append(footer);
         cards.set(tab, { card, grid, progress, download });
         if (cards.size > 2) cards.delete(cards.keys().next().value);
       }

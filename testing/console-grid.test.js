@@ -48,6 +48,10 @@ async function mount(page) {
     });
     window.fixture = {
       main, cursors,
+      projectNoColumns() {
+        active = { ...other, page: { columns: [], rows: [[], [], []] } };
+        view.render(active);
+      },
       select(tab) {
         active = tab === 1 ? main : tab === 2 ? other : { ...other };
         view.render(active);
@@ -177,5 +181,8 @@ test("SQL grid bounds rendering while paging, resizing and restoring cached or e
   assert.deepEqual(top.widths, mobile.widths);
   assert.ok(top.filled && top.indexed);
   assert.equal(await page.locator('tr[aria-rowindex="3"] td').last().textContent(), '"a\\nb"');
+  await page.evaluate(() => window.fixture.projectNoColumns());
+  assert.deepEqual(await page.locator("tbody th").allTextContents(), ["1", "2", "3"]);
+  assert.equal(await page.locator("footer button").count(), 0);
   assert.deepEqual(errors, []);
 });
