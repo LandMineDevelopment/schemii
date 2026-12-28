@@ -65,6 +65,7 @@ confirm_destroy=0
 no_auto_admin=0
 sqlite_snapshots=0
 sqlite_writable=0
+duckdb_directory=
 action_arguments=()
 while (( $# > 0 )); do
   case "$1" in
@@ -86,10 +87,16 @@ while (( $# > 0 )); do
     --no-auto-admin) no_auto_admin=1; shift ;;
     --sqlite-snapshots) sqlite_snapshots=1; shift ;;
     --sqlite-writable) sqlite_writable=1; shift ;;
+    --duckdb-directory)
+      [[ -z "$duckdb_directory" && "${2-}" == /* ]] || fail "provide one absolute --duckdb-directory"
+      duckdb_directory="$2"; shift 2 ;;
     *) action_arguments+=("$1"); shift ;;
   esac
 done
 set -- "${action_arguments[@]}"
+if [[ -n "$duckdb_directory" && ( -z "$instance_name" || $# != 0 ) ]]; then
+  fail "--duckdb-directory requires an isolated --name and a normal start"
+fi
 if (( sqlite_snapshots && $# )); then fail "--sqlite-snapshots is only for normal starts"; fi
 if (( sqlite_writable && $# )); then fail "--sqlite-writable is only for normal starts"; fi
 if (( no_auto_admin )) && (( $# )); then fail "--no-auto-admin is only for isolated instance starts"; fi
@@ -206,7 +213,7 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 
 usage() {
   printf 'Usage: %s [--port N] [--demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
-  printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin]\n'
+  printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin] [--duckdb-directory ABSOLUTE_DIR (requires --name)]\n'
   printf '  Verification: --prepare-adapters | --check-adapters | --test-adapters [--managed | --recovery | --assistant | --owners N [--files]] | --prepare-artisan [--base REF] | --test-artisan\n'
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
   printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'
@@ -573,13 +580,7 @@ fi
 
 acquire_launch_lock
 
-if (( sqlite_snapshots )); then
-  source "$ROOT_DIR/dev/sqlite-snapshots.sh"
-  snapshot_prepare
-fi
-if (( sqlite_writable )); then
-  writable_prepare
-fi
+instance_prepare_storage
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == stop ]]; then
   instance_stop
@@ -598,12 +599,7 @@ export SCHEMII_QA_STATE_DIRECTORY
 if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && -f "${ROOT_DIR}/.schemii/compose.local.yaml" ]]; then
   compose_args+=(--file "${ROOT_DIR}/.schemii/compose.local.yaml")
 fi
-if (( sqlite_snapshots )); then
-  compose_args+=(--file "$ROOT_DIR/dev/compose.snapshots.yaml")
-fi
-if (( sqlite_writable )); then
-  compose_args+=(--file "$ROOT_DIR/dev/compose.writable.yaml")
-fi
+instance_storage_overlays
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == "backup" || "$SCHEMII_LAUNCH_ACTION" == "verify-backup" || "$SCHEMII_LAUNCH_ACTION" == "restore-backup-new" ]]; then
   # Recovery deliberately runs before secret generation or normal stack mutation.
@@ -851,6 +847,7 @@ docker "${compose_args[@]}" build schemii ai-prototype-runtime ||
   fail "the application or AI prototype runtime image could not be built; the running deployment was left unchanged"
 
 if (( sqlite_snapshots )); then snapshot_probe_image; fi
+if [[ -n "$duckdb_directory" ]]; then instance_duckdb_probe; fi
 startup_timing_next replacement passed
 # The launcher is also the restart boundary. Build first so a compilation
 # failure does not interrupt the last known-good HTTP processes.
@@ -883,6 +880,7 @@ fi
 printf 'Building and starting the Schemii HTTPS deployment on 127.0.0.1:%s...\n' "$SCHEMII_TEST_APP_PORT"
 startup_timing_next readiness passed
 if (( sqlite_writable )); then writable_check_identity; fi
+if [[ -n "$duckdb_directory" ]]; then instance_duckdb_check; fi
 if ! docker "${compose_args[@]}" up --detach --remove-orphans --wait --wait-timeout "$SCHEMII_STARTUP_TIMEOUT"; then
   startup_timing_next post-start failed
   printf 'Schemii did not become healthy. Current service state:\n' >&2
@@ -962,6 +960,7 @@ printf 'DB call map: %s/db-map\n' "$SCHEMII_STACK_ORIGIN"
 
 printf 'Accounts: %s/login (first setup token is stored in %s)\n' "$SCHEMII_STACK_ORIGIN" "$SCHEMII_ACCOUNT_SETUP_TOKEN_SECRET_FILE"
 if [[ "$SCHEMII_TEST_APP_PORT" != "$CANONICAL_PORT" ]]; then
+  if [[ -n "$duckdb_directory" ]]; then instance_duckdb_reference; fi
   if (( no_auto_admin )) || [[ "${SCHEMII_AUTO_ADMIN-}" == 0 ]]; then
     printf 'Automatic administrator setup is off for this start. Use the setup token for manual setup.\n'
   else

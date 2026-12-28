@@ -291,6 +291,10 @@ class DuckFiles:
                 updated.strftime("%Y-%m-%dT%H:%M:%SZ"),
             )
 
+    @property
+    def publication(self) -> str:
+        return f"{self._info.snapshot_id}:{self._info.generation}"
+
     def list_available(self, budget: ReadBudget) -> tuple[SnapshotInfo, ...]:
         with _mounted(budget, self._source):
             return (self._info,)
