@@ -1,8 +1,10 @@
 """Runtime routes shared by all product APIs."""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Request, Response, status
 
-from schemii.common.errors import MetadataStorageUnavailableError
+from schemii.common.errors import MetadataCapacityError, MetadataStorageUnavailableError
 
 from schemii.common.metadata.models import Principal, get_current_principal
 
@@ -26,6 +28,16 @@ class ReadinessResponse(ApiModel):
     ready: bool
     metadata: str
     persistence: str
+    reason: (
+        Literal[
+            "starting",
+            "draining",
+            "owner_lost",
+            "metadata_busy",
+            "metadata_unavailable",
+        ]
+        | None
+    ) = None
 
 
 @router.get("/session", response_model=SessionResponse)
@@ -45,6 +57,7 @@ def session(
 @router.get(
     "/readiness",
     response_model=ReadinessResponse,
+    response_model_exclude_none=True,
     responses={
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "model": ReadinessResponse,
@@ -55,18 +68,26 @@ def session(
 def readiness(request: Request, response: Response) -> ReadinessResponse:
     """Report whether this process can currently serve API requests."""
 
-    ready = True
-    try:
-        request.app.state.services.metadata.check_readiness()
-    except MetadataStorageUnavailableError:
-        ready = False
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-    return ReadinessResponse(
-        ready=ready,
-        metadata=request.app.state.services.metadata.storage,
-        persistence=(
-            "durable"
-            if request.app.state.services.metadata.durable
-            else "memory"
-        ),
+    state = request.app.state
+    metadata = state.services.metadata
+    result = ReadinessResponse(
+        ready=True,
+        metadata=metadata.storage,
+        persistence="durable" if metadata.durable else "memory",
     )
+    try:
+        metadata.check_readiness()
+    except MetadataCapacityError:
+        result.reason = "metadata_busy"
+    except MetadataStorageUnavailableError:
+        result.reason = "metadata_unavailable"
+    # Ownership can change while the dependency check is in flight.
+    if not metadata.serving.live:
+        result.reason = "owner_lost"
+    elif not state.accepting:
+        result.reason = "draining"
+    if result.reason:
+        result.ready = False
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        response.headers["Retry-After"] = "1"
+    return result

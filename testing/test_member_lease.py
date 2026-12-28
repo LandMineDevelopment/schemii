@@ -1,0 +1,82 @@
+"""The asynchronous owner must fail closed even with a blocked metadata driver."""
+
+import asyncio
+from threading import Event
+from unittest import IsolatedAsyncioTestCase, main
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from schemii.common.metadata import member_lease
+from schemii.common.metadata.membership import (
+    MemberIdentity,
+    MemberRef,
+    Membership,
+    MembershipLost,
+)
+
+
+class LeaseTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.identity = MemberIdentity(uuid4(), uuid4(), ("api",))
+        self.ref = MemberRef(uuid4(), 1, self.identity.route_id, uuid4())
+        self.ledger = Mock(spec=Membership)
+        self.ledger.join.return_value = self.ref
+        self.lease = member_lease.MemberLease(self.ledger, self.identity)
+
+    async def test_drain_retains_only_existing_controls(self):
+        async with self.lease.admit() as owner:
+            self.assertFalse(owner.accepting)
+            await owner.activate()
+            self.assertTrue(owner.accepting)
+            await owner.drain()
+            self.assertTrue(owner.live)
+            with self.assertRaises(MembershipLost):
+                owner.guard(None)
+            owner.guard(None, existing=True)
+        self.ledger.retire.assert_called_once_with(self.ref)
+        self.assertFalse(owner.live)
+        with self.assertRaises(MembershipLost):
+            async with owner.admit():
+                self.fail("reused a retired incarnation")
+
+    async def test_close_withdraws_before_retirement(self):
+        async with self.lease.admit() as owner:
+            await owner.activate()
+            self.ledger.drain.side_effect = lambda ref: self.assertFalse(
+                owner.accepting
+            )
+        self.ledger.drain.assert_called_once_with(self.ref)
+        self.ledger.retire.assert_called_once_with(self.ref)
+
+    async def test_stalled_heartbeat_withdraws_before_late_ack(self):
+        started, release = Event(), Event()
+
+        def blocked(_ref):
+            started.set()
+            release.wait(3)
+
+        self.ledger.renew.side_effect = blocked
+
+        async def run():
+            async with self.lease.admit() as owner:
+                await owner.activate()
+                await asyncio.Future()
+
+        with patch.object(member_lease, "LEASE_SECONDS", 0.3):
+            worker = asyncio.create_task(run())
+            try:
+                await asyncio.wait_for(self.lease.lost.wait(), 2)
+                self.assertTrue(started.is_set())
+                self.assertFalse(self.lease.accepting)
+                with self.assertRaises(MembershipLost):
+                    self.lease.guard(None, existing=True)
+            finally:
+                release.set()
+                with self.assertRaises(MembershipLost):
+                    await worker
+        self.assertFalse(self.lease.live)
+        self.ledger.retire.assert_not_called()
+
+
+if __name__ == "__main__":
+    main()

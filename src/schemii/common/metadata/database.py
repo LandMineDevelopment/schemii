@@ -19,17 +19,29 @@ from schemii.common.errors import MetadataCapacityError, MetadataStorageUnavaila
 from .config import MetadataConfig
 from .secrets import read_secret_file
 
+_UNAVAILABLE = "Durable metadata is temporarily unavailable"
 METADATA_FAILURES = (psycopg.Error, MetadataStorageUnavailableError)
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 _MIGRATION_LOCK = 0x534348454D4949
-_REPORT_ORIGIN_SHA256 = "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5"
-_IMPORT_SAFETY_SHA256 = "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349"
+_REPORT_ORIGIN_SHA256 = (
+    "195a4c2a5af4b5eb1fc0a5c45070964a787368b72e8a9098e4c5439afda5c5c5"
+)
+_IMPORT_SAFETY_SHA256 = (
+    "0f164c4990be15053bfd6b55509a4403a963a0e8e25222470bd5ff07b0a98349"
+)
 _CONNECTION_FAILURES = (
     psycopg.OperationalError,
     psycopg.InterfaceError,
     # PostgreSQL classifies this enforced connection deadline as InternalError.
     psycopg.errors.IdleInTransactionSessionTimeout,
 )
+
+
+def transaction_active(cursor: Any) -> bool:
+    return (
+        cursor.connection.info.transaction_status
+        == psycopg.pq.TransactionStatus.INTRANS
+    )
 
 
 @dataclass(frozen=True)
@@ -143,9 +155,7 @@ class _AdmittedConnection:
             self._connection.__enter__()
         except _CONNECTION_FAILURES as error:
             self.close()
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from error
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         except BaseException:
             self.close()
             raise
@@ -156,16 +166,12 @@ class _AdmittedConnection:
             try:
                 self._connection.__exit__(exc_type, exc_value, traceback)
             except _CONNECTION_FAILURES as error:
-                raise MetadataStorageUnavailableError(
-                    "Durable metadata is temporarily unavailable"
-                ) from error
+                raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         finally:
             # A failed commit can leave psycopg's context manager without closing.
             self.close()
         if isinstance(exc_value, _CONNECTION_FAILURES):
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from exc_value
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from exc_value
 
     def close(self) -> None:
         with self._close_lock:
@@ -280,9 +286,7 @@ class MetadataConnectionFactory:
                 self._credential_digest = None
                 self._generation += 1
                 self._condition.notify_all()
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from error
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         digest = hashlib.sha256(password.encode()).digest()
         with self._condition:
             if digest != self._credential_digest:
@@ -352,9 +356,7 @@ class MetadataConnectionFactory:
                 self._connection_failures += 1
             self._release()
             if isinstance(error, _CONNECTION_FAILURES):
-                raise MetadataStorageUnavailableError(
-                    "Durable metadata is temporarily unavailable"
-                ) from error
+                raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
             raise
         finally:
             with self._condition:
@@ -380,9 +382,7 @@ class MetadataConnectionFactory:
                 parked = self._park(connection, generation)
             return rows
         except _CONNECTION_FAILURES as error:
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from error
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         finally:
             if not parked:
                 self._close_read(connection)
@@ -412,9 +412,7 @@ class MetadataConnectionFactory:
         except Exception as error:
             with self._condition:
                 self._reset_failures += 1
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from error
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         finally:
             with self._condition:
                 self._reset_seconds += monotonic() - started
@@ -472,9 +470,7 @@ class MetadataConnectionFactory:
                 self._eviction_failures += 1
                 self._unclosed.append(connection)
                 self._condition.notify_all()
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from error
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
 
     def _close_retained(self, retained: list[Any]) -> None:
         for connection in retained:
@@ -552,9 +548,7 @@ class MetadataReadinessProbe:
                 if row is None or int(row["ready"]) != 1:
                     raise RuntimeError("metadata readiness query returned no row")
         except Exception as error:
-            raise MetadataStorageUnavailableError(
-                "Durable metadata is temporarily unavailable"
-            ) from error
+            raise MetadataStorageUnavailableError(_UNAVAILABLE) from error
         finally:
             if connection is not None:
                 connection.close()
@@ -645,7 +639,9 @@ class MetadataMigrator:
             ):
                 plan = (
                     *plan[:45],
-                    replace(safety, version=46, name="0046_workspace_import_safety.sql"),
+                    replace(
+                        safety, version=46, name="0046_workspace_import_safety.sql"
+                    ),
                     replace(report, version=47, name="0047_console_report_origin.sql"),
                     *plan[47:],
                 )
@@ -663,4 +659,4 @@ class MetadataMigrator:
                 raise MetadataMigrationError(
                     "an applied metadata migration does not match this application"
                 )
-        return plan[len(rows):]
+        return plan[len(rows) :]
