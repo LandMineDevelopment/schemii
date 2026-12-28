@@ -2,17 +2,12 @@ import { element, replace } from "#common/dom.js";
 import { GraphViewport } from "#common/graph-viewport.js";
 import { createRelationshipRouter } from "./relationship-path.js";
 import { catalogTableId } from "./workspace-state.js";
+import {
+  CARD_WIDTH, HEADER_HEIGHT, COLUMN_HEIGHT, MAX_CARD_COLUMNS,
+  cardHeight, diagramBounds, initialPositions, nudge, revealOffset,
+} from "./canvas-geometry.js";
 
-const CARD_WIDTH = 302;
-const HEADER_HEIGHT = 42;
-const COLUMN_HEIGHT = 32;
-const MAX_CARD_COLUMNS = 40;
 const MAX_DIAGRAM_RELATIONSHIPS = 1000;
-const MAX_COORDINATE = 1_000_000;
-
-function clamp(value, minimum, maximum) {
-  return Math.min(maximum, Math.max(minimum, value));
-}
 
 function namesLabel(singular, plural, names) {
   if (names.length === 1) return `${singular}: ${names[0]}`;
@@ -166,27 +161,6 @@ function displayType(type) {
     .replace(/^timestamp without time zone$/, "timestamp");
 }
 
-function initialPositions(tables) {
-  const positions = new Map();
-  const columnCount = Math.min(10, Math.max(3, Math.ceil(Math.sqrt(tables.length))));
-  const columnHeights = Array.from({ length: columnCount }, () => 90);
-  for (const table of tables) {
-    const column = columnHeights.indexOf(Math.min(...columnHeights));
-    const y = clamp(columnHeights[column], -MAX_COORDINATE, MAX_COORDINATE);
-    positions.set(catalogTableId(table), { x: clamp(90 + column * 350, -MAX_COORDINATE, MAX_COORDINATE), y });
-    const visibleRows = Math.min(table.columns.length, MAX_CARD_COLUMNS)
-      + (table.columns.length > MAX_CARD_COLUMNS ? 1 : 0);
-    columnHeights[column] += HEADER_HEIGHT + visibleRows * COLUMN_HEIGHT + 80;
-  }
-  return positions;
-}
-
-function cardHeight(table) {
-  const visibleRows = Math.min(table.columns.length, MAX_CARD_COLUMNS)
-    + (table.columns.length > MAX_CARD_COLUMNS ? 1 : 0);
-  return HEADER_HEIGHT + visibleRows * COLUMN_HEIGHT + 2;
-}
-
 export class CatalogCanvas {
   constructor({
     canvas,
@@ -211,10 +185,8 @@ export class CatalogCanvas {
       ["unique", "Single-column unique key"], ["composite-unique", "Composite unique key"],
       ["composite-foreign", "Composite foreign key"],
     ].map(([kind, label]) => element("span", {}, [badgeSymbol({ kind, label }), label])));
-    this.stage = stage;
     this.layer = layer;
     this.lines = lines;
-    this.zoomOutput = zoomOutput;
     this.onSelect = onSelect;
     this.onRelationshipColumnSelect = onRelationshipColumnSelect;
     this.onKeyColumnSelect = onKeyColumnSelect;
@@ -293,7 +265,7 @@ export class CatalogCanvas {
   }
 
   setCatalog(catalog, serverPositions = [], selectedTableId = null) {
-    this.discardDrag();
+    this.viewport.cancelInteractions();
     this.catalog = catalog;
     this.tableById = new Map(catalog.tables.map(table => [catalogTableId(table), table]));
     this.tableIdByName = new Map(catalog.tables.map(table => [table.name, catalogTableId(table)]));
@@ -302,12 +274,7 @@ export class CatalogCanvas {
       table.name,
       new Map(table.columns.map((column, index) => [column.name, Math.min(index, MAX_CARD_COLUMNS)])),
     ]));
-    const saved = new Map(serverPositions.map(position => [position.name, { x: position.x, y: position.y }]));
-    const generated = initialPositions(catalog.tables);
-    this.positions = new Map(catalog.tables.map(table => {
-      const tableId = catalogTableId(table);
-      return [tableId, saved.get(table.name) || generated.get(tableId)];
-    }));
+    this.positions = initialPositions(catalog.tables, serverPositions);
     this.selectedId = this.tableById.has(selectedTableId) ? selectedTableId : null;
     this.updateDiagramRelationships();
     this.render();
@@ -315,6 +282,7 @@ export class CatalogCanvas {
 
   setPositions(serverPositions = []) {
     if (!this.catalog) return;
+    this.viewport.cancelNodeDrag();
     const saved = new Map(serverPositions.map(position => [position.name, { x: position.x, y: position.y }]));
     let changed = false;
     for (const table of this.catalog.tables) {
@@ -439,7 +407,7 @@ export class CatalogCanvas {
         card.append(row);
       }
       card.addEventListener("click", () => this.select(tableId, { notify: true }));
-      card.addEventListener("keydown", event => this.handleCardKeydown(event, table.name, tableId));
+      card.addEventListener("keydown", event => this.handleCardKeydown(event, tableId));
       this.cards.set(tableId, card);
       this.layer.append(card);
     }
@@ -642,15 +610,9 @@ export class CatalogCanvas {
   revealElement(element) {
     if (this.drag || !element) return false;
     this.viewport.flushView();
-    const { right = 0, bottom = 0 } = this.getViewportInsets();
-    const viewport = this.canvas.getBoundingClientRect();
-    const bounds = element.getBoundingClientRect();
-    const offset = (start, end, low, high) => {
-      if (start < low || end - start > high - low) return low - start;
-      return Math.min(0, high - end);
-    };
-    const dx = offset(bounds.left, bounds.right, viewport.left + 12, viewport.right - right - 12);
-    const dy = offset(bounds.top, bounds.bottom, viewport.top + 12, viewport.bottom - bottom - 12);
+    const { dx, dy } = revealOffset(
+      element.getBoundingClientRect(), this.canvas.getBoundingClientRect(), this.getViewportInsets(),
+    );
     if (!dx && !dy) return false;
     this.view = { ...this.view, x: this.view.x + dx, y: this.view.y + dy };
     return true;
@@ -682,9 +644,8 @@ export class CatalogCanvas {
     this.select(table, { focus: true, notify: true });
   }
 
-  startDrag(event, value, card) {
+  startDrag(event, tableId, card) {
     if (!this.interactive) return;
-    const tableId = this.resolveTableId(value);
     const table = this.tableById.get(tableId);
     const position = this.positions.get(tableId);
     if (!table || !position) return;
@@ -692,71 +653,37 @@ export class CatalogCanvas {
       key: tableId,
       element: card,
       position,
-      constrain: candidate => ({
-        x: clamp(candidate.x, -MAX_COORDINATE, MAX_COORDINATE),
-        y: clamp(candidate.y, -MAX_COORDINATE, MAX_COORDINATE),
-      }),
       onStart: () => this.select(tableId),
       onFrame: () => this.drawRelationships({ dragging: table.name }),
       onCancel: () => this.drawRelationships({ dragging: table.name }),
-      onCommit: next => {
-        this.positions.set(tableId, next);
-        // A moved card can block an unrelated link. Keep drag frames incremental.
-        this.drawRelationships({ geometryOnly: true });
-        this.onPositionsChanged();
-      },
+      onCommit: next => this.commitPosition(tableId, next),
     });
   }
 
-  moveDrag(event) {
-    this.viewport.moveNodeDrag(event);
+  commitPosition(tableId, next) {
+    this.positions.set(tableId, next);
+    // A moved card can block an unrelated link. Keep drag frames incremental.
+    this.drawRelationships({ geometryOnly: true });
+    this.onPositionsChanged();
   }
 
-  scheduleDragRender() {
-    this.viewport.scheduleNodeDragRender();
-  }
-
-  renderDrag(drag, { commit = false } = {}) {
-    this.viewport.renderNodeDrag(drag, { commit });
-  }
-
-  endDrag(event) {
-    this.viewport.endNodeDrag(event);
-  }
-
-  discardDrag() {
-    this.viewport.cancelNodeDrag();
-  }
-
-  handleCardKeydown(event, name, tableId = this.resolveTableId(name)) {
-    if (!this.interactive) return;
+  handleCardKeydown(event, tableId) {
+    if (!this.interactive || this.drag) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       this.select(tableId, { notify: true });
       return;
     }
-    const delta = {
-      ArrowLeft: [-1, 0],
-      ArrowRight: [1, 0],
-      ArrowUp: [0, -1],
-      ArrowDown: [0, 1],
-    }[event.key];
-    if (!delta) return;
+    const position = this.positions.get(tableId);
+    const next = nudge(position, event);
+    if (!next) return;
     event.preventDefault();
     this.select(tableId);
-    const step = event.shiftKey ? 32 : 8;
-    const position = this.positions.get(tableId);
-    const next = {
-      x: clamp(position.x + delta[0] * step, -MAX_COORDINATE, MAX_COORDINATE),
-      y: clamp(position.y + delta[1] * step, -MAX_COORDINATE, MAX_COORDINATE),
-    };
     if (next.x === position.x && next.y === position.y) return;
-    this.positions.set(tableId, next);
     const card = this.cards.get(tableId);
     card.style.left = `${next.x}px`;
     card.style.top = `${next.y}px`;
-    this.drawRelationships({ geometryOnly: true });
-    this.onPositionsChanged();
+    this.commitPosition(tableId, next);
   }
 
   getPositions() {
@@ -854,31 +781,12 @@ export class CatalogCanvas {
     }
   }
 
-  applyView() {
-    this.viewport.applyView();
-  }
-
   setInteractive(interactive) {
+    if (!interactive) this.viewport.cancelInteractions();
     if (this.interactive === interactive) return;
     this.interactive = interactive;
     this.canvas.classList.toggle("is-loading", !interactive);
     for (const card of this.cards.values()) card.setAttribute("aria-disabled", interactive ? "false" : "true");
-  }
-
-  startPan(event) {
-    this.viewport.startPan(event);
-  }
-
-  movePan(event) {
-    this.viewport.movePan(event);
-  }
-
-  endPan(event) {
-    this.viewport.endPan(event);
-  }
-
-  handleWheel(event) {
-    this.viewport.handleWheel(event);
   }
 
   zoomBy(amount) {
@@ -888,29 +796,18 @@ export class CatalogCanvas {
     const centerX = Math.max(120, (this.canvas.clientWidth - reserved) / 2);
     const centerY = this.canvas.clientHeight / 2;
     const bounds = this.canvas.getBoundingClientRect();
-    this.zoomAt(amount, bounds.left + centerX, bounds.top + centerY);
-  }
-
-  zoomAt(amount, clientX, clientY) {
-    return this.viewport.zoomAt(amount, clientX, clientY);
+    this.viewport.zoomAt(amount, bounds.left + centerX, bounds.top + centerY);
   }
 
   fit() {
     if (!this.catalog?.tables.length) return false;
-    const entries = this.catalog.tables.map(table => {
-      const position = this.positions.get(catalogTableId(table));
-      return { ...position, width: this.measuredCardWidth, height: cardHeight(table) };
-    });
-    const minX = Math.min(...entries.map(item => item.x));
-    const minY = Math.min(...entries.map(item => item.y));
-    const maxX = Math.max(...entries.map(item => item.x + item.width));
-    const maxY = Math.max(...entries.map(item => item.y + item.height));
+    const bounds = diagramBounds(this.catalog.tables, this.positions, this.measuredCardWidth);
     const insets = this.getViewportInsets();
     const left = 24;
     const top = 24;
     const right = Math.max(24, Number(insets.right) || 0);
     const bottom = 24 + (insets.bottom || 0);
-    return this.viewport.fitBounds({ minX, minY, maxX, maxY }, {
+    return this.viewport.fitBounds(bounds, {
       left,
       top,
       right,

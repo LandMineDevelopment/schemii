@@ -185,3 +185,30 @@ for (const viewport of [desktop, phone]) {
     assert.deepEqual(await page.evaluate(() => diagram.getPositions()), moved);
   });
 }
+
+for (const viewport of [desktop, phone]) {
+  test(`changing the layout cancels pointer capture and keeps custom positions at ${viewport.width}px`, async t => {
+    const page = await mount(t, viewport);
+    await page.evaluate(() => {
+      diagram.view = { x: -70, y: -70, zoom: 1 };
+      window.commits = 0;
+      diagram.onPositionsChanged = () => window.commits++;
+    });
+    const head = page.locator('.table-card[data-table-name="authors"] .table-head');
+    const bounds = await head.boundingBox();
+    await page.mouse.move(bounds.x + 50, bounds.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 100, bounds.y + 40);
+    assert.ok(await page.evaluate(() => Boolean(diagram.drag)));
+    await page.evaluate(() => {
+      positions[0].x = positions[1].x;
+      positions[0].y = positions[1].y;
+      diagram.setPositions(positions);
+      diagram.clearSelection();
+      diagram.fit();
+    });
+    await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => [commits, diagram.drag, diagram.selectedId]), [0, null, null]);
+    assert.deepEqual(await page.evaluate(() => diagram.getPositions()), await page.evaluate(() => positions));
+  });
+}

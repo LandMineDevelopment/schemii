@@ -24,7 +24,7 @@ function importNotes(issues) {
 
 export function createWorkspacePicker({
   api, state, openDialog, askConfirmation, showToast, errorToast, openConnections,
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, snapshots, working, loadConnections,
+  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
 }) {
   const dialog = byId("workspaces-dialog");
   const filter = byId("workspace-filter");
@@ -209,7 +209,7 @@ export function createWorkspacePicker({
       input.disabled = save.disabled = cancel.disabled = true;
       try {
         const updated = await api.renameWorkspace(workspace.id, { name, expectedRevision: workspace.revision });
-        if (state.activeWorkspace?.id === updated.id) { state.activeWorkspace = updated; updateHeader(); }
+        if (state.activeWorkspace?.id === updated.id) onRename(updated);
         remember(updated);
         showToast("Workspace renamed.");
       } catch (error) {
@@ -233,7 +233,6 @@ export function createWorkspacePicker({
   async function deleteWorkspaceRecord(workspace) {
     await api.deleteWorkspace(workspace.id, workspace.revision);
     state.workspaces = state.workspaces.filter(item => item.id !== workspace.id);
-    if (state.preservedLayout?.workspaceId === workspace.id) state.preservedLayout = null;
     if (state.activeWorkspace?.id === workspace.id) clearActiveWorkspace();
     renderWorkspaces();
   }

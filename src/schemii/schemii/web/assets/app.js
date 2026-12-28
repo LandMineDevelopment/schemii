@@ -13,9 +13,6 @@ import { ApiError } from "#common/http.js";
 import { CatalogCanvas } from "./canvas.js";
 import {
   createDesignTable,
-  designLayoutContent,
-  designPositions,
-  restoreDesignPositions,
   designToCatalog,
   saveDesignRoutine,
   saveDesignTrigger,
@@ -78,11 +75,12 @@ import { createMigrationReviewController } from "./migration-review.js";
 import { createSqlConsole } from "./sql-console.js";
 import { adaptWorkspaceActions, bindWorkspaceIdentity, bindToolScrolling, syncWorkspaceToolbar } from "./workspace-toolbar.js";
 import { createDesignEditorControllers } from "./design-editors.js";
-import { bindCanvasFitControl } from "./loading-controls.js";
+import { bindWorkspaceCamera } from "./canvas-controls.js";
+import { bindLayoutControls } from "./layout-controls.js";
+import { createWorkspaceLayout } from "./workspace-layout.js";
 
 const byId = id => document.getElementById(id);
 const dialogFocus = createDialogFocusController(document);
-const DEFAULT_CANVAS_VIEW = Object.freeze({ x: -54, y: -56, zoom: 1 });
 const linkedSqlDraft = takeLinkedSqlDraft();
 
 const elements = {
@@ -430,28 +428,32 @@ const state = {
   selectedTableId: null,
   selectedViewId: null,
   activeLayer: "tables",
-  layoutTimer: null,
-  layoutSaving: false,
-  layoutSavePromise: null,
-  layoutSaveGeneration: 0,
-  layoutDirty: false,
-  layoutVersion: 0,
-  layoutConflict: false,
-  layoutConflictKind: null,
-  layoutError: null,
-  preservedLayout: null,
   confirmCallback: null,
   confirmCancelCallback: null,
   confirmBusy: false,
   toastTimer: null,
-  canvasResizeFrame: null,
-  preferenceTimer: null,
   layerNavigationGeneration: 0,
   restoringNavigation: false,
 };
 
 const navigationHistory = createWorkspaceNavigationHistory(window.history);
 const workspaceNavigation = createWorkspaceNavigationController();
+const commitWorkspaceState = createWorkspaceStateCommitter({
+  state,
+  projectDesign: designToCatalog,
+  notify: notifyWorkspaceTransition,
+});
+
+const workspaceLayout = createWorkspaceLayout({
+  state, api, commitWorkspaceState, askConfirmation, showToast,
+  getPositions: () => canvas.getPositions(),
+  loadConnections: () => loadConnections(),
+  onChange() {
+    renderCatalogState();
+    updateHeader();
+  },
+});
+const { flush: flushLayoutBeforeTransition } = workspaceLayout;
 const designEditors = createDesignEditorControllers({
   api,
   state,
@@ -790,7 +792,7 @@ const canvas = new CatalogCanvas({
   onRelationshipColumnSelect: (table, column) => authoring.handleRelationshipColumnSelection(table, column),
   onKeyColumnSelect: (table, column) => authoring.handleKeyColumnSelection(table, column),
   onIndexColumnSelect: (table, column) => authoring.handleIndexColumnSelection(table, column),
-  onPositionsChanged: positionsChanged,
+  onPositionsChanged: workspaceLayout.changed,
   onRelationshipVisibilityChanged: (shown, available) => {
     elements.relationshipOutput.hidden = shown === available;
     elements.relationshipOutput.textContent = shown === available
@@ -798,21 +800,12 @@ const canvas = new CatalogCanvas({
       : `${shown.toLocaleString()} of ${available.toLocaleString()} relationships shown`;
   },
 });
-const updateFitAvailability = bindCanvasFitControl({
-  button: elements.fitButton,
-  canvas,
-  getState: () => state,
-  showToast,
-  onFit: scheduleCanvasViewPersistence,
+const camera = bindWorkspaceCamera({
+  elements, state, canvas, workspaceStorage, restoring: isRestoringWorkspaceNavigation, showToast,
 });
-
-function workspaceCanvasPositions(metadata = {}) {
-  if (metadata.canvasPositions) return metadata.canvasPositions;
-  if (state.catalog?.source === "design" && state.design && state.designLayout) {
-    return designPositions(state.design, state.designLayout);
-  }
-  return canvas.getPositions();
-}
+const layoutControls = bindLayoutControls({
+  elements, state, canvas, layout: workspaceLayout, loadActiveDesign, showToast,
+});
 
 function notifyWorkspaceTransition(transition, metadata = {}) {
   if (transition.changed.activeWorkspace) assistant.setWorkspace(state.activeWorkspace?.id ?? null);
@@ -826,10 +819,10 @@ function notifyWorkspaceTransition(transition, metadata = {}) {
   if (transition.changed.selectedViewId) views.resetOutput();
   const catalogSurfaceChanged = transition.changed.catalog || transition.changed.designLayout;
   if (metadata.canvas !== false && (catalogSurfaceChanged || metadata.canvasPositions)) {
-    if (state.catalog && metadata.canvasMode === "positions") {
-      canvas.setPositions(workspaceCanvasPositions(metadata));
-    } else if (state.catalog) {
-      canvas.setCatalog(state.catalog, workspaceCanvasPositions(metadata), state.selectedTableId);
+    if (state.catalog) {
+      const positions = metadata.canvasPositions ?? workspaceLayout.positions();
+      if (metadata.canvasMode === "positions") canvas.setPositions(positions);
+      else canvas.setCatalog(state.catalog, positions, state.selectedTableId);
     } else canvas.clear();
   }
   if (transition.changed.catalog || transition.changed.activeWorkspace || transition.changed.selectedViewId) {
@@ -839,17 +832,10 @@ function notifyWorkspaceTransition(transition, metadata = {}) {
     updateHeader();
     return;
   }
-  renderConflict();
   renderCatalogSurfaces();
   renderCatalogState();
   updateHeader();
 }
-
-const commitWorkspaceState = createWorkspaceStateCommitter({
-  state,
-  projectDesign: designToCatalog,
-  notify: notifyWorkspaceTransition,
-});
 
 function beginWorkspaceMutation() {
   const operation = workspaceOperations.beginMutation();
@@ -904,7 +890,7 @@ function selectedDesignTable() {
 
 function updateDesignControls() {
   const designWorkspace = isDesignWorkspace();
-  const busy = state.catalogLoading || state.designSubmitting || state.historySubmitting || state.layoutConflict || tableEditor.hasDraft;
+  const busy = state.catalogLoading || state.designSubmitting || state.historySubmitting || workspaceLayout.status.layoutConflict || tableEditor.hasDraft;
   const selected = selectedDesignTable();
   const hasTargetKey = state.design?.content.tables.some(table => (
     table.keys.some(key => key.kind === "primary" || key.kind === "unique")
@@ -983,35 +969,12 @@ function syncWorkspaceNavigation(historyMode = "replace") {
   navigationHistory.write(historyMode, next);
 }
 
-function persistCanvasView() {
-  window.clearTimeout(state.preferenceTimer);
-  state.preferenceTimer = null;
-  if (!state.activeWorkspace) return;
-  updateWorkspacePreferences(workspaceStorage(), state.activeWorkspace.id, {
-    camera: { ...canvas.view },
-  });
-}
-
-function scheduleCanvasViewPersistence() {
-  if (!state.activeWorkspace || isRestoringWorkspaceNavigation()) return;
-  window.clearTimeout(state.preferenceTimer);
-  state.preferenceTimer = window.setTimeout(persistCanvasView, 120);
-}
-
 function persistInspectorState(paneState) {
   if (!inspectorPreferenceReady || isRestoringWorkspaceNavigation() || !state.activeWorkspace) return;
   if (!["expanded", "minimized", "dismissed"].includes(paneState)) return;
   updateWorkspacePreferences(workspaceStorage(), state.activeWorkspace.id, {
     inspector: paneState,
   });
-}
-
-function restoreCanvasView(workspaceId) {
-  const preferences = readWorkspacePreferences(workspaceStorage(), workspaceId);
-  canvas.view = preferences.camera || (window.matchMedia("(max-width: 680px)").matches
-    ? { x: Math.min(-54, (window.innerWidth - canvas.measuredCardWidth) / 2 - 100), y: -78, zoom: 1 }
-    : DEFAULT_CANVAS_VIEW);
-  return preferences;
 }
 
 function applyWorkspaceNavigation(navigation) {
@@ -1084,18 +1047,16 @@ async function restoreWorkspaceNavigation(navigation, {
 }
 
 function updateHeader() {
-  updateFitAvailability();
+  camera.updateFit();
   const designWorkspace = isDesignWorkspace();
-  identity.update(state);
-  elements.saveLayoutButton.disabled = !state.catalog || state.catalogLoading || state.layoutSaving || state.layoutConflict;
+  identity.update({ ...state, ...workspaceLayout.status });
+  layoutControls.update();
   elements.refreshCatalogButton.disabled = state.catalogLoading
     || state.designSubmitting
     || state.historySubmitting
     || workspaceOperations.isMutating();
   elements.refreshCatalogButton.dataset.uiTooltip = designWorkspace ? "Refresh saved design" : "Open workspaces";
   elements.refreshCatalogButton.setAttribute("aria-label", elements.refreshCatalogButton.dataset.uiTooltip);
-  elements.reloadConflictButton.disabled = state.catalogLoading;
-  elements.applyConnectionLayoutButton.disabled = state.catalogLoading;
   updateDesignControls();
   tableEditor.updateActions();
   elements.downloadCatalogLabel.textContent = designWorkspace ? "Download desired design JSON" : "Download live catalog JSON";
@@ -1156,39 +1117,19 @@ function renderCatalogState() {
   }
   if (state.catalogError) {
     const panel = errorPanel(state.catalogError, { retryLabel: "Retry catalog", onRetry: refreshCatalog });
-    if (hasUnsavedPositions()) {
+    if (workspaceLayout.hasDraft()) {
       panel.append(element("p", { text: "Your unsaved positions are still here. Retry to review them on the refreshed design." }));
     }
     elements.catalogState.append(panel);
     return;
   }
-  if (state.layoutError && !state.layoutConflict) {
-    const panel = errorPanel(state.layoutError, { retryLabel: "Retry layout save", onRetry: saveLayout });
-    const reload = element("button", { className: "ui-button compact", type: "button", text: "Reload saved design and layout" });
-    reload.addEventListener("click", () => loadActiveDesign({ discardPositions: true }));
-    panel.append(reload);
-    elements.catalogState.append(panel);
+  const failure = layoutControls.failurePanel();
+  if (failure) {
+    elements.catalogState.append(failure);
     return;
   }
   if (state.catalog && !state.catalog.tables.length) {
     elements.catalogState.append(stateCard("+", "Start with a table", "Add columns and choose a primary key to start your diagram.", "Create table", () => openDesignTableEditor()));
-  }
-}
-
-function renderConflict(error = null) {
-  elements.conflictBanner.hidden = !state.layoutConflict;
-  const reviewing = state.layoutConflictKind === "review";
-  elements.conflictMessage.replaceChildren(
-    element("strong", { text: reviewing ? "Review table positions" : "Layout conflict" }),
-    document.createTextNode(reviewing
-      ? " Keep your unsaved positions or reload the server layout."
-      : " Local table positions are preserved and saving has stopped."),
-  );
-  elements.applyConnectionLayoutButton.hidden = !reviewing;
-  elements.conflictBanner.querySelector(".error-panel")?.remove();
-  if (state.layoutConflict && error) {
-    elements.conflictMessage.after(errorPanel(error));
-    canvas.revealElement(canvas.cards.get(canvas.selectedId));
   }
 }
 
@@ -1222,7 +1163,7 @@ async function bootstrap() {
   const layerGeneration = state.layerNavigationGeneration;
   setLayerState(requestedNavigation.layer);
   state.startupComplete = false;
-  updateFitAvailability();
+  camera.updateFit();
   renderCatalogState();
   try {
     await Promise.all([loadRuntime(), loadConnections(), loadWorkspaces()]);
@@ -1298,22 +1239,16 @@ function clearInspection() {
   relationPreview.close();
 }
 
-function clearActiveWorkspace({ historyMode = "replace" } = {}) {
-  designEditors.discardDrafts();
-  const workspaceId = state.activeWorkspace?.id;
-  persistCanvasView();
+function resetWorkspace(activeWorkspace, { preserve = false } = {}) {
   workspaceOperations.invalidate();
   clearInspection();
-  resetLayoutSaveState();
+  workspaceLayout.reset({ preserve });
   state.columnOrderModes.clear();
   state.catalogError = null;
   state.catalogLoading = false;
-  state.layoutConflict = false;
-  state.layoutConflictKind = null;
-  if (state.preservedLayout?.workspaceId === workspaceId) state.preservedLayout = null;
   authoring.cancelColumnAuthoring();
   commitWorkspaceState({
-    activeWorkspace: null,
+    activeWorkspace,
     design: null,
     designLayout: null,
     designHistory: null,
@@ -1322,50 +1257,17 @@ function clearActiveWorkspace({ historyMode = "replace" } = {}) {
     selectedTableId: null,
     selectedViewId: null,
   });
+}
+
+function clearActiveWorkspace({ historyMode = "replace" } = {}) {
+  designEditors.discardDrafts();
+  camera.persist();
+  resetWorkspace(null);
   syncWorkspaceNavigation(historyMode);
 }
 
-function resetLayoutSaveState() {
-  window.clearTimeout(state.layoutTimer);
-  state.layoutSaveGeneration += 1;
-  state.layoutSaving = false;
-  state.layoutSavePromise = null;
-  state.layoutDirty = false;
-  state.layoutError = null;
-}
-
-function hasUnsavedPositions() {
-  return Boolean(state.layoutDirty || state.layoutSaving || state.layoutError || state.layoutConflict || state.preservedLayout);
-}
-
-function currentLayoutDraft() {
-  if (!state.activeWorkspace || !hasUnsavedPositions()) return null;
-  const workspaceId = state.activeWorkspace.id;
-  // Between invalidation and a successful load only the preserved draft exists.
-  if (!state.design) return state.preservedLayout?.workspaceId === workspaceId ? state.preservedLayout : null;
-  return { workspaceId, content: designLayoutContent(state.design, canvas.getPositions()) };
-}
-
 function invalidateActiveCatalog() {
-  state.preservedLayout = currentLayoutDraft();
-  workspaceOperations.invalidate();
-  clearInspection();
-  resetLayoutSaveState();
-  state.columnOrderModes.clear();
-  state.catalogError = null;
-  state.catalogLoading = false;
-  state.layoutConflict = false;
-  state.layoutConflictKind = null;
-  authoring.cancelColumnAuthoring();
-  commitWorkspaceState({
-    design: null,
-    designLayout: null,
-    designHistory: null,
-    catalog: null,
-    databaseCatalog: null,
-    selectedTableId: null,
-    selectedViewId: null,
-  });
+  resetWorkspace(state.activeWorkspace, { preserve: true });
 }
 
 async function openWorkspace(workspace, { historyMode = "push", navigationRequest = null } = {}) {
@@ -1373,29 +1275,12 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
   try {
     if (!await flushLayoutBeforeTransition(workspace.id) || !request.isCurrent()) return false;
     if (!await designEditors.requestDiscardDrafts() || !request.isCurrent()) return false;
-    persistCanvasView();
-    workspaceOperations.invalidate();
-    clearInspection();
-    resetLayoutSaveState();
-    state.columnOrderModes.clear();
-    state.catalogError = null;
-    state.layoutConflict = false;
-    state.layoutConflictKind = null;
-    authoring.cancelColumnAuthoring();
-    commitWorkspaceState({
-      activeWorkspace: workspace,
-      design: null,
-      designLayout: null,
-      designHistory: null,
-      catalog: null,
-      databaseCatalog: null,
-      selectedTableId: null,
-      selectedViewId: null,
-    });
+    camera.persist();
+    resetWorkspace(workspace, { preserve: workspace.id === state.activeWorkspace?.id });
     syncWorkspaceNavigation(historyMode);
     await loadActiveDesign();
     if (!request.isCurrent() || state.activeWorkspace?.id !== workspace.id) return false;
-    if (state.catalog) restoreCanvasView(workspace.id);
+    if (state.catalog) camera.restore(workspace.id);
     return true;
   } finally {
     if (!navigationRequest) request.finish();
@@ -1417,15 +1302,8 @@ async function loadActiveDesign({ discardPositions = false } = {}) {
     });
     if (!request.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
     state.catalogError = null;
-    const local = discardPositions ? null : currentLayoutDraft();
-    const { positions, needsReview } = restoreDesignPositions(design, layout, local);
-    // A save for the previous snapshot must not replace this layout or end its review.
-    resetLayoutSaveState();
-    state.preservedLayout = null;
-    state.layoutConflict = needsReview;
-    state.layoutConflictKind = needsReview ? "review" : null;
     commitWorkspaceState({ design, designLayout: layout, designHistory: history, databaseCatalog: null }, {
-      canvasPositions: positions,
+      canvasPositions: workspaceLayout.restore(design, layout, { discardPositions }),
     });
     const navigation = readWorkspaceNavigation(window.location.href);
     // An enclosing navigation restore owns the final selection after loading.
@@ -1456,20 +1334,15 @@ async function refreshCatalog() {
     return;
   }
   if (state.catalogError) return loadActiveDesign();
-  if (state.layoutConflict) {
+  if (workspaceLayout.status.layoutConflict) {
     showToast("Resolve the layout conflict before refreshing the design.", { error: true });
     return;
   }
-  if (state.layoutSaving || state.layoutDirty) {
+  if (workspaceLayout.hasDraft()) {
     showToast("Wait for the pending layout save before refreshing the catalog.");
     return;
   }
   await loadActiveDesign();
-}
-
-function reloadConflict() {
-  if (!state.activeWorkspace || !state.layoutConflict || state.catalogLoading) return;
-  loadActiveDesign({ discardPositions: true });
 }
 
 function customColumnOrder(tableName) {
@@ -1521,7 +1394,7 @@ function updateLiveColumnOrder(tableName, columnNames, details = {}) {
   refreshColumnDisplay({
     focusSortKey: details.input === "keyboard" ? details.sortKey : null,
   });
-  positionsChanged();
+  workspaceLayout.changed();
 }
 
 function resetLiveColumnOrder(tableName) {
@@ -1539,7 +1412,7 @@ function resetLiveColumnOrder(tableName) {
   ));
   state.columnOrderModes.set(tableName, "database");
   refreshColumnDisplay();
-  positionsChanged();
+  workspaceLayout.changed();
   showToast(`${tableName} now follows PostgreSQL database order.`);
 }
 
@@ -1613,132 +1486,6 @@ function selectTable(value, { historyMode = "push" } = {}) {
   else inspectorPane.setAvailable(false, { reset: true });
   updateDesignControls();
   syncWorkspaceNavigation(historyMode);
-}
-
-function positionsChanged() {
-  if (!state.activeWorkspace || !state.catalog || state.catalogLoading) return;
-  state.layoutDirty = true;
-  state.layoutError = null;
-  state.layoutVersion += 1;
-  identity.update(state);
-  renderCatalogState();
-  if (state.layoutConflict) return;
-  window.clearTimeout(state.layoutTimer);
-  state.layoutTimer = window.setTimeout(saveLayout, 550);
-}
-
-async function saveLayout() {
-  window.clearTimeout(state.layoutTimer);
-  if (!state.layoutDirty || state.layoutSaving || state.layoutConflict || !state.activeWorkspace || !state.catalog) return;
-  const workspaceId = state.activeWorkspace.id;
-  if (!state.design || !state.designLayout) {
-    state.layoutError = new Error("The saved design layout is unavailable. Refresh the design before saving positions");
-    renderCatalogState();
-    updateHeader();
-    return;
-  }
-  const version = state.layoutVersion;
-  const saveGeneration = state.layoutSaveGeneration;
-  const positions = canvas.getPositions();
-  state.layoutSaving = true;
-  state.layoutError = null;
-  renderCatalogState();
-  updateHeader();
-  const savePromise = api.replaceDesignLayout(workspaceId, {
-    expectedLayoutRevision: state.designLayout.revision,
-    expectedDesignRevision: state.design.revision,
-    content: designLayoutContent(state.design, positions, state.designLayout.content.objects),
-  });
-  state.layoutSavePromise = savePromise;
-  try {
-    const result = await savePromise;
-    if (saveGeneration !== state.layoutSaveGeneration || state.activeWorkspace?.id !== workspaceId) return;
-    commitWorkspaceState({ designLayout: result }, { render: false, canvas: false });
-    state.layoutDirty = state.layoutVersion !== version;
-    state.layoutError = null;
-  } catch (error) {
-    if (saveGeneration !== state.layoutSaveGeneration || state.activeWorkspace?.id !== workspaceId) return;
-    state.layoutDirty = true;
-    state.layoutError = error;
-    if (error instanceof ApiError && error.status === 409 && error.code === "design_layout_conflict") {
-      state.layoutConflict = true;
-      state.layoutConflictKind = "design";
-      state.layoutError = null;
-      renderConflict(error);
-    } else if (error instanceof ApiError && error.status === 409 && error.code === "workspace_conflict") {
-      state.layoutConflict = true;
-      state.layoutConflictKind = "workspace";
-      state.layoutError = null;
-      renderConflict(error);
-    } else if (error instanceof ApiError && error.status === 409 && error.code === "connection_conflict") {
-      state.layoutConflict = true;
-      state.layoutConflictKind = "review";
-      state.layoutError = null;
-      renderConflict(error);
-      await loadConnections();
-    }
-  } finally {
-    if (saveGeneration === state.layoutSaveGeneration && state.activeWorkspace?.id === workspaceId) {
-      state.layoutSaving = false;
-      if (state.layoutSavePromise === savePromise) state.layoutSavePromise = null;
-      renderCatalogState();
-      updateHeader();
-      if (state.layoutDirty && !state.layoutConflict && !state.layoutError) {
-        state.layoutTimer = window.setTimeout(saveLayout, 250);
-      }
-    }
-  }
-}
-
-function applyLayoutToCurrentConnection() {
-  if (state.catalogLoading || !state.layoutConflict || state.layoutConflictKind !== "review") return;
-  state.layoutConflict = false;
-  state.layoutConflictKind = null;
-  state.layoutDirty = true;
-  state.layoutError = null;
-  renderConflict();
-  renderCatalogState();
-  updateHeader();
-  saveLayout();
-}
-
-async function flushLayoutBeforeTransition(nextWorkspaceId = null) {
-  window.clearTimeout(state.layoutTimer);
-  if (state.layoutConflict) {
-    showToast("Resolve the layout conflict before leaving this workspace.", { error: true });
-    return false;
-  }
-  if (state.layoutDirty && !state.layoutSaving) await saveLayout();
-  if (state.layoutSavePromise) await state.layoutSavePromise.catch(() => null);
-  if (hasUnsavedPositions() && !state.preservedLayout) {
-    showToast("The current layout could not be saved. Retry or reload it before leaving this workspace.", { error: true });
-    return false;
-  }
-  const pending = state.preservedLayout;
-  if (pending && pending.workspaceId !== nextWorkspaceId) {
-    const discard = await new Promise(resolve => askConfirmation({
-      title: "Discard unsaved table positions?",
-      message: "Keep your positions and retry loading the current workspace to review them, or discard them to continue.",
-      label: "Discard positions",
-      cancelLabel: "Keep positions",
-      callback: () => resolve(true),
-      onCancel: () => resolve(false),
-    }));
-    if (!discard || state.preservedLayout !== pending) return false;
-    state.preservedLayout = null;
-    renderCatalogState();
-  }
-  return true;
-}
-
-async function saveLayoutImmediately() {
-  if (!state.activeWorkspace || !state.catalog || state.catalogLoading || state.layoutConflict) return;
-  window.clearTimeout(state.layoutTimer);
-  state.layoutDirty = true;
-  state.layoutError = null;
-  state.layoutVersion += 1;
-  await saveLayout();
-  if (!state.layoutDirty && !state.layoutError && !state.layoutConflict) showToast("Layout saved.");
 }
 
 function renderCatalogSurfaces() {
@@ -1840,14 +1587,13 @@ async function replaceActiveDesign(content, {
       return null;
     }
     state.catalogError = null;
-    state.layoutError = null;
     commitWorkspaceState({
       design,
       designLayout: layout,
       designHistory: history,
       selectedTableId,
       selectedViewId,
-    }, { canvasPositions: designPositions(design, layout) });
+    }, { canvasPositions: workspaceLayout.restore(design, layout) });
     completeDesignChangeTransition(targets, prepared, { reveal: revealChanges });
     return design;
   } finally {
@@ -1866,7 +1612,7 @@ function applyDesignHistoryMutation(mutation, { cue = true, render = true } = {}
     }, {
       render: false,
       canvasMode: "positions",
-      canvasPositions: designPositions(mutation.design, mutation.layout),
+      canvasPositions: workspaceLayout.restore(mutation.design, mutation.layout),
     });
     // The optimistic preview keeps its mounted controls. Confirm only its metadata.
     tableEditor.syncRevision();
@@ -1877,7 +1623,7 @@ function applyDesignHistoryMutation(mutation, { cue = true, render = true } = {}
     design: mutation.design,
     designLayout: mutation.layout,
     designHistory: mutation.history,
-  }, { canvasPositions: designPositions(mutation.design, mutation.layout) });
+  }, { canvasPositions: workspaceLayout.restore(mutation.design, mutation.layout) });
   if (cue) showDesignChanges(beforeContent, mutation.design.content);
 }
 
@@ -1894,10 +1640,7 @@ async function applyDesignHistoryPreview(delta, { isCurrent = () => true, mutati
     ...state.design,
     content: afterContent,
   };
-  commitWorkspaceState({ design }, {
-    canvasPositions: designPositions(design, state.designLayout),
-    render: false,
-  });
+  commitWorkspaceState({ design }, { render: false });
   const revealTarget = designChangeRevealTarget(targets, "after");
   const focusedView = revealTarget?.scope === "views"
     ? focusChangedViewState(revealTarget)
@@ -2091,10 +1834,8 @@ async function submitDesignTable(event) {
     elements.designTableDialog.close();
     canvas.select(table.id, { notify: true });
     canvas.locateTable(table.id, { preserveView: true });
-    scheduleCanvasViewPersistence();
-    state.layoutDirty = true;
-    state.layoutVersion += 1;
-    await saveLayout();
+    camera.schedule();
+    await workspaceLayout.saveNow();
     showToast(`Created ${table.name} in design revision ${design.revision}.`);
   } catch (error) {
     replace(elements.designTableStatus, conflictPanel(error));
@@ -2256,7 +1997,6 @@ function bindEvents() {
   elements.newWorkspaceButton.addEventListener("click", () => openWorkspaces({ create: true }));
   elements.workspacesButton.addEventListener("click", openWorkspaces);
   elements.refreshCatalogButton.addEventListener("click", refreshCatalog);
-  elements.saveLayoutButton.addEventListener("click", saveLayoutImmediately);
   elements.downloadCatalogButton.addEventListener("click", downloadCatalog);
   elements.exportDesignSqlButton.addEventListener("click", exportDesignSql);
   elements.createTableButton.addEventListener("click", () => openDesignTableEditor());
@@ -2264,27 +2004,6 @@ function bindEvents() {
   elements.undoDesignButton.addEventListener("click", () => executeDesignHistoryMove("undo"));
   elements.redoDesignButton.addEventListener("click", () => executeDesignHistoryMove("redo"));
   elements.resetDesignButton.addEventListener("click", requestDesignBaselineReset);
-  elements.tablesLayer.addEventListener("focusin", event => {
-    if (event.target.matches(":focus-visible") && canvas.revealElement(event.target)) scheduleCanvasViewPersistence();
-  });
-  elements.tablesLayer.addEventListener("click", event => {
-    const card = event.target.closest(".table-card.selected");
-    if (card && canvas.revealElement(card)) scheduleCanvasViewPersistence();
-  });
-  elements.tablesLayer.addEventListener("keydown", event => {
-    if (event.defaultPrevented && event.target.matches(".table-card") && canvas.revealElement(event.target)) {
-      scheduleCanvasViewPersistence();
-    }
-  });
-  elements.zoomInButton.addEventListener("click", () => canvas.zoomBy(0.1));
-  elements.zoomOutButton.addEventListener("click", () => canvas.zoomBy(-0.1));
-  elements.zoomInButton.addEventListener("click", scheduleCanvasViewPersistence);
-  elements.zoomOutButton.addEventListener("click", scheduleCanvasViewPersistence);
-  for (const type of ["pointerup", "pointercancel", "lostpointercapture", "wheel"]) {
-    elements.canvas.addEventListener(type, scheduleCanvasViewPersistence);
-  }
-  elements.applyConnectionLayoutButton.addEventListener("click", applyLayoutToCurrentConnection);
-  elements.reloadConflictButton.addEventListener("click", reloadConflict);
   document.querySelectorAll("[data-layer]").forEach(button => button.addEventListener("click", () => setLayer(button.dataset.layer)));
 
   elements.addDesignColumnButton.addEventListener("click", () => tableEditor.appendColumn());
@@ -2368,16 +2087,8 @@ function bindEvents() {
   elements.showSqlEditor.addEventListener("click", () => setSqlPane("editor"));
   elements.showSqlResults.addEventListener("click", () => setSqlPane("results"));
 
-  window.addEventListener("resize", () => {
-    if (state.activeLayer !== "tables" || state.canvasResizeFrame !== null) return;
-    state.canvasResizeFrame = window.requestAnimationFrame(() => {
-      state.canvasResizeFrame = null;
-      canvas.refreshGeometry();
-    });
-  });
-  window.addEventListener("pagehide", persistCanvasView);
   window.addEventListener("beforeunload", event => {
-    if (!hasUnsavedPositions()
+    if (!workspaceLayout.hasDraft()
         && !working.hasDraft && !snapshots.hasDraft && !tableEditor.hasDraft && !designEditors.hasDraft && !sqlConsole.hasOpenTransaction()) return;
     event.preventDefault();
     event.returnValue = "";
@@ -2409,7 +2120,7 @@ const tableEditor = createTableEditor({
     design: state.design,
     designSubmitting: state.designSubmitting,
     catalogLoading: state.catalogLoading,
-    layoutConflict: state.layoutConflict,
+    layoutConflict: workspaceLayout.status.layoutConflict,
     editable: isDesignWorkspace(),
   }),
   setSubmitting: value => { state.designSubmitting = value; },
@@ -2443,7 +2154,7 @@ const tableBrowser = createTableBrowser({
     canvas.select(id, { notify: true });
     if (state.selectedTableId !== id) return;
     canvas.locateTable(id);
-    scheduleCanvasViewPersistence();
+    camera.schedule();
   },
 });
 
@@ -2451,7 +2162,8 @@ const working = bindWorkingData({ openDialog, askConfirmation });
 const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant: assistant.working });
 const { openWorkspaces, loadWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions } = createWorkspacePicker({
   api, state, openDialog, askConfirmation, showToast, errorToast, openConnections: () => openConnections(),
-  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, snapshots, working, loadConnections: () => loadConnections(),
+  openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, snapshots, working, loadConnections: () => loadConnections(),
+  onRename: activeWorkspace => commitWorkspaceState({ activeWorkspace }, { render: false, canvas: false }),
 });
 const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
@@ -2475,6 +2187,9 @@ window.addEventListener("pagehide", event => {
   tableBrowser.destroy();
   unbindActions();
   identity.destroy();
+  workspaceLayout.reset();
+  layoutControls.destroy();
+  camera.destroy();
   unbindScrolling();
   connections.destroy();
   impact.destroy();

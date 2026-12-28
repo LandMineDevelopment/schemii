@@ -1,4 +1,5 @@
 import { element, emptyPanel, formatTimestamp, replace } from "#common/dom.js";
+import { bindCanvasControls } from "./canvas-controls.js";
 import { CatalogCanvas } from "./canvas.js";
 import { coverageWarnings } from "./snapshot-coverage.js";
 import { DockPane } from "./ui.js";
@@ -295,16 +296,8 @@ export function createSnapshotDiagram(onMove, onBrowse) {
   }
 
   get("overview").addEventListener("click", overview);
-  get("in").addEventListener("click", () => canvas.zoomBy(0.1));
-  get("out").addEventListener("click", () => canvas.zoomBy(-0.1));
+  bindCanvasControls(canvas, get("in"), get("out"));
   get("fit").addEventListener("click", () => canvas.fit());
-  cards.addEventListener("focusin", event => {
-    if (event.target.matches(":focus-visible")) canvas.revealElement(event.target);
-  });
-  cards.addEventListener("keydown", event => {
-    if (event.defaultPrevented) canvas.revealElement(event.target);
-  });
-  cards.addEventListener("click", event => canvas.revealElement(event.target.closest(".table-card.selected")));
   new ResizeObserver(() => {
     if (current) resizeSnapshotCanvas(canvas);
   }).observe(get("canvas"));
@@ -360,7 +353,6 @@ export function createSnapshotDiagram(onMove, onBrowse) {
     },
     positions: () => canvas.getPositions(),
     setSaving(saving) {
-      if (saving) canvas.discardDrag();
       canvas.setInteractive(!saving);
     },
   };
