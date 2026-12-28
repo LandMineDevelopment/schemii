@@ -154,7 +154,7 @@ class AssistantTurns(TestCase):
             connection_access=SimpleNamespace(),
         )
         chat = repo.create_chat(
-            "owner", "ws_" + "a" * 32, "Chat", "fixture", "model", AiCapabilities()
+            "owner", "ws_" + "a" * 32, "Chat", "fixture", "model", AiCapabilities(design_changes=True)
         )
         turn, _ = repo.create_turn("owner", chat.id, "Read", None, 20)
         identity = "owner", chat.id, turn.id
