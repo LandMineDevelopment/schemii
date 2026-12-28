@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.api.errors import ApiProblem
+from schemii.common.api.streams import CSV_DOWNLOAD
 from schemii.common.query_executions.cancellation import worker_session_check
 from schemii.common.backends.console import (
     ConsoleStatementValidationError,
@@ -309,6 +310,7 @@ def get_console_result_page(
 @router.get(
     "/workspaces/{workspace_id}/console/executions/{execution_id}/results/{result_id}/export.csv",
     response_class=StreamingResponse,
+    responses=CSV_DOWNLOAD,
 )
 def export_console_result_csv(
     workspace_id: str,

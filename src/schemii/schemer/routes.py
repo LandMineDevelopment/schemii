@@ -3,9 +3,11 @@
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.api.streams import CSV_DOWNLOAD, NDJSON_STREAM
 from schemii.common.connections.models import is_file_id
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.api_errors import api_errors
@@ -84,7 +86,7 @@ def plan_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Reque
         return _deliver(services.report_access, plan.document if permissions["edit"] else viewer_plan(plan.document))
 
 
-@router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions")
+@router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions", response_class=StreamingResponse, responses=NDJSON_STREAM)
 async def execute_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Request,
                        tasks: BackgroundTasks,
                        principal: Principal = Depends(get_current_principal)):
@@ -97,7 +99,7 @@ class DashboardExecutionRequest(Contract):
     selections: dict[str, ScopeSelection] | None = Field(default=None, max_length=20)
 
 
-@router.post("/dashboards/{dashboard_id}/executions")
+@router.post("/dashboards/{dashboard_id}/executions", response_class=StreamingResponse, responses=NDJSON_STREAM)
 async def execute_dashboard(dashboard_id: str, body: DashboardExecutionRequest, request: Request,
                             tasks: BackgroundTasks,
                             principal: Principal = Depends(get_current_principal)):
@@ -105,7 +107,7 @@ async def execute_dashboard(dashboard_id: str, body: DashboardExecutionRequest, 
     return await stream_dashboard(dashboard_id, body, request, principal)
 
 
-@router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions/stream")
+@router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions/stream", response_class=StreamingResponse, responses=NDJSON_STREAM)
 async def stream_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Request,
                       principal: Principal = Depends(get_current_principal)):
     from .streaming import response
@@ -118,7 +120,7 @@ async def stream_tile(dashboard_id: str, tile_id: str, body: TileRequest, reques
         return response(services, principal.user_id, model, [{"tileId": tile_id, "plan": plan}])
 
 
-@router.post("/dashboards/{dashboard_id}/executions/stream")
+@router.post("/dashboards/{dashboard_id}/executions/stream", response_class=StreamingResponse, responses=NDJSON_STREAM)
 async def stream_dashboard(dashboard_id: str, body: DashboardExecutionRequest, request: Request,
                            principal: Principal = Depends(get_current_principal)):
     from .streaming import response
@@ -146,7 +148,7 @@ async def stream_dashboard(dashboard_id: str, body: DashboardExecutionRequest, r
         return response(services, principal.user_id, model, tiles, errors)
 
 
-@router.post("/query/stream")
+@router.post("/query/stream", response_class=StreamingResponse, responses=NDJSON_STREAM)
 async def stream_report(body: ReportQuery, request: Request,
                         principal: Principal = Depends(get_current_principal)):
     from .streaming import response
@@ -157,7 +159,37 @@ async def stream_report(body: ReportQuery, request: Request,
         return response(services, principal.user_id, model, [{"tileId": "report", "plan": plan}])
 
 
-@router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/export")
+# This endpoint accepts JSON clients and native browser downloads. Keep the
+# existing manual parser so both paths retain the same validation errors.
+_TILE_SCHEMA = {"$ref": "#/components/schemas/TileRequest"}
+_TILE_EXPORT_BODY = {
+    "required": True,
+    "content": {
+        "application/json": {"schema": _TILE_SCHEMA},
+        "application/x-www-form-urlencoded": {
+            "schema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "string",
+                        "description": "JSON-encoded TileRequest, including expectedRevision.",
+                        "contentMediaType": "application/json",
+                        "contentSchema": _TILE_SCHEMA,
+                    }
+                },
+            }
+        },
+    },
+}
+
+
+@router.post(
+    "/dashboards/{dashboard_id}/tiles/{tile_id}/export",
+    response_class=StreamingResponse,
+    responses=CSV_DOWNLOAD,
+    openapi_extra={"requestBody": _TILE_EXPORT_BODY},
+)
 async def export_tile(dashboard_id: str, tile_id: str, request: Request,
                       principal: Principal = Depends(get_current_principal)):
     """Native browser form downloads avoid constructing an unbounded Blob."""
@@ -181,7 +213,7 @@ async def export_tile(dashboard_id: str, tile_id: str, request: Request,
         return response(services, principal.user_id, model, [{"tileId": tile_id, "plan": plan}], export=True)
 
 
-@router.post("/query/export")
+@router.post("/query/export", response_class=StreamingResponse, responses=CSV_DOWNLOAD)
 async def export_report(body: ReportQuery, request: Request,
                         principal: Principal = Depends(get_current_principal)):
     from .streaming import response

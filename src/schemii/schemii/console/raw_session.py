@@ -18,6 +18,7 @@ from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
+from schemii.common.api.streams import BINARY_DOWNLOAD, BINARY_UPLOAD
 from schemii.common.connections.operations import TargetBinding, TargetOperation
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -29,7 +30,6 @@ from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_so
 from .copy_download import CopyDownload
 from .routes import worker_session_check
 from .service import ConsoleServiceError, check_target, console_access_errors
-
 
 RAW_SESSION_IDLE_SECONDS = 1800
 RAW_SESSION_SWEEP_SECONDS = 30
@@ -819,7 +819,7 @@ def create_upload(workspace_id: str, session_id: str, body: SqlCreate, request: 
     return service(request).ticket(owned(request, principal, workspace_id, session_id), body, "upload")
 
 
-@router.put("/{session_id}/copy/uploads/{ticket_id}")
+@router.put("/{session_id}/copy/uploads/{ticket_id}", openapi_extra=BINARY_UPLOAD)
 async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     """Stream request bytes directly into PostgreSQL COPY without file or row persistence."""
     session = await anyio.to_thread.run_sync(owned, request, principal, workspace_id, session_id)
@@ -918,7 +918,7 @@ def download_status(workspace_id: str, session_id: str, ticket_id: str, request:
     return result
 
 
-@router.get("/{session_id}/copy/downloads/{ticket_id}")
+@router.get("/{session_id}/copy/downloads/{ticket_id}", response_class=StreamingResponse, responses=BINARY_DOWNLOAD)
 def download_copy(workspace_id: str, session_id: str, ticket_id: str, request: Request, principal: Principal = Depends(get_current_principal)) -> StreamingResponse:
     """Stream COPY bytes directly to the browser download manager."""
     session = owned(request, principal, workspace_id, session_id)
@@ -928,7 +928,7 @@ def download_copy(workspace_id: str, session_id: str, ticket_id: str, request: R
     ).response()
 
 
-@router.post("/{session_id}/copy/download")
+@router.post("/{session_id}/copy/download", response_class=StreamingResponse, responses=BINARY_DOWNLOAD)
 def download_copy_direct(workspace_id: str, session_id: str, body: SqlCreate, request: Request, principal: Principal = Depends(get_current_principal)) -> StreamingResponse:
     """With X-Schemii-Copy-Receipt: required, verify X-Schemii-Copy-Ticket status before saving."""
     session = owned(request, principal, workspace_id, session_id)

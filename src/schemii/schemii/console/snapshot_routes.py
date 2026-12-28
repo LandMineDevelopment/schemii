@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException
 from starlette.types import Message, Receive, Scope, Send
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.api.streams import CSV_DOWNLOAD
 from schemii.common.api.models import ApiModel
 from schemii.common.auth.service import COOKIE
 from schemii.common.backends import TargetOperation
@@ -401,7 +402,7 @@ async def read_page(
 @router.get(
     "/{read_id}/export.csv",
     response_class=Response,
-    responses={200: {"content": {"text/csv": {}}}},
+    responses=CSV_DOWNLOAD,
 )
 async def export_read(read_id: ReadId, service: Reads) -> Response:
     def export(budget: ReadBudget) -> Response:
