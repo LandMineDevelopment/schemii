@@ -5,7 +5,7 @@ import { createViewAnalysisCollection, createViewAnalysisController } from "./vi
 import { renderDesignViewStory } from "./view-story.js";
 
 export function createWorkspaceViews({
-  elements, api, source, getContext, getView, isActive, onSelect, onEdit, onDelete,
+  signal, elements, api, source, getContext, getView, isActive, onSelect, onEdit, onDelete,
   onSummary, updateDesignControls,
 }) {
   let contexts = new Map();
@@ -156,11 +156,11 @@ export function createWorkspaceViews({
     }
   }
 
-  viewsSearch.addEventListener("input", render);
+  viewsSearch.addEventListener("input", render, { signal });
   for (const button of filters) button.addEventListener("click", () => {
     setFilter(button.dataset.viewFilter);
     render();
-  });
+  }, { signal });
 
   return {
     clear, render, sync, syncActions,

@@ -1,7 +1,5 @@
 import { element, replace } from "#common/dom.js";
-import { installSortableList } from "#common/sortable.js";
 import { unavailableButton } from "./unavailable.js";
-import { createIconButton } from "./ui.js";
 import { actionButton, metadataGrid, valueText } from "./catalog-fields.js";
 
 const MAX_INSPECTOR_ITEMS = 250;
@@ -72,11 +70,6 @@ export function renderInspector({
   onEditRelationship = null,
   onDeleteRelationship = null,
   showTableDetails = true,
-  columnOrderMode = "database",
-  hasCustomColumnOrder = false,
-  onColumnOrderModeChange = null,
-  onColumnOrderChange = null,
-  onResetColumnOrder = null,
   onPreviewRows = null,
 }) {
   inspector.classList.toggle("is-empty", !table);
@@ -112,47 +105,17 @@ export function renderInspector({
   }
 
   if (showTableDetails) {
-    const orderControls = !desired && onColumnOrderModeChange
-      ? element("div", { className: "column-order-controls", attrs: { "aria-label": "Column display order" } }, [
-        ...["database", "custom"].map(mode => {
-          const button = element("button", {
-            className: `ui-button compact${columnOrderMode === mode ? " active" : ""}`,
-            type: "button",
-            text: mode === "database" ? "Database" : "Custom",
-            attrs: { "aria-pressed": columnOrderMode === mode ? "true" : "false" },
-          });
-          button.addEventListener("click", () => onColumnOrderModeChange(mode));
-          return button;
-        }),
-        ...(hasCustomColumnOrder && onResetColumnOrder
-          ? [actionButton("Reset", onResetColumnOrder)]
-          : []),
-      ])
-      : null;
     const columns = section(
       "Columns",
       table.columns.length,
       desired && onEditTable
         ? actionButton("Edit table", onEditTable)
-        : orderControls || unavailableButton("column-create", "Add column"),
+        : unavailableButton("column-create", "Add column"),
     );
-    if (!desired && onColumnOrderModeChange) {
-      columns.append(element("p", {
-        className: "column-order-copy",
-        text: columnOrderMode === "custom"
-          ? hasCustomColumnOrder
-            ? "Custom order is saved by Schemii. DB numbers remain the physical PostgreSQL order."
-            : "Drag columns into a display order. PostgreSQL will not be changed."
-          : "Physical order reported by PostgreSQL. Choose Custom to arrange this display.",
-      }));
-    }
-    const visibleColumns = !desired && columnOrderMode === "custom"
-      ? table.columns
-      : table.columns.slice(0, MAX_INSPECTOR_ITEMS);
-    const columnCards = visibleColumns.map(column => {
+    boundedInspectorList(columns, table.columns, column => {
       const primary = table.primaryKey?.columns?.includes(column.name) || false;
       const collation = column.collationSchema && column.collationName ? `${column.collationSchema}.${column.collationName}` : null;
-      const card = itemCard(column.name, `DB #${column.ordinal}`, [
+      return itemCard(column.name, `DB #${column.ordinal}`, [
         ["Data type", column.dataType],
         ["Nullable", column.nullable],
         ["Primary key", primary],
@@ -165,44 +128,7 @@ export function renderInspector({
         unavailableButton("column-edit", "Edit"),
         unavailableButton("column-delete", "Delete"),
       ], column.designId);
-      if (!desired && columnOrderMode === "custom" && onColumnOrderChange) {
-        card.classList.add("live-column-order-row");
-        card.dataset.sortKey = column.name;
-        const handle = createIconButton({
-          icon: "drag",
-          label: `Reorder ${column.name}`,
-          tooltip: `Drag to reorder ${column.name}`,
-          className: "compact live-column-sort-handle",
-        });
-        handle.dataset.sortHandle = "";
-        card.querySelector(".inspector-item-head")?.prepend(handle);
-      }
-      return card;
-    });
-    if (!columnCards.length) {
-      columns.append(element("p", { className: "none-reported", text: desired ? "None in this design." : "None reported by the live catalog." }));
-    } else {
-      const list = element("div", {
-        className: `inspector-list${!desired && columnOrderMode === "custom" ? " live-column-order-list" : ""}`,
-      }, columnCards);
-      columns.append(list);
-      if (!desired && columnOrderMode === "custom" && onColumnOrderChange) {
-        installSortableList(list, {
-          itemSelector: ".live-column-order-row",
-          itemLabel: item => item.dataset.sortKey,
-          onReorder: (_fromIndex, _toIndex, details) => onColumnOrderChange(
-            [...list.children].map(item => item.dataset.sortKey),
-            details,
-          ),
-        });
-      }
-    }
-    if (table.columns.length > columnCards.length) {
-      columns.append(element("p", {
-        className: "none-reported",
-        text: `Showing the first ${columnCards.length} of ${table.columns.length} columns. Use the downloaded live catalog JSON for the complete set.`,
-      }));
-    }
+    }, "columns", desired);
     content.append(columns);
   }
 

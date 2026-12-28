@@ -13,13 +13,8 @@ import {
   postgresTypeOptions,
 } from "/assets/common/postgres-types.js";
 
-/**
- * Owns table-column controls and the inspector's unsaved draft lifecycle.
- * Workspace persistence, history, navigation and change transitions remain app-owned.
- * Both the create-table dialog and inspector use the same column controls.
- */
 export function createTableEditor({
-  elements,
+  elements, signal,
   getContext,
   setSubmitting,
   onDraftChange,
@@ -601,30 +596,35 @@ export function createTableEditor({
     markInspectorTableDirty();
   }
 
+  const sortable = {
+    itemSelector: ".design-column-row",
+    itemLabel: item => item.querySelector("[data-design-column-name]")?.value || "new column",
+  };
+  const designTableColumnSorter = installSortableList(elements.designColumns, sortable);
   const inspectorTableColumnSorter = installSortableList(elements.inspectorDesignColumns, {
-    itemSelector: ".design-column-row",
-    itemLabel: item => item.querySelector("[data-design-column-name]")?.value || "new column",
-    onReorder: () => markInspectorTableDirty(),
-  });
-  const designTableColumnSorter = installSortableList(elements.designColumns, {
-    itemSelector: ".design-column-row",
-    itemLabel: item => item.querySelector("[data-design-column-name]")?.value || "new column",
+    ...sortable, onReorder: () => markInspectorTableDirty(),
   });
 
+  signal?.addEventListener("abort", () => {
+    inspectorTableColumnSorter.destroy();
+    designTableColumnSorter.destroy();
+    clearDesignColumns(elements.inspectorDesignColumns);
+    clearDesignColumns(elements.designColumns);
+  }, { once: true });
   elements.addInspectorColumnButton.addEventListener("click", () => {
     const row = appendDesignColumn({}, inspectorTableContext());
     markInspectorTableDirty();
     row.querySelector("[data-design-column-name]")?.focus();
-  });
+  }, { signal });
   elements.inspectorTableForm.addEventListener("input", event => {
     if (event.target === elements.inspectorTableName) {
       elements.inspectorTitle.textContent = event.target.value.trim() || "Untitled table";
     }
     markInspectorTableDirty(event);
-  });
-  elements.inspectorTableForm.addEventListener("change", markInspectorTableDirty);
-  elements.inspectorTableForm.addEventListener("submit", submitInspectorTable);
-  elements.discardInspectorTableButton.addEventListener("click", discardInspectorTableChanges);
+  }, { signal });
+  elements.inspectorTableForm.addEventListener("change", markInspectorTableDirty, { signal });
+  elements.inspectorTableForm.addEventListener("submit", submitInspectorTable, { signal });
+  elements.discardInspectorTableButton.addEventListener("click", discardInspectorTableChanges, { signal });
 
   return {
     get hasDraft() { return dirty; },

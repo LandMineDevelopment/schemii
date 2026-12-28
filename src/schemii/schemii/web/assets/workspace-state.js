@@ -1,3 +1,28 @@
+export function createWorkspaceState() {
+  return {
+    startupComplete: false,
+    session: null,
+    readiness: null,
+    runtimeError: null,
+    connections: [],
+    workspaces: [],
+    workspacesLoaded: false,
+    activeWorkspace: null,
+    design: null,
+    designLayout: null,
+    designHistory: null,
+    designSubmitting: false,
+    historySubmitting: false,
+    catalog: null,
+    catalogLoading: false,
+    catalogError: null,
+    selectedTableId: null,
+    selectedViewId: null,
+    activeLayer: "tables",
+    restoringNavigation: false,
+  };
+}
+
 function owns(value, key) {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
@@ -63,9 +88,6 @@ export function transitionWorkspaceState(current, patch, { projectDesign }) {
   const design = owns(patch, "design") ? patch.design : current.design;
   const designLayout = owns(patch, "designLayout") ? patch.designLayout : current.designLayout;
   const designHistory = owns(patch, "designHistory") ? patch.designHistory : current.designHistory;
-  const databaseCatalog = owns(patch, "databaseCatalog")
-    ? patch.databaseCatalog
-    : current.databaseCatalog;
 
   let catalog = current.catalog;
   if (owns(patch, "catalog")) {
@@ -90,7 +112,6 @@ export function transitionWorkspaceState(current, patch, { projectDesign }) {
     design,
     designLayout,
     designHistory,
-    databaseCatalog,
     catalog,
     selectedTableId,
     selectedViewId,

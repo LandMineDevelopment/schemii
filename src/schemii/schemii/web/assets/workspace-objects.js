@@ -4,7 +4,7 @@ import { renderRelationBrowser } from "./relation-browser.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 
 export function createObjectBrowsers({
-  elements, api, getContext, designEditors, views, openDialog, onPreview, onTable, onView, canReview, notify,
+  signal, elements, api, getContext, designEditors, views, openDialog, onPreview, onTable, onView, canReview, notify,
 }) {
   let typeFilter = "all";
   let updateAnalysis;
@@ -178,20 +178,20 @@ export function createObjectBrowsers({
   elements.functionsButton.addEventListener("click", () => {
     showFunctions();
     openDialog(functionsDialog);
-  });
-  elements.functionsSearch.addEventListener("input", showFunctions);
+  }, { signal });
+  elements.functionsSearch.addEventListener("input", showFunctions, { signal });
   elements.typesButton.addEventListener("click", () => {
     showTypes();
     openDialog(typesDialog);
-  });
-  elements.typesSearch.addEventListener("input", showTypes);
-  for (const button of typeButtons) button.addEventListener("click", () => setTypeFilter(button.dataset.typeFilter));
+  }, { signal });
+  elements.typesSearch.addEventListener("input", showTypes, { signal });
+  for (const button of typeButtons) button.addEventListener("click", () => setTypeFilter(button.dataset.typeFilter), { signal });
   elements.objectsButton.addEventListener("click", () => {
     search();
     openDialog(objectsDialog);
-  });
-  objectsDialog.addEventListener("close", () => { if (!objectsDialog.open) clear(); });
-  objectsSearch.addEventListener("input", () => search(180));
+  }, { signal });
+  objectsDialog.addEventListener("close", () => { if (!objectsDialog.open) clear(); }, { signal });
+  objectsSearch.addEventListener("input", () => search(180), { signal });
 
   return {
     clear, sync, showTypes, showFunctions,

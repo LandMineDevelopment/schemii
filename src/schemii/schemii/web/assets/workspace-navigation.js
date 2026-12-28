@@ -201,6 +201,10 @@ export function createWorkspaceNavigationController() {
   const requests = createLatestRequestController();
   let restoration = null;
   return {
+    cancel() {
+      restoration = null;
+      requests.cancel();
+    },
     get restoring() { return Boolean(restoration?.isCurrent()); },
     begin({ restore = false } = {}) {
       const request = requests.begin();
@@ -214,4 +218,12 @@ export function createWorkspaceNavigationController() {
       });
     },
   };
+}
+
+export function workspaceStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
 }

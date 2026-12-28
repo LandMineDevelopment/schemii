@@ -62,20 +62,6 @@
 .inspector-item dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: #aab5c1; font: 12px/1.45 var(--font-mono); }
 .inspector-item-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 8px; }
 .none-reported { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.column-order-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-.column-order-controls .ui-button.active { border-color: var(--accent-line); color: var(--accent); background: var(--accent-bg); }
-.column-order-copy { margin: -3px 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.live-column-order-list { touch-action: pan-x; }
-.live-column-order-row { position: relative; }
-.live-column-order-row .inspector-item-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
-.live-column-sort-handle { width: 28px; min-width: 28px; height: 28px; min-height: 28px; color: var(--muted); cursor: grab; touch-action: none; }
-.live-column-sort-handle:active { cursor: grabbing; }
-.live-column-order-list.is-sorting { user-select: none; }
-.live-column-order-row.is-sorting { z-index: 4; opacity: .92; border-color: var(--muted); background: #1b1728; box-shadow: 0 14px 30px rgba(0, 0, 0, .42); cursor: grabbing; }
-.live-column-order-row.is-sorting::after { position: absolute; z-index: 5; top: -8px; right: 8px; padding: 3px 6px; border: 1px solid #6c579e; border-radius: 999px; color: #c5b2ef; background: #211a31; content: attr(data-sort-position); font: 700 12px var(--font-mono); pointer-events: none; }
-.live-column-order-row.sort-drop-before::before, .live-column-order-row.sort-drop-after::before { position: absolute; z-index: 5; right: 4px; left: 4px; height: 3px; border-radius: 3px; background: #a98ae6; box-shadow: 0 0 10px rgba(169, 138, 230, .68); content: ""; pointer-events: none; }
-.live-column-order-row.sort-drop-before::before { top: -5px; }
-.live-column-order-row.sort-drop-after::before { bottom: -5px; }
 
 .inspector-table-editor[hidden] { display: none; }
 .inspector-table-editor { display: block; min-width: 0; }
