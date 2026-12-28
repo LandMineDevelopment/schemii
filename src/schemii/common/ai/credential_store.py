@@ -9,6 +9,9 @@ import secrets
 from threading import RLock
 from typing import Any, Callable
 
+from schemii.common.ai.credential_lease import (
+    CredentialLease, available, memory_slot, postgres_slot,
+)
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 
@@ -40,14 +43,26 @@ class _Encryption:
             raise ValueError("Credential exceeds the maximum size")
         return self._cipher.encrypt(owner, "ai-credential:" + credential_id, plaintext)
 
-    def _decrypt(self, owner: str, row: dict[str, Any]) -> dict[str, Any]:
+    def lease(self, owner: str, credential_id: str, provider_id: str) -> CredentialLease:
+        _validate(owner, credential_id, provider_id)
+        return CredentialLease(self, provider_id, owner, credential_id)
+
+    def _open(self, lease, encrypted: EncryptedCredential) -> dict:
         envelope = json.loads(self._cipher.decrypt(
-            owner, "ai-credential:" + row["credential_id"],
-            EncryptedCredential(bytes(row["ciphertext"]), bytes(row["nonce"]), row["key_version"]),
-        ))
-        if envelope["provider_id"] != row["provider_id"]:
+            lease.owner, "ai-credential:" + lease.credential_id, encrypted))
+        if envelope["provider_id"] != lease.provider_id or not isinstance(envelope["credential"], dict):
             raise ValueError("Encrypted credential provider does not match its record")
-        return {**_metadata(row), "credential": envelope["credential"]}
+        return envelope["credential"]
+
+    def _seal(self, lease, value):
+        return self._encrypt(lease.owner, lease.credential_id, lease.provider_id, value)
+
+
+def _retire(row):
+    if row.pop("refresh_pending", False):
+        row.update(ciphertext=None, nonce=None, key_version=None)
+    row.pop("refresh_attempt", None)
+    row.pop("refresh_until", None)
 
 
 class MemoryAiCredentialStore(_Encryption):
@@ -79,6 +94,7 @@ class MemoryAiCredentialStore(_Encryption):
         if inactive and owner not in self._expired:
             for (row_owner, _), row in self._rows.items():
                 if row_owner == owner:
+                    _retire(row)
                     row.update(generation=row["generation"] + 1, ciphertext=None,
                                nonce=None, key_version=None)
             self._expired.add(owner)
@@ -111,13 +127,13 @@ class MemoryAiCredentialStore(_Encryption):
             row = {"credential_id": credential_id, "provider_id": provider_id,
                    "generation": previous["generation"] + 1 if previous else 1,
                    "ciphertext": None, "nonce": None, "key_version": None}
-            if previous and previous["provider_id"] == provider_id:
+            if previous and previous["provider_id"] == provider_id and not previous.get("refresh_pending"):
                 row.update({key: previous[key] for key in ("ciphertext", "nonce", "key_version")})
             self._rows[(owner, credential_id)] = row
             return _metadata(row)
 
-    def save(self, owner: str, credential_id: str, provider_id: str,
-             credential: dict[str, Any], expected_generation: int, *, advance_generation: bool = False) -> bool:
+    def install(self, owner: str, credential_id: str, provider_id: str,
+             credential: dict[str, Any], expected_generation: int) -> bool:
         _validate(owner, credential_id, provider_id)
         encrypted = self._encrypt(owner, credential_id, provider_id, credential)
         with self._lock:
@@ -126,24 +142,27 @@ class MemoryAiCredentialStore(_Encryption):
             row = self._rows.get((owner, credential_id))
             if row is None or row["generation"] != expected_generation or row["provider_id"] != provider_id:
                 return False
+            _retire(row)
             row.update(ciphertext=encrypted.ciphertext, nonce=encrypted.nonce,
                        key_version=encrypted.key_version)
-            if advance_generation:
-                row["generation"] += 1
+            row["generation"] += 1
             return True
 
-    def get(self, owner: str, credential_id: str) -> dict[str, Any] | None:
-        _validate(owner, credential_id)
+    @contextmanager
+    def _slot(self, lease, *, read=False):
         with self._lock:
-            self._expire_owner(owner)
-            row = self._rows.get((owner, credential_id))
-            return self._decrypt(owner, row) if row and row["ciphertext"] is not None else None
+            self._expire_owner(lease.owner)
+            row = self._rows.get((lease.owner, lease.credential_id))
+            if row and row["provider_id"] != lease.provider_id:
+                row = None
+            with memory_slot(row, self._clock(), read) as slot:
+                yield slot
 
     def list(self, owner: str) -> list[dict[str, Any]]:
         with self._lock:
             self._expire_owner(owner)
             return [_metadata(row) for key, row in sorted(self._rows.items())
-                    if key[0] == owner and row["ciphertext"] is not None]
+                    if key[0] == owner and row["ciphertext"] is not None and available(row, self._clock())]
 
     def delete(self, owner: str, credential_id: str) -> int | None:
         """Clear the credential and return the last generation revoked by this delete."""
@@ -154,6 +173,7 @@ class MemoryAiCredentialStore(_Encryption):
             if row is None:
                 return None
             revoked = row["generation"]
+            _retire(row)
             row.update(generation=revoked + 1, ciphertext=None, nonce=None, key_version=None)
             return revoked
 
@@ -164,6 +184,7 @@ class MemoryAiCredentialStore(_Encryption):
             row = self._rows.get((owner, credential_id))
             if row is None or row["generation"] != expected_generation:
                 return False
+            _retire(row)
             row["generation"] += 1
             return True
 
@@ -285,8 +306,8 @@ class PostgresAiCredentialStore(_Encryption):
                 """, (owner, credential_id, provider_id))
             return _metadata(cursor.fetchone())
 
-    def save(self, owner: str, credential_id: str, provider_id: str,
-             credential: dict[str, Any], expected_generation: int, *, advance_generation: bool = False) -> bool:
+    def install(self, owner: str, credential_id: str, provider_id: str,
+             credential: dict[str, Any], expected_generation: int) -> bool:
         _validate(owner, credential_id, provider_id)
         encrypted = self._encrypt(owner, credential_id, provider_id, credential)
         with self._transaction() as cursor:
@@ -294,29 +315,27 @@ class PostgresAiCredentialStore(_Encryption):
                 return False
             cursor.execute("""
                 UPDATE metadata.ai_credentials SET ciphertext = %s, nonce = %s,
-                    key_version = %s, generation = generation + %s, updated_at = clock_timestamp()
+                    key_version = %s, generation = generation + 1, updated_at = clock_timestamp()
                 WHERE owner_id = %s AND credential_id = %s AND provider_id = %s
                     AND generation = %s
                 RETURNING credential_id
-                """, (encrypted.ciphertext, encrypted.nonce, encrypted.key_version, int(advance_generation),
+                """, (encrypted.ciphertext, encrypted.nonce, encrypted.key_version,
                       owner, credential_id, provider_id, expected_generation))
             return cursor.fetchone() is not None
 
-    def get(self, owner: str, credential_id: str) -> dict[str, Any] | None:
-        _validate(owner, credential_id)
+    @contextmanager
+    def _slot(self, lease, *, read=False):
         with self._transaction() as cursor:
-            self._owner_activity(cursor, owner)
-            cursor.execute("""SELECT credential_id, provider_id, generation, ciphertext, nonce, key_version
-                FROM metadata.ai_credentials WHERE owner_id = %s AND credential_id = %s
-                AND ciphertext IS NOT NULL""", (owner, credential_id))
-            row = cursor.fetchone()
-            return self._decrypt(owner, row) if row else None
+            self._owner_activity(cursor, lease.owner)
+            with postgres_slot(cursor, lease.provider_id, read, lease.owner, lease.credential_id) as slot:
+                yield slot
 
     def list(self, owner: str) -> list[dict[str, Any]]:
         with self._transaction() as cursor:
             self._owner_activity(cursor, owner)
             cursor.execute("""SELECT credential_id, provider_id, generation, TRUE AS connected
                 FROM metadata.ai_credentials WHERE owner_id = %s AND ciphertext IS NOT NULL
+                AND (NOT refresh_pending OR refresh_until > clock_timestamp())
                 ORDER BY credential_id""", (owner,))
             return [dict(row) for row in cursor.fetchall()]
 

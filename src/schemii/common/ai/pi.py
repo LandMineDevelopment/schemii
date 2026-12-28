@@ -13,6 +13,7 @@ from schemii.common.ai.authorization import (
     read_instance_grants,
     role_has_instance_scope as role_has_instance_scope,
 )
+from schemii.common.ai.credential_lease import CredentialBusy, CredentialChanged
 from schemii.common.ai.context import compact_tool_context
 from schemii.common.metadata.limit_events import LimitEventNotice
 
@@ -66,10 +67,6 @@ class PiRuntime:
         self.instance_store, self.auth = instance_store, auth
         self.policy = policy or AiPolicy()
         self._open = opener
-        # Each active lease tracks the highest generation revoked while it
-        # was loading credentials, before Pi could receive a cancellation.
-        self._identities: dict[tuple[str, str], int] = {}
-        self._identity_lock = threading.Lock()
         self._catalog_lock = threading.Lock()
         self._supported = None
         self._supported_until = 0
@@ -91,49 +88,49 @@ class PiRuntime:
                 and (key[:2] != (owner, provider_id) or key[2] >= generation)}
             return self._account_catalogs.get((owner, provider_id, generation), {})
 
+    @staticmethod
+    def _busy():
+        return PiError("busy", status=429, limit_event=LimitEventNotice(
+            "ai_provider_credential", "credential_overlap_guard", 1, 1))
+
+    def _discover(self, owner, lease):
+        lease.dispatch()
+        reply = self.client.call("/models/refresh", {
+            "owner": owner, "providerId": lease.provider_id,
+            "credentialId": lease.credential_id, "generation": lease.generation,
+            "credential": lease.credential,
+        })
+        if reply.get("type") not in ("result", "error") or reply.get("generation") != lease.generation:
+            raise CredentialChanged()
+        lease.publish(reply)
+        if reply.get("type") == "error":
+            code = reply.get("code")
+            raise PiError(code if code in _MESSAGES else "provider_failed")
+        models = reply.get("models")
+        if reply.get("type") != "result" or not isinstance(models, list) or any(
+                not isinstance(item, dict) or item.get("providerId") != lease.provider_id
+                or not isinstance(item.get("id"), str) for item in models):
+            raise PiError("invalid_response")
+        return {item["id"] for item in models}
+
     def _refresh_account_catalog(self, owner, metadata):
         provider_id, credential_id = metadata["provider_id"], metadata["credential_id"]
         generation = metadata["generation"]
         key = (owner, provider_id, generation)
-        identity = (owner, credential_id)
         previous = self._account_catalog(owner, provider_id, generation)
         acquired = False
         result = {**previous, "updated": time.monotonic(), "checkedAt": datetime.now(timezone.utc).isoformat()}
         try:
-            with self._identity_lock:
-                if identity in self._identities:
-                    raise PiError("busy")
-                self._identities[identity] = 0
+            with self.store.lease(owner, credential_id, provider_id) as lease:
+                if lease.generation != generation:
+                    raise CredentialChanged()
                 acquired = True
-            record = self.store.get(owner, credential_id)
-            if record is None or record["generation"] != generation:
-                raise PiError("credentials_changed")
-            self._check_revocation(identity, generation)
-            reply = self.client.call("/models/refresh", {
-                "owner": owner, "providerId": provider_id, "credentialId": credential_id,
-                "generation": generation, "credential": record["credential"],
-            })
-            current = self.store.get(owner, credential_id)
-            if current is None or current["generation"] != generation:
-                raise PiError("credentials_changed")
-            if reply.get("generation") != generation:
-                raise PiError("credentials_changed")
-            if "credential" in reply:
-                if not self.store.save(
-                    owner, credential_id, provider_id, reply["credential"], generation,
-                ):
-                    raise PiError("credentials_changed")
-            if reply.get("type") == "error":
-                raise PiError(reply.get("code", "unavailable"))
-            models = reply.get("models")
-            if reply.get("type") != "result" or not isinstance(models, list) or any(
-                not isinstance(item, dict) or item.get("providerId") != provider_id
-                or not isinstance(item.get("id"), str) for item in models
-            ):
-                raise PiError("invalid_response")
-            result.update(ids=frozenset(item["id"] for item in models), success=time.monotonic(), error=None)
+                ids = self._discover(owner, lease)
+            result.update(ids=frozenset(ids), success=time.monotonic(), error=None)
         except Exception as error:
-            code = error.code if isinstance(error, PiError) else "unavailable"
+            code = ("busy" if isinstance(error, CredentialBusy) else
+                    "credentials_changed" if isinstance(error, CredentialChanged) else
+                    error.code if isinstance(error, PiError) else "unavailable")
             result["error"] = (
                 "Model availability could not be checked while this account is in use. Try again after the current request finishes."
                 if code == "busy" else
@@ -141,10 +138,6 @@ class PiRuntime:
                 if code in {"credentials_required", "credentials_changed"} else
                 "Could not refresh this provider's model list. Previously listed models may be outdated; reopen the list to retry."
             )
-        finally:
-            if acquired:
-                with self._identity_lock:
-                    del self._identities[identity]
         # Late discovery must not restore a disconnected/replaced account's list.
         current = next((row for row in self.store.list(owner)
                         if row["credential_id"] == credential_id and row.get("connected")), None)
@@ -255,7 +248,7 @@ class PiRuntime:
                           and (provider_id != "opencode" or item["id"] in verified_zen)]
                 if provider_id == self.SHARED_CODEX_ID:
                     grants = instance_grants.get(provider_id, [])
-                    allowed = {}
+                    allowed: dict[str, set[str]] = {}
                     for grant in grants:
                         allowed.setdefault(grant["modelId"], set()).add(grant["reasoningEffort"])
                     if grants:
@@ -347,7 +340,7 @@ class PiRuntime:
         if reasoning_effort == "default":
             return
         provider = self._provider(owner, provider_id)
-        model = next((item for item in provider.get("models", []) if item["id"] == model_id), {})
+        model: dict = next((item for item in provider.get("models", []) if item["id"] == model_id), {})
         self._check_reasoning(model, reasoning_effort)
 
     @staticmethod
@@ -359,57 +352,31 @@ class PiRuntime:
         """Verify the installation credential against Codex's live model endpoint."""
         if self.instance_store is None:
             raise PiError("unavailable", status=503)
-        identity = ("schemii-instance", "instance-codex")
-        with self._identity_lock:
-            if identity in self._identities:
-                raise PiError("busy", status=429)
-            self._identities[identity] = 0
-        record = None
         try:
-            record = self.instance_store.credential("openai-codex")
-            if record is None:
-                raise PiError("credentials_required", status=409)
-            generation = record["generation"]
-            reply = self.client.call("/models/refresh", {
-                "owner": identity[0], "providerId": "openai-codex",
-                "credentialId": identity[1], "generation": generation,
-                "credential": record["credential"],
-            })
-            if (reply.get("generation") != generation or
-                    self.instance_store.generation("openai-codex") != generation):
-                raise PiError("credentials_changed", status=409)
-            if "credential" in reply and not self.instance_store.save_credential(
-                    "openai-codex", reply["credential"], generation):
-                raise PiError("credentials_changed", status=409)
-            if reply.get("type") == "error":
-                code = reply.get("code")
-                raise PiError(code if code in _MESSAGES else "provider_failed")
-            models = reply.get("models")
-            if reply.get("type") != "result" or not isinstance(models, list) or any(
-                    not isinstance(item, dict) or item.get("providerId") != "openai-codex"
-                    or not isinstance(item.get("id"), str) for item in models):
-                raise PiError("invalid_response")
-            available_ids = {item["id"] for item in models}
-            result = {"connected": True, "checkedAt": datetime.now(timezone.utc).isoformat(),
-                      "models": [item for item in self._supported_models()
-                                 if item.get("providerId") == "openai-codex"
-                                 and item.get("id") in available_ids]}
+            with self.instance_store.lease("openai-codex") as lease:
+                generation = lease.generation
+                available_ids = self._discover("schemii-instance", lease)
+                result = {"connected": True, "checkedAt": datetime.now(timezone.utc).isoformat(),
+                          "models": [item for item in self._supported_models()
+                                     if item.get("providerId") == "openai-codex"
+                                     and item.get("id") in available_ids]}
+                lease.check()
             with self._catalog_lock:
                 self._instance_codex_catalog = {**result, "generation": generation,
                                                 "updated": time.monotonic()}
             return result
-        except Exception:
+        except CredentialBusy:
+            raise self._busy() from None
+        except Exception as error:
             with self._catalog_lock:
                 self._instance_codex_catalog = None
+            if isinstance(error, CredentialChanged):
+                raise PiError("credentials_changed", status=409) from None
             raise
-        finally:
-            if record is not None:
-                record["credential"].clear()
-            with self._identity_lock:
-                del self._identities[identity]
 
     def instance_codex_catalog(self):
-        generation = self.instance_store.generation("openai-codex") if self.instance_store else 0
+        status = self.instance_store.status("openai-codex") if self.instance_store else None
+        generation = status["generation"] if status and status["connected"] else None
         with self._catalog_lock:
             cached = self._instance_codex_catalog
             if cached and cached["generation"] == generation and (
@@ -422,17 +389,8 @@ class PiRuntime:
         if revoked is not None:
             self.invalidate_credential(owner, credential_id, revoked)
 
-    def _check_revocation(self, identity, generation):
-        with self._identity_lock:
-            if generation <= self._identities[identity]:
-                raise PiError("credentials_changed", status=409)
-
     def invalidate_credential(self, owner, credential_id, revoked):
         """Stop work through the generation retired by a committed replacement or delete."""
-        identity = (owner, credential_id)
-        with self._identity_lock:
-            if identity in self._identities:
-                self._identities[identity] = max(self._identities[identity], revoked)
         provider_id = {"codex-prototype": "openai-codex", "openai": "openai"}.get(credential_id)
         with self._catalog_lock:
             for cache in (self._account_catalogs, self._model_denials):
@@ -449,29 +407,6 @@ class PiRuntime:
     def run(self, owner, turn_id, provider_id, model_id, system, prompt, tools,
             on_text=lambda text: None, is_authorized=lambda: True, messages=None,
             reasoning_effort="default", zen_scope=None):
-        identity = (("schemii-instance", "instance-codex") if provider_id == self.SHARED_CODEX_ID else
-                    (owner, "instance-opencode" if provider_id == "opencode" else self.credential_id(provider_id)))
-        # TODO(multi-replica-ai): Before enabling multiple API workers/replicas,
-        # acquire a durable owner/credential lease and read credentials AFTER it
-        # is acquired; hold it through token-refresh persistence. This process-local
-        # guard and sidecar overlap rejection cannot prevent stale cross-worker reads.
-        # Retain the shared sidecar, not a process per user. Deferred for local dev.
-        with self._identity_lock:
-            if identity[1] and identity in self._identities:
-                raise PiError("busy", status=429, limit_event=LimitEventNotice(
-                    "ai_provider_credential", "credential_overlap_guard", 1, 1))
-            if identity[1]:
-                self._identities[identity] = 0
-        try:
-            return self._run(owner, turn_id, provider_id, model_id, system, prompt,
-                             tools, on_text, is_authorized, messages, reasoning_effort, zen_scope)
-        finally:
-            with self._identity_lock:
-                if identity[1]:
-                    del self._identities[identity]
-
-    def _run(self, owner, turn_id, provider_id, model_id, system, prompt, tools,
-             on_text, is_authorized, messages, reasoning_effort="default", zen_scope=None):
         model = self.require_available_model(owner, provider_id, model_id)
         instance_scope = grant_policy = None
         if provider_id == self.SHARED_CODEX_ID:
@@ -483,20 +418,26 @@ class PiRuntime:
             actual_provider = "opencode"
             instance_scope, grants = self._require_instance_grants(owner, zen_scope, actual_provider)
             grant_policy = grants[0]
-        credential_id = self.credential_id(provider_id)
-        record = self.store.get(owner, credential_id) if credential_id else None
         if instance_scope is not None:
-            record = self.instance_store.credential(actual_provider)
-            if record is None:
-                raise PiError("instance_access_denied", status=403)
-            if provider_id == self.SHARED_CODEX_ID:
-                credential_id = "instance-codex"
-            else:
-                record = {"generation": record["generation"],
-                          "credential": {"type": "api_key", "key": record["credential"]}}
-                credential_id = "instance-opencode"
-        if credential_id and record is None:
-            raise PiError("credentials_required", status=401)
+            exchange = self.instance_store.lease(actual_provider)
+        else:
+            credential_id = self.credential_id(provider_id)
+            if not credential_id:
+                raise PiError("credentials_required", status=401)
+            exchange = self.store.lease(owner, credential_id, provider_id)
+        try:
+            with exchange as lease:
+                return self._run(owner, turn_id, provider_id, model_id, system, prompt, tools,
+                                 on_text, is_authorized, messages, reasoning_effort, zen_scope,
+                                 instance_scope, grant_policy, lease)
+        except CredentialBusy:
+            raise self._busy() from None
+        except CredentialChanged:
+            raise PiError("credentials_changed", status=409) from None
+
+    def _run(self, owner, turn_id, provider_id, model_id, system, prompt, tools,
+             on_text, is_authorized, messages, reasoning_effort, zen_scope,
+             instance_scope, grant_policy, lease):
         if messages is not None and (not isinstance(messages, list) or not messages
                                     or any(not isinstance(message, dict) or message.get("role") not in
                                            {"user", "assistant", "toolResult"} for message in messages)):
@@ -521,44 +462,21 @@ class PiRuntime:
                            "responseBytes": self.policy.response_bytes}}
         if reasoning_effort != "default":
             body["reasoningEffort"] = reasoning_effort
-        if record:
-            body.update(credentialId=credential_id, generation=record["generation"], credential=record["credential"])
+        body.update(credentialId=lease.credential_id, generation=lease.generation,
+                    credential=lease.credential)
 
         def authority():
-            if record:
-                if instance_scope is not None:
-                    if zen_scope() != instance_scope:
-                        raise PiError("permission_changed", status=409)
-                    current_grants = read_instance_grants(
-                        self.instance_store, self.auth, owner, [actual_provider], instance_scope,
-                        generation=record["generation"])
-                    if grant_policy not in current_grants.get(actual_provider, ()):
-                        raise PiError("permission_changed", status=409)
-                else:
-                    current = self.store.get(owner, credential_id)
-                    if current is None or current["generation"] != record["generation"]:
-                        raise PiError("credentials_changed", status=409)
+            if instance_scope is not None:
+                if zen_scope() != instance_scope:
+                    raise PiError("permission_changed", status=409)
+                current_grants = read_instance_grants(
+                    self.instance_store, self.auth, owner, [lease.provider_id], instance_scope,
+                    generation=lease.generation)
+                if grant_policy not in current_grants.get(lease.provider_id, ()):
+                    raise PiError("permission_changed", status=409)
             if not is_authorized():
                 raise PiError("permission_changed", status=409)
-            if record and instance_scope is None:
-                self._check_revocation((owner, credential_id), record["generation"])
-
-        def persist(event):
-            if record and instance_scope is not None and provider_id == self.SHARED_CODEX_ID and "credential" in event:
-                if event.get("generation") != record["generation"] or not self.instance_store.save_credential(
-                    "openai-codex", event["credential"], record["generation"]):
-                    raise PiError("credentials_changed", status=409)
-            if record and instance_scope is not None and provider_id == "opencode" and "credential" in event:
-                # The sidecar returns the credential in its private terminal
-                # envelope. Instance API keys are immutable during a turn;
-                # accept only an unchanged value and never write it to a user store.
-                if event.get("generation") != record["generation"] or event["credential"] != record["credential"]:
-                    raise PiError("credentials_changed", status=409)
-            if record and instance_scope is None and "credential" in event:
-                if event.get("generation") != record["generation"] or not self.store.save(
-                    owner, credential_id, provider_id, event["credential"], record["generation"],
-                ):
-                    raise PiError("credentials_changed", status=409)
+            lease.check()
 
         timer = threading.Timer(self.policy.provider_timeout_seconds, lambda: self.cancel(owner, turn_id))
         timer.daemon = True
@@ -577,6 +495,7 @@ class PiRuntime:
             total = 0
             text_bytes = 0
             next_authority_check = time.monotonic() + 1
+            lease.dispatch(self.policy.provider_timeout_seconds + 10)
             with self._open(request, timeout=self.policy.provider_timeout_seconds + 10) as response:
                 while True:
                     if time.monotonic() >= deadline:
@@ -603,12 +522,12 @@ class PiRuntime:
                             raise self._size_error("response_bytes", text_bytes, "response_stream")
                         on_text(text)
                     elif kind in ("result", "error"):
-                        persist(event)
+                        lease.publish(event)
                         authority()
                         if kind == "error":
                             code = event.get("code")
                             if code == "model_unavailable":
-                                self._deny_model(owner, provider_id, model_id, record["generation"] if record else 0)
+                                self._deny_model(owner, provider_id, model_id, lease.generation)
                             raise PiError(code if code in _MESSAGES else "provider_failed",
                                           limit_event=self._runtime_notice(event.get("limit")))
                         text, calls = event.get("text"), event.get("toolCalls", [])
@@ -653,7 +572,7 @@ class PiRuntime:
                         return PiReply(text, tuple(result), message, ids)
                     else:
                         raise PiError("invalid_response")
-        except PiError:
+        except (PiError, CredentialChanged):
             self.cancel(owner, turn_id)
             raise
         except Exception:
@@ -662,8 +581,6 @@ class PiRuntime:
         finally:
             timer.cancel()
             body.pop("credential", None)
-            if record:
-                record["credential"].clear()
 
     @staticmethod
     def _json_bytes(value):

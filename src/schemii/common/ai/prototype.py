@@ -96,8 +96,8 @@ def poll(login_id: str, request: Request, principal: Principal = Depends(get_cur
     client, store = _services(request)
     result = client.call("/logins/status", {"owner": principal.user_id, "id": login_id})
     if result.get("status") == "succeeded":
-        saved = store.save(principal.user_id, result["credentialId"], "openai-codex",
-                           result["credential"], result["generation"], advance_generation=True)
+        saved = store.install(principal.user_id, result["credentialId"], "openai-codex",
+                           result["credential"], result["generation"])
         if not saved:
             raise ApiProblem(409, "pi_login_superseded", "This sign-in was replaced, disconnected, or expired after inactivity. Start a fresh sign-in.")
         # Once encrypted storage owns the credential, remove the login service's
