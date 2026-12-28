@@ -413,6 +413,7 @@ export function createSearchableSelect({
     root,
     input,
     close,
+    reposition: position,
     getValue: () => committed,
     setDisabled(disabled) {
       input.disabled = Boolean(disabled);

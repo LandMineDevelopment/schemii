@@ -272,6 +272,7 @@ h3 { margin: 8px 0; font-size: 13px; }
 }
 @media (max-width: 680px) {
   .topbar { flex-wrap: wrap; }
+  .model-create-form input { min-height: 42px; font-size: 16px; }
   .brand { flex: 1 0 100%; }
   #target { order: 0; }
   .top-actions { width: 100%; justify-content: space-between; }
@@ -306,7 +307,8 @@ h3 { margin: 8px 0; font-size: 13px; }
 @media (max-width: 370px) {
   #save-model { padding-inline: 6px; }
   #save-model .ui-leading-icon { display: none; }
-  #zoom-level, #draft-status { display: none; }
+  #zoom-level, #draft-status:not(.dirty) { display: none; }
+  #draft-status.dirty { flex-basis: 100%; text-align: center; }
   .run-actions { margin: auto; }
   .run-actions .ui-button:not(.ui-icon-button) { padding-inline: 5px; }
   .tabs .ui-button { padding-inline: 4px; }

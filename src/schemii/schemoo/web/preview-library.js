@@ -113,27 +113,34 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
   }
   // Draft edits only change the action states and status, never the options.
   let controls;
-  function update() {
+  function update({ nameOnly = false } = {}) {
     if (!controls) return;
     const { select, save, add, remove, refresh, message } = controls;
-    const dirty = modified();
+    if (!nameOnly) controls.modified = modified();
+    const dirty = controls.modified;
     select.inert = blocked();
-    save.disabled = blocked() || !active() || !dirty;
-    add.disabled = blocked();
+    const needsSave = getContext().definitionDirty;
+    save.disabled = blocked() || needsSave || !active() || !dirty;
+    add.disabled = blocked() || needsSave;
     remove.disabled = blocked() || !active();
     refresh.disabled = pending || isBlocked();
     const status = notice === "Preview saved" && dirty ? "" : notice;
     message.className = error ? "warning" : "hint";
     message.setAttribute("role", error ? "alert" : "status");
-    message.textContent = error || (pending ? "Loading or saving previews…" : status || (dirty ? "Modified preview · save or save as a copy" : ""));
+    const hint = !dirty || needsSave || blocked() ? "" : active()
+      ? "Modified preview · save changes or save as a copy"
+      : "Use Save preview as to keep these choices as a named preview.";
+    message.textContent = error || (pending ? "Loading or saving previews…" : status || hint);
   }
 
   function render() {
     disposeSelects(host);
     const select = modelSelect("Saved preview", [["", "Working preview"], ...records.map(p => [p.id, p.name])], activeId, id => void choose(id));
     const save = icon("save", "Save changes to selected preview", () => void saveSelected());
-    const add = icon("add", "Save preview as", () => void saveAs());
+    const add = element("button", { type: "button", className: "ui-button", text: "Save preview as" });
+    add.onclick = () => void saveAs();
     const remove = icon("delete", "Delete selected preview", () => void removeSelected());
+    save.hidden = remove.hidden = !active();
     const refresh = icon("refresh", "Refresh saved preview list", () => void load(modelId, false));
     const message = element("p");
     controls = { select, save, add, remove, refresh, message };

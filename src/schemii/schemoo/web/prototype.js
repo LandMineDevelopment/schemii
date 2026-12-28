@@ -4,12 +4,12 @@ import { validateLogicalRelationship } from "./logical-relationships.js";
 import { columnPairs, mappingLabel } from "./relationships.js";
 import { requestJson } from "#common/http.js";
 import { element } from "#common/dom.js";
-import { fetchModel, validateModel, persistModel, domainOptions } from "./model-api.js";
+import { fetchModel, persistModel, domainOptions } from "./model-api.js";
 import { createQueryPreview } from "./query-preview.js";
 import { createModelOutline } from "./model-outline.js";
 import { createIconButton, initializeUi } from "/assets/common/ui.js";
 import { helpButton, helpHeading } from "./help.js";
-import { modelSelect, disposeSelects } from "./select.js";
+import { modelSelect, disposeSelects, modelPickerFor } from "./select.js";
 import { isAlias, ensureAliasConnections, removeModelNode, aliasImpact, suggestedAliasLabel } from "./alias-model.js";
 import { createModelCanvas } from "./canvas.js";
 import { renderParameterValues, renderReportFilters, updateParameterActivity } from "./filter-controls.js";
@@ -25,7 +25,7 @@ import { createPreviewLibrary } from "./preview-library.js";
 import { installProductNavigation } from "#common/product-navigation.js";
 import { nodeColumns } from "./model-columns.js";
 import { openDerivedSource } from "./derived-dialog.js";
-import { repetitionDiagnostics, repetitionNotice, summarySeed } from "./repetition.js";
+import { checkPreview, renderValidation } from "./preview-validation.js";
 import { conditionSummary } from "./derived-conditions.js";
 import { reconcileSourceCatalog, acceptSourceIssue, ensureSourceConnections } from "./source-reconciliation.js";
 import { createModelAssistant } from "#common/model-assistant.js";
@@ -46,7 +46,10 @@ let inspectorTab = "model", selectedFilterId = null;
 // Match the overlay layout in prototype.css, including partially covered canvases.
 const inspectorOverlay = matchMedia("(max-width: 850px)");
 let sourceAdditions = {tables:[],columns:[],relationships:[],initialized:false};
-const context = () => ({ model, draft, access: model && catalog?.previewAccess, name: $("model-name").value.trim(), ready: Boolean(plan && model && !saving) });
+const context = () => ({
+  model, draft, access: model && catalog?.previewAccess, name: $("model-name").value.trim(),
+  ready: Boolean(plan && model && !busy && !saving && !opening && !conflicted && !definitionDirty()),
+});
 const loadDomainOptions = options => domainOptions(context(), options);
 const columnInspector = createColumnInspector({
   refreshColumns: renderTableColumns,
@@ -121,12 +124,18 @@ function renderObjectSourceIssues(){
 function saveBlocked() { return opening || saving || busy || conflicted || previewLibrary.isPending(); }
 function syncDraft({ layoutOnly = false, nameOnly = false } = {}) {
   if (!model || !draft) return;
-  dirty = definitionDirty() || edits.layout || edits.explore;
+  const needsSave = definitionDirty();
+  dirty = needsSave || edits.layout || edits.explore;
+  query.enable(context().ready);
   $("save-model").disabled = saveBlocked() || !dirty;
-  const status = conflicted ? "Save conflict · reload to continue" : saving ? "Saving model…" : dirty ? "Unsaved changes" : `Saved · revision ${model.revision} · read-only preview`;
+  const status = conflicted ? "Save conflict · reload to continue"
+    : saving ? "Saving model…"
+    : needsSave ? "Save model to run preview"
+    : dirty ? "Unsaved changes"
+    : `Saved · revision ${model.revision} · read-only preview`;
   if ($("draft-status").textContent !== status) $("draft-status").textContent = status;
   $("draft-status").classList.toggle("dirty", dirty || conflicted);
-  if (!layoutOnly && !nameOnly) previewLibrary.update();
+  if (!layoutOnly) previewLibrary.update({ nameOnly });
 }
 function syncCanvasAccess() {
   const area = $("canvas-area");
@@ -256,6 +265,15 @@ function refreshForms(renamed) {
     else panel("model");
   }
 }
+// Validation and saved-preview notices can move an open list's anchor
+// without any scroll or window resize.
+new ResizeObserver(() => {
+  const input = document.activeElement;
+  if (!$("fields").contains(input) || input.getAttribute("aria-expanded") !== "true") return;
+  input.scrollIntoView({ block: "nearest" });
+  modelPickerFor(input)?.reposition();
+}).observe($("preview-feedback"));
+
 function renderFields(outputsOnly = false) {
   $("field-count").textContent = `${draft.fields.length} / ${PREVIEW_OUTPUT_LIMIT}`;
   if (outputsOnly) return updateOutputs();
@@ -545,54 +563,21 @@ function changed(event = {}) {
   updateGraph();
   syncDraft();
   const ticket = version;
-  if (event.immediate) void compile(ticket);
+  if (event.immediate || !draft.fields.length) void compile(ticket);
   else timer = setTimeout(() => compile(ticket), 300);
 }
 async function compile(ticket) {
-  try {
-    validationRequest = new AbortController();
-    const next = await validateModel(model, draft, validationRequest.signal);
-    if (ticket !== version) return;
-    $("plan-status").className = "valid";
-    plan = next; diagnostics = next; $("sql").textContent = next.sql;
-    const count = next.usedRelationships.length;
-    $("plan-status").textContent = `${count} required connection${count === 1 ? "" : "s"} · ${next.grain}`;
-    const repetitionMessages = new Set(repetitionDiagnostics(next).map(item => item.message));
-    const sourceIssues = next.sourceIssues || [];
-    const warnings = next.warnings.filter(text => !repetitionMessages.has(text) && !sourceIssues.some(issue => issue.message === text));
-    $("warnings").replaceChildren(...sourceIssues.map(sourceIssueNotice), ...warnings.map(text => element("p", {
-      className: text.startsWith("Preview is limited to ") ? "hint" : "warning", text,
-    })));
-    const repetition = repetitionNotice(next, { draft,
-      onCreateSummary: measure => { const initial = summarySeed(draft, measure); if (initial) editDerived(null, null, initial); },
-      onEditSummary: summary => editDerived(null, summary),
-    });
-    if (repetition) $("warnings").prepend(repetition);
-    query.enable(!busy && !saving);
-  } catch (error) {
-    if (ticket !== version) return;
-    plan = null; query.enable(false); $("plan-status").className = "invalid";
-    diagnostics = error.details || {}; $("plan-status").textContent = error.message; $("sql").textContent = error.message;
-    const warnings = (diagnostics.issues || []).map(sourceIssueNotice);
-    if (diagnostics.suggestedRoot?.id && draft.nodes.some(node => node.id === diagnostics.suggestedRoot.id)) {
-      const resolution = element("div", { className:"warning" }, [
-        element("span", { text:`A connected starting object is available. ` }),
-        element("button", { type:"button", className:"ui-button", text:`Use ${diagnostics.suggestedRoot.label}` }),
-      ]);
-      resolution.querySelector("button").onclick = () => {
-        draft.root = diagnostics.suggestedRoot.id;
-        refreshExplore();
-        changed({ root: true });
-      };
-      warnings.unshift(resolution);
-    }
-    $("warnings").replaceChildren(...warnings);
-  }
-  const count = diagnostics.cycleEdges?.length || 0;
-  const additions=sourceAdditionText(sourceAdditions),sourceIssues=currentSourceIssues();
-  $("show-explore").classList.toggle("has-warning", !plan);
-  $("graph-status").textContent = sourceIssues.length ? `${sourceIssues.length} source change${sourceIssues.length===1?"":"s"} need${sourceIssues.length===1?"s":""} review` : count ? `${count} connections belong to cycles · resolve before running` : additions || (plan ? `${draft.nodes.length} objects · cycle-free model` : "Check Explore for preview requirements");
-  $("graph-status").classList.toggle("has-cycles", count > 0 || sourceIssues.length > 0);
+  validationRequest = new AbortController();
+  const result = await checkPreview(model, draft, validationRequest.signal);
+  if (ticket !== version) return;
+  plan = result.plan ?? null;
+  diagnostics = plan ?? result.diagnostics ?? {};
+  renderValidation(result, {
+    draft, diagnostics, additions: sourceAdditionText(sourceAdditions), editDerived, sourceIssueNotice,
+    onRoot(id) { draft.root = id; refreshExplore(); changed({ root: true, exploreOnly: true }); },
+    onRetry() { $("plan-status").focus(); changed({ immediate: true }); },
+  });
+  query.enable(context().ready);
   updateParameterActivity($("parameter-values"), filterOptions());
   renderObjectSourceIssues();
   updateGraph();
@@ -794,7 +779,6 @@ async function saveModel() {
     $("workbench").inert = false;
     $("model-name").disabled = false;
     syncDraft();
-    query.enable(!!plan);
   }
 }
 

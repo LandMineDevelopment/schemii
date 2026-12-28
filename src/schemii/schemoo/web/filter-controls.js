@@ -1,5 +1,5 @@
 import { element } from "#common/dom.js";
-import { createIconButton } from "/assets/common/ui.js";
+import { createIconButton, createIconElement } from "/assets/common/ui.js";
 import { helpButton, helpHeading } from "./help.js";
 import { modelSelect, domainSelect, disposeSelects } from "./select.js";
 import { exposedFields } from "./model-state.js";
@@ -29,6 +29,13 @@ const note = text => element("p", { className: "mf-help", text });
 function action(icon, label, callback) {
   const button = createIconButton({ icon, label });
   button.addEventListener("click", callback);
+  return button;
+}
+function addButton(label, text, callback) {
+  const icon = createIconElement("add");
+  icon.classList.add("ui-leading-icon");
+  const button = element("button", { type: "button", className: "ui-button mf-add", attrs: { "aria-label": label } }, [icon, text]);
+  button.onclick = callback;
   return button;
 }
 function input(label, value, callback, attrs = {}) {
@@ -192,10 +199,10 @@ export function conditionsEditor(conditions, { draft, catalog, onChange, refresh
     }
     body.append(row);
   });
-  if (!singleCondition) body.append(element("div", { className: "mf-add" }, [action("add", `Add ${prefix} condition`, () => {
+  if (!singleCondition) body.append(addButton(`Add AND condition to ${prefix}`, "Add AND condition", () => {
     const first = choices.find(f => f.table === defaultSource) || choices[0];
     conditions.push({table:first?.table || "",column:first?.column || "",operator:"eq",value:""}); refresh();
-  }), "Add AND condition"]));
+  }));
   return body;
 }
 
@@ -301,17 +308,17 @@ export function renderFilterDefinition(host, options) {
         parameterRow.append(bind);
         inputBody.append(parameterRow);
       }
-      inputBody.append(element("div", { className: "mf-add" }, [action("add", `Add input to ${prefix}`, () => {
+      inputBody.append(addButton(`Add parameter input to ${prefix}`, "Add parameter input", () => {
         alternative.inputs.push({ id: id(), label: "Parameter", type: "text", defaultValue: "" }); refresh();
-      }), "Add parameter input"]));
+      }));
       if (alternative.inputs.length) alternativeBody.append(inputBody);
       alternativeBody.append(helpHeading("Source conditions", "bindings"), note("All conditions below must match. Null checks need no value; other comparisons use a fixed value, another column on the same source, or a report input."), conditionsEditor(alternative.conditions, { draft, catalog, onChange, refresh, inputs: alternative.inputs, prefix, validationPrefix:`condition:${scope.id}:${alternative.id}`, onLoadDomain: options.onLoadDomain }));
       if (!alternative.inputs.length) alternativeBody.append(section("Add report inputs (optional)", [inputBody], false));
       content.append(scope.alternatives.length > 1 ? section(`${alternativeIndex ? "OR · " : ""}${alternative.label || "Alternative"}`, [alternativeBody]) : alternativeBody);
     }
-    content.append(section("Offer alternative choices (optional)", [helpHeading("Alternative choices", "alternatives"), note("Let the report user choose one set of rules, such as As of date OR All history."), element("div", { className: "mf-add" }, [validationKey(action("add", `Add alternative to ${scope.label}`, () => {
+    content.append(section("Offer alternative choices (optional)", [helpHeading("Alternative choices", "alternatives"), note("Let the report user choose one set of rules, such as As of date OR All history."), validationKey(addButton(`Add OR alternative to ${scope.label}`, "Add OR alternative", () => {
       scope.alternatives.push({ id: id(), label: "Alternative", inputs: [], conditions: [] }); refresh();
-    }), `scope:${scope.id}:alternatives`), "Add OR alternative"])], scope.alternatives.length > 1));
+    }), `scope:${scope.id}:alternatives`)], scope.alternatives.length > 1));
     host.append(content);
   }
 }
@@ -427,7 +434,8 @@ export function renderReportFilters(host, options) {
     content.append(conditionsEditor(group.conditions, { draft, catalog, onChange, refresh, prefix, onLoadDomain: options.onLoadDomain, exposedOnly: true }));
     host.append(section(prefix, [content]));
   });
-  host.append(element("div", { className: "mf-add" }, [action("add", "Add report filter group", () => {
+  host.append(addButton("Add report filter group", "Add report filter", () => {
     draft.reportFilters.push({ id: id(), mode: "rows", conditions: [newCondition(draft, catalog)] }); refresh();
-  }), "Add report filter"]));
+    host.querySelector(".mf-section:last-of-type > summary")?.focus();
+  }));
 }

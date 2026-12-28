@@ -29,6 +29,14 @@ class ModelStartTest(unittest.TestCase):
     def request(self, root, *outputs):
         return {"root": root, "fields": [{"table": table, "column": "id"} for table in outputs]}
 
+    def test_detail_grain_describes_the_rows_actually_joined(self):
+        single = self.preview.compile(self.request("books", "books"))
+        self.assertEqual(single.metadata["grain"], "Detail rows from books")
+        many = self.preview.compile(self.request("books", "books", "orders"))
+        self.assertIn("repeat", many.metadata["grain"])
+        unique = self.preview.compile(self.request("orders", "books", "orders"))
+        self.assertEqual(unique.metadata["grain"], "Joined detail rows")
+
     def test_starting_object_is_also_an_output(self):
         for root in ("authors", "books"):
             with self.subTest(root=root), self.assertRaisesRegex(ModelValidationError, "Connect the sources") as failure:
