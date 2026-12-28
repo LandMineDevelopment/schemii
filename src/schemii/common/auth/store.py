@@ -41,11 +41,18 @@ def _authoring_capabilities(product, connection_id, required):
     return [access, SCHEMER_AUTHOR] if product == 'schemer' else [access]
 
 
-def _grant_priority(required):
+def _grant_priority(product, required):
+    if product == 'schemer':
+        return ('allow_ai',)
     # A saved schema review pins its role. Prefer one that can also apply it.
     if 'allow_schema_changes' in required:
         return ('allow_schema_apply', 'allow_ai_write', 'allow_row_updates')
     return ('allow_row_updates',)
+
+
+def authoring_order(product, required=()):
+    """Use the same eligible role for placement and the report's source read."""
+    return ', '.join([*(f'g.{flag} DESC' for flag in _grant_priority(product, required)), 'g.role_id'])
 
 
 def authoring_query(user_id, product, *, connection_id=None, required=(), role_id=None):
@@ -70,8 +77,7 @@ def authoring_query(user_id, product, *, connection_id=None, required=(), role_i
         sql += ' AND g.role_id=%s'
         params.append(role_id)
     sql += ''.join(' AND g.' + key for key in FILE_FLAGS if key in required)
-    priority = ', '.join(f'g.{flag} DESC' for flag in _grant_priority(required))
-    return sql + f' ORDER BY {priority}, g.role_id', tuple(params)
+    return sql + ' ORDER BY ' + authoring_order(product, required), tuple(params)
 
 
 def memory_authoring_grants(roles, product, *, connection_id=None, required=(), role_id=None):
@@ -92,7 +98,7 @@ def memory_authoring_grants(roles, product, *, connection_id=None, required=(), 
                 continue
             if all(grant.get(flag) is True for flag in required):
                 rows.append(dict(grant, role_id=role['id']))
-    priority = _grant_priority(required)
+    priority = _grant_priority(product, required)
     return sorted(rows, key=lambda row: (tuple(row.get(flag) is not True for flag in priority), row['role_id']))
 
 

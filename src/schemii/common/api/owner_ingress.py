@@ -125,7 +125,7 @@ class Forward(Response):
 
     def __init__(self, path: str, method: str, query: bytes, guard: AbstractContextManager):
         super().__init__()
-        if not path.startswith("/api/v1/") or method not in {"POST", "GET", "PUT"}:
+        if not path.startswith("/api/v1/") or method not in {"POST", "GET", "PUT", "PATCH"}:
             raise PermissionError
         self.path, self.method, self.query, self.guard = path, method, query, guard
 

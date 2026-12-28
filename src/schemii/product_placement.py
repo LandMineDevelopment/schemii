@@ -27,6 +27,13 @@ _MODEL = {
     "parameter-values",
     "domain-values",
 }
+_MODEL_EDITS = {
+    "model.replace": ("PUT", ""),
+    "model.patch": ("PATCH", ""),
+    "model.layout": ("PUT", "/layout"),
+    "model.explore": ("PUT", "/explore"),
+    "model.duplicate": ("POST", "/duplicate"),
+}
 _DASHBOARD = {
     "dashboard.context": "context",
     "dashboard.run": "executions/stream",
@@ -155,6 +162,10 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
         and not task.startswith("tile.")
     ):
         raise PermissionError
+    if task in _MODEL_EDITS:
+        method, suffix = _MODEL_EDITS[task]
+        plan, versions = _model(sources, cursor, actor, session, key, "schemoo")
+        return Action(plan, f"/api/v1/schemoo/models/{key}{suffix}", versions, method)
     if task.startswith("model.") and task[6:] in _MODEL:
         plan, versions = _model(
             sources,
@@ -237,6 +248,7 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
             path + "/" + _DASHBOARD[route],
             versions,
             "GET" if route == "dashboard.context" else "POST",
+            query=b"includeDashboard=true" if route == "dashboard.context" else b"",
         )
     if task in ("diagram.open", "diagram.compare"):
         path = "/api/v1/schemii/snapshot-workspaces"

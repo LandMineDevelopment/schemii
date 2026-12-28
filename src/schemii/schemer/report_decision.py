@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from hashlib import sha256
 
+from schemii.common.auth.store import authoring_order
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
@@ -37,7 +38,7 @@ _AUTHOR = """
 
 # The outer join distinguishes a revoked session/product from a missing
 # connection. Match ProductConnectionAccess.get's private-first resolution.
-_SOURCE = """
+_SOURCE = f"""
     , to_jsonb(c) AS source_grant,
       metadata.grant_revision(%(actor)s, CASE WHEN p.owner_id = %(pool)s THEN p.id END) AS grant_revision
     FROM authorized
@@ -47,7 +48,7 @@ _SOURCE = """
         WHERE r.access AND r.author AND g.allow_authoring
           AND g.owner_id = %(pool)s AND g.connection_id = %(connection)s
           AND (g.connection_id ~ '^pg_' OR g.allow_analytics)
-        ORDER BY g.allow_ai DESC, g.role_id LIMIT 1
+        ORDER BY {authoring_order("schemer")} LIMIT 1
     ) c ON true
     LEFT JOIN metadata.postgres_connections p ON p.id = %(connection)s AND (
         p.owner_id = %(actor)s OR p.owner_id = c.owner_id

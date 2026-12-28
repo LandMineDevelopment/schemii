@@ -6,6 +6,8 @@ from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from secrets import token_hex
+from time import time
+from types import SimpleNamespace
 
 from owner_grants import ACTOR
 from owner_permits import FixtureOwner, refused
@@ -153,13 +155,111 @@ def accept(state, key):
         return target.adapter.identity.resource.backend
 
 
+def reports(state, profile):
+    """The chosen source must also serve the complete author and shared contexts."""
+    from schemii.schemer.dashboard_store import PostgresDashboardRepository
+    from schemii.schemer.routes import dashboard_context
+    from schemii.schemoo.catalog import ModelCatalogs
+    from schemii.schemoo.store import PostgresModelRepository
+
+    state.ledger.renew(state.member)
+    factory = state.metadata.connection_factory
+    services = SimpleNamespace(
+        connections=state.public.connections,
+        console=None,
+        model_catalogs=ModelCatalogs(),
+        models=PostgresModelRepository(factory),
+        dashboards=PostgresDashboardRepository(factory),
+    )
+    db = services.connections.get(SCHEMII_CONNECTION_OWNER_ID, profile).database
+    model = services.models.create(
+        ACTOR,
+        dict(name="Notes", connection_id=profile, database=db, namespace="main"),
+        connection_owner_id=SCHEMII_CONNECTION_OWNER_ID,
+    )
+    saved = services.dashboards.create(
+        ACTOR, dict(name="Notes", model_id=model.id, model_revision=model.revision)
+    )
+    auth, viewer, token = state.file_auth, "report_reader", token_hex()
+    with auth.store.transaction(write=True) as tx:
+        grant = next(g for g in tx["roles"]["file_admin"]["connections"] if g["connection_id"] == profile)
+        for role, ai in (("author_a", False), ("author_b", True)):
+            tx["roles"][role] = dict(
+                id=role,
+                name=role,
+                user_ids=[ACTOR],
+                capabilities=["schemer:access", "schemer:author"],
+                connections=[dict(grant, allow_ai=ai)],
+                dashboards=[],
+            )
+        tx["users"][viewer] = dict(
+            id=viewer,
+            username=viewer,
+            display_name=viewer,
+            disabled=False,
+            is_admin=False,
+            password_hash="unused",
+        )
+        tx["sessions"][sha256(token.encode()).hexdigest()] = dict(user_id=viewer, expires_at=time() + 120)
+        tx["roles"][viewer] = dict(
+            id=viewer,
+            name=viewer,
+            user_ids=[viewer],
+            capabilities=["schemer:access"],
+            connections=[dict(grant, allow_authoring=False)],
+            dashboards=[
+                dict(
+                    dashboard_id=saved.id,
+                    owner_id=ACTOR,
+                    connection_id=profile,
+                    connection_owner_id=SCHEMII_CONNECTION_OWNER_ID,
+                    can_export=False,
+                    can_drill=False,
+                )
+            ],
+        )
+    client, api = state.picker, state.preview
+    app = SimpleNamespace(state=SimpleNamespace(services=services, auth=auth))
+    with client.directory.routes.transaction() as cursor:
+        for purpose, verb, suffix in (
+            ("replace", "PUT", ""),
+            ("patch", "PATCH", ""),
+            ("duplicate", "POST", "/duplicate"),
+            ("layout", "PUT", "/layout"),
+            ("explore", "PUT", "/explore"),
+        ):
+            action = client.resolve(cursor, ACTOR, state.file_session, Intent("model." + purpose, model.id))
+            assert (action.method, action.path) == (verb, f"/api/v1/schemoo/models/{model.id}{suffix}")
+            assert action.revisions == (model.id, model.revision)
+
+    def authorize_at(member, actor, session):
+        return lambda c, op, *, locked: member.place(c, actor, op, locked=locked, session=session)
+
+    for actor, cookie, role in ((ACTOR, state.file_token, "author_b"), (viewer, token, viewer)):
+        session = WriteSession(auth, cookie)
+        op = client.issue(actor, session, Intent("dashboard.context", saved.id))
+        key = client.directory.routes.reserve(op, authorize_at(client, actor, session))
+        dispatch = api.directory.routes.consume(key, authorize_at(api, actor, session))
+        action = api.receive(session, dispatch)
+        assert (
+            action.plan.role_id == role
+            and action.method == "GET"
+            and action.query == b"includeDashboard=true"
+        )
+        request = SimpleNamespace(app=app, cookies={"schemii_session": cookie})
+        with api.deliver(action, dispatch):
+            response = dashboard_context(
+                saved.id, request, SimpleNamespace(user_id=actor), include_dashboard=True
+            )
+        assert response["dashboard"].id == saved.id and bool(response["catalog"]) == (actor == ACTOR)
+    auth.logout(token)
+
+
 def revoke(state, key):
     for members in ([], [ACTOR]):
         with state.file_auth.store.transaction(write=True) as tx:
             tx["roles"]["file_admin"]["user_ids"] = members
-        refused(
-            PermissionError, state.public.routes.consume, key, authorize(state.public)
-        )
+        refused(PermissionError, state.public.routes.consume, key, authorize(state.public))
 
 
 def change_generation(state, profile, key):
@@ -223,6 +323,7 @@ def exercise_files(owners, members):
             profile = profiles[backend] = run(owner, consume, key, True)
             assert run(owner, consume, issue(backend, profile), False) == backend
             assert run(owner, accept, run(caller, choose, profile)) == backend
+        run(owner, reports, profiles["sqlite"])
         alias = run(owner, consume, issue("duckdb"), True)
         assert alias != profiles["duckdb"]
         run(owner, revoke, issue("duckdb", alias))
