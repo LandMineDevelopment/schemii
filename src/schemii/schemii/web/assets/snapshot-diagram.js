@@ -1,5 +1,6 @@
 import { element, emptyPanel, formatTimestamp, replace } from "#common/dom.js";
 import { CatalogCanvas } from "./canvas.js";
+import { coverageWarnings } from "./snapshot-coverage.js";
 import { DockPane } from "./ui.js";
 import { createTableBrowser } from "./workspace-browser.js";
 import { catalogTableId } from "./workspace-state.js";
@@ -86,7 +87,7 @@ function item(title, fields) {
   const row = element("div", { className: "inspector-item" });
   const values = element("dl");
   for (const [label, value] of fields) {
-    values.append(element("dt", { text: label }), element("dd", { text: value ?? "Unavailable" }));
+    values.append(element("dt", { text: label }), element("dd", {}, value ?? "Unavailable"));
   }
   row.append(element("strong", { text: title }), values);
   return row;
@@ -103,7 +104,9 @@ function collection(title, entries, render) {
 }
 
 function warnings(messages) {
-  return collection("Coverage warnings", messages, text => element("p", { className: "snapshot-warning", text }));
+  return collection("Coverage warnings", messages, text => element("p", {
+    className: "snapshot-warning", text: coverageWarnings.get(text) ?? text,
+  }));
 }
 
 function flag(value) {
@@ -190,6 +193,24 @@ export function renderSnapshotObject(root, object, browse = null, relationships 
   if (kind === "index") root.append(collection("Index terms", index?.terms, indexTermDetail));
 }
 
+// Keep the camera where the user left it unless resizing has pushed every
+// card outside the usable canvas. Fitting never changes saved card positions.
+export function resizeSnapshotCanvas(canvas) {
+  const bounds = canvas.canvas.getBoundingClientRect();
+  if (!bounds.width || !bounds.height || !canvas.cards.size) return;
+  canvas.refreshGeometry();
+  if (canvas.drag || canvas.pan) return;
+  const { right = 0, bottom = 0 } = canvas.getViewportInsets();
+  if (right >= bounds.width || bottom >= bounds.height) return;
+  canvas.viewport.flushView();
+  for (const card of canvas.cards.values()) {
+    const rect = card.getBoundingClientRect();
+    if (rect.left < bounds.right - right - 24 && rect.right > bounds.left + 24
+        && rect.top < bounds.bottom - bottom - 16 && rect.bottom > bounds.top + 16) return;
+  }
+  canvas.fit();
+}
+
 export function createSnapshotDiagram(onMove, onBrowse) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const panel = get("diagram");
@@ -263,7 +284,10 @@ export function createSnapshotDiagram(onMove, onBrowse) {
     get("object").textContent = workspace.name;
     replace(details, section("Catalog", item(workspace.name, [
       ["Namespace", catalog.namespace], ["Source", workspace.mode === "read_write" ? "Working copy" : `Generation ${workspace.generation}`],
-      ["Updated", formatTimestamp(workspace.updatedAt)], ["Fingerprint", catalog.fingerprint],
+      ["Updated", element("time", {
+        text: formatTimestamp(workspace.updatedAt), attrs: { datetime: workspace.updatedAt },
+      })],
+      ["Fingerprint", catalog.fingerprint],
     ])), warnings(catalog.warnings));
     details.scrollTop = 0;
     pane.expand();
@@ -281,14 +305,23 @@ export function createSnapshotDiagram(onMove, onBrowse) {
     if (event.defaultPrevented) canvas.revealElement(event.target);
   });
   cards.addEventListener("click", event => canvas.revealElement(event.target.closest(".table-card.selected")));
-  window.addEventListener("resize", () => { if (current) canvas.refreshGeometry(); });
+  new ResizeObserver(() => {
+    if (current) resizeSnapshotCanvas(canvas);
+  }).observe(get("canvas"));
 
   function show(view) {
     // A layout acknowledgement updates the revision without replacing the
     // selection, open definition, zoom or keyboard focus.
     const sameCatalog = current?.catalog === view?.catalog;
     current = view;
-    if (sameCatalog) return;
+    if (sameCatalog) {
+      const updated = details.querySelector("time");
+      if (updated && updated.dateTime !== view.workspace.updatedAt) {
+        updated.dateTime = view.workspace.updatedAt;
+        updated.textContent = formatTimestamp(updated.dateTime);
+      }
+      return;
+    }
     browse = null;
     pane.dismiss();
     replace(details);

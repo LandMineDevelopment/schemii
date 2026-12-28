@@ -16,9 +16,13 @@ const comparisonLabels = new Map([
   ["unavailable", "Current source unavailable. Showing the saved diagram."],
 ]);
 
-export function canReadSnapshot(state, action = "canQuery") {
-  return state.live?.mode === "read_only" && state.live[action] === true && grantedDiagram(state.view?.workspace)
-    && !state.designOpen && !state.busy && !state.blocked && (state.comparison === null || state.comparison === "current");
+export function snapshotReadGranted({ live, view }, action = "canQuery") {
+  return live?.mode === "read_only" && live[action] === true && grantedDiagram(view?.workspace);
+}
+
+export function canReadSnapshot(state, action) {
+  return snapshotReadGranted(state, action) && !state.designOpen && !state.busy && !state.blocked
+    && (state.comparison === null || state.comparison === "current");
 }
 
 const initialState = () => ({
@@ -72,7 +76,7 @@ export function createSnapshotSession(api, render, download) {
         const conflict = error.code === "invalid_response" || error.status === 409 || !error.status || error.status >= 500;
         update({ conflict, notice: conflict ? "" : "Layout could not be saved. Your changes are still here." });
       } else if (busy === "compare") {
-        update({ comparison: "unavailable", notice: "Could not compare. Showing the saved diagram." });
+        update({ comparison: "unavailable" });
       } else {
         reset(busy === "list" ? "Diagrams unavailable. Reload to try again."
           : "Could not confirm the operation. Reload diagrams to check the saved workspaces.");
@@ -224,7 +228,7 @@ export function snapshotStatus(state) {
   const status = comparisonLabels.get(state.comparison) || (!state.live
     ? comparisonLabels.get("unavailable") : "Saved diagram · Current schema not checked.");
   return [
-    state.pendingReview?.warning, state.notice, status, warnings ? `${warnings} coverage ${warnings === 1 ? "warning" : "warnings"} in details.` : "",
+    state.pendingReview?.warning, state.notice, status, warnings ? `${warnings} coverage ${warnings === 1 ? "warning" : "warnings"} in Details.` : "",
     state.conflict && (state.view.canDesign ? "Workspace changed or save unconfirmed. Reopen the diagram or reload in Design."
       : "Workspace changed or save unconfirmed. Reopen the diagram to check your layout."),
     state.dirty ? "Unsaved layout." : "",
@@ -270,8 +274,8 @@ function renderList(list, state, session, askConfirmation) {
         if (pending) copy.append(element("small", { text: pending.reviewId && !revoked
           ? "Pending change · Open the diagram and choose Check outcome." : pending.warning }));
         remove.addEventListener("click", () => askConfirmation({
-          title: "Delete saved diagram?",
-          message: `This removes your saved catalog, layout and personal design for ${entry.id}. The source database stays intact.`,
+          title: revoked ? "Delete revoked diagram?" : "Delete saved diagram?",
+          message: `${revoked ? entry.id : [title, mode, entry.fingerprint.slice(0, 12)].join(" · ")}. This removes your saved catalog, layout and personal design. The source database stays intact.`,
           label: "Delete diagram", callback: () => session.remove(entry),
         }));
         actions.append(remove);
@@ -341,8 +345,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     } else if (origin && !visible) reads.pause();
     const data = Boolean(origin && visible);
     const resuming = data && get("data").hidden && get("data-title").textContent;
-    const available = state.profiles.length || state.workspaces.length;
-    entry.hidden = session.ended || (!dialog.open && !available && !state.notice);
+    entry.hidden = session.ended || (!dialog.open && !state.profiles.length && !state.workspaces.length && !state.notice);
     dialog.classList.toggle("has-diagram", Boolean(view));
     get("title").textContent = visible ? view.workspace.name : "Database diagrams";
     get("generation").textContent = visible ? sourceCaption(view.workspace) : "Managed files";
@@ -357,11 +360,11 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
     get("open-design").hidden = !visible || !view.canDesign || data || state.designOpen;
     get("open-design").disabled = Boolean(busy);
     get("design-label").textContent = drafts ? "Design draft" : "Design";
-    query.hidden = !visible || (!live && !reads.hasDraft);
-    query.disabled = Boolean(busy);
+    query.hidden = !visible || (!snapshotReadGranted(state) && !reads.hasDraft);
+    query.disabled = Boolean(busy || (!live && !reads.hasDraft));
     get("query-label").textContent = reads.hasDraft ? "Query draft" : "Query";
     get("compare").hidden = !visible || !state.live;
-    get("compare").disabled = Boolean(busy);
+    get("compare").setAttribute("aria-disabled", String(Boolean(busy)));
     get("save").hidden = !visible;
     get("save").disabled = Boolean(busy) || !state.dirty || state.conflict;
     get("diagram").hidden = !visible || data || state.designOpen;
@@ -482,8 +485,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
       reads.pause();
       if (session.state.designOpen) render(session.state);
       else changes.render();
-    }
-    else session.verify();
+    } else session.verify();
   });
   window.addEventListener("pagehide", () => {
     if (dialog.open) dialog.close();

@@ -1,15 +1,11 @@
 import { element, replace } from "#common/dom.js";
 import { downloadContent } from "#common/ui.js";
+import { coverageWarnings } from "./snapshot-coverage.js";
 import { createTableBrowser } from "./workspace-browser.js";
 
 const reasons = new Map([
   ["protected_schema", "One or more objects cannot be recreated safely."],
-  ["virtual_table_uninspected", "The virtual table was not inspected."],
-  ["possible_shadow_table", "This may be a shadow table managed by SQLite."],
-  ["view_columns_unavailable", "The view's columns could not be inspected."],
-  ["table_flags_unavailable", "SQLite table options are missing."],
-  ["unresolved_foreign_key", "A foreign key could not be resolved."],
-  ["internal_table", "SQLite manages this internal table."],
+  ...coverageWarnings,
   ["internal_object", "SQLite manages this internal object."],
   ["unknown_metadata", "Some schema details could not be verified."],
   ["definition_unavailable", "The native definition is missing."],
@@ -382,7 +378,7 @@ export function createSnapshotDesign({ api, state, update, run, denied, validRel
       const next = reviewedDesign(result, design, true);
       if (!next?.saved || !Number.isSafeInteger(result.revision) || result.revision !== revision + 1) return fail({});
       update({
-        view: { ...view, workspace: { ...view.workspace, revision: result.revision } },
+        view: { ...view, workspace: { ...view.workspace, revision: result.revision, updatedAt: result.updatedAt } },
         design: next, notice: "Design saved.",
       });
     }, fail);
@@ -547,8 +543,9 @@ export function bindSnapshotDesign(session, confirm) {
       buttons.forEach((_, index) => markDraft(design, index));
     }
     get("browser").inert = busy;
-    get("reload").disabled = busy;
+    get("reload").setAttribute("aria-disabled", String(busy));
     get("explore").disabled = busy || !catalog?.objects.length;
+    if (busy && document.activeElement === get("save")) status.focus();
     get("save").disabled = busy || conflict || !canSave(design);
     get("json").disabled = busy || conflict || !design || Boolean(changes(design));
     get("sql").disabled = get("json").disabled || !design?.canExportSql;
@@ -572,6 +569,7 @@ export function bindSnapshotDesign(session, confirm) {
     if (!event.repeat) actions.save();
   });
   get("reload").addEventListener("click", () => {
+    if (session.state.busy) return;
     if (!session.state.layoutConflict) return actions.load();
     confirm({
       title: "Replace unsaved card positions?",

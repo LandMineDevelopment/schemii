@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import re
 from typing import Annotated, Literal
@@ -96,6 +97,7 @@ class ObjectEligibility(ApiModel):
 class DefinitionView(ApiModel):
     workspace_id: str
     revision: Revision
+    updated_at: datetime
     source_fingerprint: str
     saved: bool
     document: dict[str, object] = Field(repr=False)
@@ -132,6 +134,7 @@ def design_view(
     result = DefinitionView(
         workspace_id=saved.id,
         revision=saved.revision,
+        updated_at=saved.updated_at,
         source_fingerprint=saved.fingerprint,
         saved=state.design_json is not None,
         document=json.loads(document.content),

@@ -1,4 +1,5 @@
 import { element, replace } from "#common/dom.js";
+import { createIconElement } from "#common/ui.js";
 import { canAttachWorking, askWorking } from "./ai-working.js";
 import { workingReviewApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
@@ -208,6 +209,9 @@ function reviewFailure(error) {
 export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const add = button("Import rows", () => open(insert));
+  const icon = createIconElement("upload");
+  icon.classList.add("ui-leading-icon");
+  add.prepend(icon);
   const plan = button("Review rebuild", () => open(rebuild), "primary");
   const check = button("Check outcome", recover);
   const designCheck = button("Check outcome", recover);
@@ -232,11 +236,13 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     const receipt = working && state.pendingReview;
     ask.hidden = !working || !!receipt || state.designOpen || !state.live?.canAskAboutSchema || !canAttachWorking();
     ask.disabled = Boolean(state.busy);
-    add.hidden = !working || !!receipt || !allowed(state, insert);
+    add.hidden = !working || !!receipt || state.designOpen || !state.view.canDesign
+      || !state.actorId || state.live?.mode !== "read_write" || !state.live.canImport;
     plan.hidden = !working || !!receipt || !allowed(state, rebuild);
     check.hidden = !receipt?.reviewId || state.designOpen;
     designCheck.hidden = !receipt?.reviewId || !state.designOpen;
-    add.disabled = plan.disabled = check.disabled = designCheck.disabled = Boolean(state.busy);
+    add.disabled = Boolean(state.busy) || !allowed(state, insert);
+    plan.disabled = check.disabled = designCheck.disabled = Boolean(state.busy);
     active?.sync(state);
   }
 
@@ -262,7 +268,15 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     const schema = operation === rebuild;
     const requests = createLatestRequestController();
     const heading = element("h2", { attrs: { id: "working-change-title", tabindex: -1 } });
-    const target = element("small", { text: `${workspace.name} · ${workspace.connectionId} · Revision ${workspace.revision}` });
+    const target = element("div", { className: "working-target" }, [
+      element("strong", { text: workspace.name }),
+      element("span", { text: `Working copy · Revision ${workspace.revision}` }),
+    ]);
+    if (schema) target.append(element("code", { text: workspace.connectionId }));
+    else target.append(element("details", {}, [
+      element("summary", { text: "Connection ID" }),
+      element("code", { text: workspace.connectionId }),
+    ]));
     const status = element("p", { attrs: { role: "status", tabindex: -1 } });
     const content = element("div", { className: "working-change-content" });
     const cancel = button("Cancel", dismiss);

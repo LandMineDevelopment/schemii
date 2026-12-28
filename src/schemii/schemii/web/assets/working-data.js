@@ -197,7 +197,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
         if (page.rowReasons[index]) return element("small", { text: page.rowReasons[index] });
         const key = { storageClass: "integer", value: row[page.keyIndex].value };
         const button = action("Edit", () => edit({ table, key }));
-        button.ariaLabel = `Edit row ${offset + index + 1}`;
+        button.ariaLabel = `Edit row with key ${key.value}`;
         if (key.value === focusKey) target = button;
         return button;
       }

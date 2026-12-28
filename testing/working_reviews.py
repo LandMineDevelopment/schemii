@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime
 from threading import Event
 from unittest.mock import patch
 
@@ -38,7 +39,8 @@ class Reviews:
         body = dict(**self.source(workspace), edits=[dict(kind="table", name=table, sql=sql)])
         saved = self.api(self.user, "PUT", DIAGRAMS + "/" + workspace["id"] + "/design", body)
         assert saved["saved"] and saved["sourceFingerprint"] == workspace["fingerprint"]
-        return dict(workspace, revision=saved["revision"])
+        assert datetime.fromisoformat(saved["updatedAt"]) >= datetime.fromisoformat(workspace["updatedAt"])
+        return dict(workspace, revision=saved["revision"], updatedAt=saved["updatedAt"])
 
     def review(self, workspace, data=None, error=None):
         path = DIAGRAMS + "/" + workspace["id"] + "/working/review"
