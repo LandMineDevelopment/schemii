@@ -16,13 +16,16 @@ from schemii.common.auth.service import AuthService, PROVISION_CAPABILITY
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.auth.store import FILE_FLAGS
 from schemii.common.backends import TargetOperation as Op
+from schemii.common.backends.placement import Locality
 from schemii.common.backends.registry import BackendRegistry
 from schemii.common.backends.results import Statement
 from schemii.common.connections.directory import Directory
 from schemii.common.connections.file_routes import FileRoutes
 from schemii.common.connections.handoff import Handoffs, Intent
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
-from schemii.common.metadata.membership import MembershipLost
+from schemii.common.errors import MetadataCapacityError
+from schemii.common.metadata.capacity import control_factory
+from schemii.common.metadata.membership import Membership, MembershipLost
 from schemii.common.metadata.routing import ReservationConflict, Routes
 from schemii.product_placement import resolve
 
@@ -42,7 +45,11 @@ def setup(state):
     state.file_token = token
     state.file_auth = auth
     state.file_session = WriteSession(auth, token)
-    routes = Routes(state.ledger, FixtureOwner(state))
+    state.file_control = control_factory(state.metadata.serving.config, "control")
+    membership = Membership(
+        state.file_control, state.ledger.contract, ordinary=state.metadata.connection_factory
+    )
+    routes = Routes(membership, FixtureOwner(state))
     owner = copy(state.connections)
     owner.set_authority(auth)
     state.public = FileRoutes(routes, owner)
@@ -51,7 +58,7 @@ def setup(state):
     # from the initiating registry and allow only the receiver to publish.
     caller = copy(owner)
     caller.backends = BackendRegistry(
-        [replace(p, open=None, files=None) for p in owner.backends.immutable()]
+        [replace(p, open=None, files=None) for p in owner.backends.for_locality(Locality.IMMUTABLE)]
     )
     state.remote = FileRoutes(routes, caller)
     owner.directory = Directory(routes, owner)
@@ -151,8 +158,10 @@ def accept(state, key):
     refused(ReservationConflict, api.receive, state.file_session, dispatch)
     ui = api.directory.connections.for_product("schemoo")
     profile = action.plan.binding.identity.profile_id
-    with api.deliver(action, dispatch), ui.use_operation(ACTOR, profile, Op.MODEL_READ) as target:
-        return target.adapter.identity.resource.backend
+    with state.file_control(), state.file_control():
+        refused(MetadataCapacityError, state.file_control)
+        with api.deliver(action, dispatch), ui.use_operation(ACTOR, profile, Op.MODEL_READ) as target:
+            return target.adapter.identity.resource.backend
 
 
 def reports(state, profile):
@@ -305,6 +314,7 @@ def close(state):
     state.publications.close()
     state.file_auth.logout(state.file_token)
     state.remote.connections.backends.close()
+    state.file_control.close()
 
 
 def exercise_files(owners, members):

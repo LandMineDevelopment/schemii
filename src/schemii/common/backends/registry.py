@@ -329,10 +329,10 @@ class BackendRegistry:
         return sorted({p.backend for p in self._profiles.values() if not self._closed and p.open
                        and TargetOperation.BULK_IMPORT in p.operations and SessionTrait.SQL_BATCH in p.placement.traits})
 
-    def immutable(self) -> tuple[Registration, ...]:
+    def for_locality(self, locality: Locality) -> tuple[Registration, ...]:
         if self._closed:
             raise BackendUnavailableError()
-        return tuple(item for item in self._profiles.values() if item.mode == "read_only")
+        return tuple(item for item in self._profiles.values() if item.placement.locality is locality)
 
     def _matches(
         self, profile_type: type[BaseModel], backend: str | None

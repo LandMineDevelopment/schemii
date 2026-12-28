@@ -423,7 +423,7 @@ class FileRoutes:
             raise PermissionError
         candidates = [
             item
-            for item in self.connections.backends.immutable()
+            for item in self.connections.backends.for_locality(Locality.IMMUTABLE)
             if item.backend == row["backend"]
             and item.profile_version == row["profile_version"]
         ]

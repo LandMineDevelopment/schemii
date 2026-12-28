@@ -203,7 +203,7 @@ class Publications:
         """Retire failed or absent local resources independently of healthy siblings."""
         with self._lock:
             keep = []
-            for provider in self.registry.immutable():
+            for provider in self.registry.for_locality(Locality.IMMUTABLE):
                 if provider.files is None or provider.open is None:
                     continue
                 try:

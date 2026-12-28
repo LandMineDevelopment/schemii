@@ -251,7 +251,7 @@ class Handoffs:
             ):
                 raise TargetChangedError()
             routes = self.directory.routes
-            with routes.transaction() as cursor:
+            with routes.transaction(delivery=True) as cursor:
                 routes.local.guard(cursor, role="api")
                 node, publication = self.directory.select(
                     cursor, plan, dispatch.operation, locked=False

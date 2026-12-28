@@ -49,7 +49,7 @@ class RehearsalTests(IsolatedAsyncioTestCase):
         )
         sources = SimpleNamespace(
             directory=None,
-            backends=SimpleNamespace(immutable=tuple),
+            backends=SimpleNamespace(for_locality=lambda _locality: ()),
             permits=SimpleNamespace(owner=member, ref=self.ref, role="api"),
         )
         app.state.auth = SimpleNamespace(
