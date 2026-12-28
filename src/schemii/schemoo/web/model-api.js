@@ -10,6 +10,8 @@ const newConsoleId = () => `con_${crypto.randomUUID().replaceAll("-", "")}`;
 const consoleId = newConsoleId();
 const modelPath = id => `${API}/models/${encodeURIComponent(id)}`;
 
+export const getSavedModel = (id, signal) => requestJson(modelPath(id), { signal });
+
 function fetchCatalog({ connectionId, namespace }, signal) {
   const search = new URLSearchParams({ connection_id: connectionId, namespace });
   return requestJson(`${API}/catalog?${search}`, { timeoutMs: TIMEOUT, signal });
@@ -33,7 +35,7 @@ export async function fetchModel(id, { source, created, inspected, signal, descr
     && inspected.database === fresh.database && inspected.connectionId === fresh.connectionId
     && matchesCatalog(description, inspected);
   const [model, pending, discovery] = await Promise.all([
-    fresh || requestJson(modelPath(id), { signal }),
+    fresh || getSavedModel(id, signal),
     verified ? inspected : hint && fetchCatalog(hint, signal),
     description === undefined && requestJson("/api/v1/connections/discovery?product=schemoo", { signal })
       .catch(error => {

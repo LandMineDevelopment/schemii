@@ -55,3 +55,14 @@ export function explainTools() {
     else $(id).dataset.uiTooltip = text;
   }
 }
+
+export function renderDraftStatus({ model, dirty, needsSave, saving, conflicted, blocked }) {
+  $("save-model").disabled = blocked || !dirty;
+  const status = conflicted ? "Save conflict · reload to continue"
+    : saving ? "Saving model…"
+    : needsSave ? "Save model to run preview"
+    : dirty ? "Unsaved changes"
+    : `Saved · revision ${model.revision} · read-only preview`;
+  if ($("draft-status").textContent !== status) $("draft-status").textContent = status;
+  $("draft-status").classList.toggle("dirty", dirty || conflicted);
+}

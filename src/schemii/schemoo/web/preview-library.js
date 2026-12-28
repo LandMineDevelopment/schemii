@@ -18,7 +18,7 @@ function nameDialog({ title, initial, onSave }) {
 }
 
 /** Named query setups are independent records; the canvas/model remains shared. */
-export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked, onPendingChange = () => {} }) {
+export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked, signal, onPendingChange = () => {} }) {
   let modelId = null, records = [], activeId = "", baseline = null, working = null;
   let pending = false, loaded = false, ticket = 0, notice = "", error = "";
   function setPending(value) {
@@ -91,6 +91,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     if (deleted) { records = records.filter(record => record.id !== selected.id); activeId = ""; working = baseline = current(); notice = "Saved preview deleted; current choices kept"; error = ""; render(); }
   }
   let loading;
+  signal?.addEventListener("abort", () => { ticket++; loading?.abort(); }, { once: true });
   async function load(id, reset = true) {
     loading?.abort();
     loading = new AbortController();

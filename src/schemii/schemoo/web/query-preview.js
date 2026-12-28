@@ -7,9 +7,10 @@ import { executePreview } from "./model-api.js";
 
 const $ = id => document.getElementById(id);
 
-export function createQueryPreview({ getContext, setBusy, showError, syncTools }) {
+export function createQueryPreview({ getContext, setBusy, showError, syncTools, signal }) {
   const stop = $("stop"), results = $("results"), status = $("result-status");
   let controller, comparisonPlan;
+  signal?.addEventListener("abort", () => controller?.abort(), { once: true });
 
   function enable(ready) {
     const { access } = getContext();
@@ -50,7 +51,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
 
   async function run(analyze = null) {
     const context = getContext();
-    if (!context.ready || controller) return;
+    if (signal?.aborted || !context.ready || controller) return;
     if (analyze !== null && (!context.access?.canExplain || (analyze && !context.access.canAnalyze))) return;
     controller = new AbortController();
     enable(false);
@@ -107,6 +108,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
   $("explain").onclick = () => void run(false);
   $("analyze").onclick = async () => {
     const confirmed = await confirmAction({
+      signal,
       title: "Run & Analyze", message: "Execute the full read-only query on a fresh snapshot to measure its plan? This can take as long as the query itself.",
       confirmLabel: "Run & Analyze", busyLabel: "Starting…", onConfirm: () => {},
     });
@@ -127,7 +129,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools }
     if (event.target.closest("#query-actions")) return;
     event.preventDefault();
     toggle();
-  });
+  }, { signal });
 
   return { enable, maximize, reset() {
     comparisonPlan = null;

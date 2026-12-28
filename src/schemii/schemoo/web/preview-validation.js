@@ -66,3 +66,42 @@ export function renderValidation(result, options) {
   });
   $("graph-status").classList.toggle("has-cycles", count > 0 || changes > 0);
 }
+
+// Only the current draft may update the plan, even if the transport delivers
+// a cancelled request. A layout-only edit never enters this pipeline.
+export function createPreviewValidation(onResult) {
+  let plan, diagnostics = {}, request, timer;
+  function cancel() {
+    clearTimeout(timer);
+    request?.abort();
+    request = null;
+  }
+  function clear() {
+    cancel();
+    plan = null;
+    diagnostics = {};
+  }
+  function schedule(model, draft, immediate = false) {
+    cancel();
+    plan = null;
+    diagnostics = { ...diagnostics, activeScopes: undefined };
+    const owner = request = new AbortController();
+    async function run() {
+      const result = await checkPreview(model, draft, owner.signal);
+      if (request !== owner) return;
+      request = null;
+      plan = result.plan ?? null;
+      diagnostics = plan ?? result.diagnostics ?? {};
+      onResult(result);
+    }
+    if (immediate || !draft.fields.length) return run();
+    timer = setTimeout(run, 300);
+  }
+  return {
+    schedule, cancel, clear,
+    get plan() { return plan; },
+    get diagnostics() { return diagnostics; },
+    get pending() { return !!request; },
+    get issues() { return diagnostics.issues || diagnostics.sourceIssues || []; },
+  };
+}
