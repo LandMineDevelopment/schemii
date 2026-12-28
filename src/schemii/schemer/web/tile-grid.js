@@ -87,7 +87,7 @@ function renderBody(entry, cache, actions, placeholder) {
       className: busy ? 'busy-note' : 'tile-error', text: busy ? 'Reports are busy. No query started.' : data.error,
     })]);
     if (!busy) {
-      const retry = element('button', { type: 'button', className: 'ui-button', text: 'Retry' });
+      const retry = element('button', { type: 'button', className: 'ui-button', text: entry.editable ? 'Retry tile' : 'Retry dashboard' });
       retry.onclick = () => actions.retry(entry.tile);
       panel.append(retry);
     }
