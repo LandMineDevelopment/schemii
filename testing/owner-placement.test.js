@@ -51,6 +51,13 @@ test('reserve one whole stream before sending data and never resend after owner 
   for (const [url,purpose,resource,item,method='POST'] of [
     ['/api/v1/schemer/dashboards','dashboard.create','m'],
     ['/api/v1/schemer/dashboards/s','dashboard.update','m','s','PUT'],
+    ['/api/v1/schemii/ai/chats/c/messages','assistant.schemii.messages','c','source'],
+    ['/api/v1/schemii/ai/chats/c/proposals/p/executions','assistant.schemii.execute','c','p'],
+    ['/api/v1/schemii/ai/chats/c/continue','assistant.schemii.continue','c'],
+    ['/api/v1/schemoo/ai/chats/c/messages','assistant.schemoo.messages','c'],
+    ['/api/v1/schemer/ai/chats/c/approval','assistant.schemer.approval','c','pending'],
+    ['/api/v1/schemer/ai/chats/c','assistant.schemer.open','c',null,'GET'],
+    ['/api/v1/schemoo/ai/chats/c','assistant.schemoo.open','c',null,'GET'],
     ['/api/v1/schemoo/models/m/explain','model.explain','m'],
     ['/api/v1/schemoo/models/m','model.replace','m',null,'PUT'],
     ['/api/v1/schemoo/models/m','model.patch','m',null,'PATCH'],
@@ -63,7 +70,8 @@ test('reserve one whole stream before sending data and never resend after owner 
     ['/api/v1/admin/schemii-snapshots','admin.register','archive',':3'],
     ['/api/v1/schemii/snapshot-workspaces','diagram.open','source'],
   ]) {
-    const data = { modelId:'m', tiles:[{}], selection:{}, connectionId:'source', generation:3, snapshotId:'archive' };
+    const data = { text:'private', pendingId:'pending', workingSource:{connectionId:'source'},
+      modelId:'m', tiles:[{}], selection:{}, connectionId:'source', generation:3, snapshotId:'archive' };
     await assert.rejects(requestJson(url, { fetcher,method,body:data }),/reconnect/);
     assert.deepEqual(calls.at(-2)[2], { purpose,resource,...(item?{item}:{}) });
   }

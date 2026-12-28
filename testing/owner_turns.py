@@ -46,7 +46,7 @@ def create(state, profile):
         ACTOR,
         workspace.id,
         "Test",
-        "fixture",
+        "openai",
         "model",
         AiCapabilities(design_changes=True),
     )
@@ -141,7 +141,8 @@ def begin(repo, key):
 def hold(state, key):
     # A synchronous operation is inside the approval scope when its process dies.
     repo = state.ai
-    state.running = repo.turns.run(key, repo.interrupt, provider="fixture")
+    state.ledger.renew(state.member)
+    state.running = repo.turns.run(key, repo.interrupt, provider="openai")
     state.running.__enter__()
     operation = begin(repo, key)
     refused(AiConflictError, begin, repo, key)
@@ -161,7 +162,7 @@ def reconcile(state, key, operation):
     with repo.turns.run(
         Attempt("schemii", ACTOR, key.chat, key.turn, key.approval),
         repo.interrupt,
-        provider="fixture",
+        provider="openai",
     ):
         refused(AiConflictError, begin, repo, key)
     resumed = repo.resume_turn(ACTOR, key.chat, key.turn)
@@ -221,6 +222,111 @@ def checkout_failure(state):
     finish(state, message(state, store.product, "checkout"))
 
 
+
+
+def actor(state):
+    from schemii.common.auth.store import AuthStore
+
+    with AuthStore(state.metadata.connection_factory).transaction(write=True) as tx:
+        tx["users"][ACTOR] = dict(
+            id=ACTOR,
+            username=ACTOR,
+            display_name=ACTOR,
+            disabled=False,
+            is_admin=False,
+            password_hash="unused",
+        )
+
+
+def allow(state, ai):
+    with state.file_auth.store.transaction(write=True) as tx:
+        for grant in tx["roles"]["file_admin"]["connections"]:
+            grant.update(allow_ai=ai)
+
+
+def attachment(state, chat, profile, key=None, alias=None):
+    from functools import partial
+    from schemii.common.ai.targets import assistant_session
+    from schemii.common.ai.placement import require_source
+    from schemii.common.connections.directory import Directory
+    from schemii.common.connections.handoff import Handoffs, Intent
+    from schemii.common.metadata.routing import ReservationConflict
+    from schemii.product_placement import resolve
+    from schemii.schemii.ai.working import select, WorkingSource
+
+    state.ledger.renew(state.member)
+    lane = state.receiver if key else state.caller
+    sources = lane.connections
+    sources.directory = Directory(lane.routes, sources)
+    api = Handoffs(sources.directory, partial(resolve, sources))
+    session = state.file_session
+
+    def authorized(cursor, operation, *, locked):
+        return api.place(cursor, ACTOR, operation, locked=locked, session=session)
+
+    if key is None:
+        op = api.issue(
+            ACTOR, session, Intent("assistant.schemii.messages", chat, profile)
+        )
+        handoff = lane.routes.reserve(op, authorized)
+        return handoff, lane.routes.resolve(handoff, authorized)
+    if alias is None:
+        refused(PermissionError, lane.routes.consume, key, authorized)
+        return
+    dispatch = lane.routes.consume(key, authorized)
+    chosen = api.receive(session, dispatch)
+    refused(ReservationConflict, api.receive, session, dispatch)
+    token = assistant_session.set(session)
+    try:
+        with api.deliver(chosen, dispatch):
+            target = state.ai.get_chat(ACTOR, chat)
+
+            def read(identifier):
+                bound = select(
+                    sources.for_product("schemii"),
+                    ACTOR,
+                    target,
+                    WorkingSource(connection_id=identifier),
+                )
+                require_source(
+                    sources, ACTOR, "schemii", chat, [bound], revision=target.revision
+                )
+
+            read(profile)
+            assert refused(ApiProblem, read, alias).code == "ai_source_changed"
+    finally:
+        assistant_session.reset(token)
+
+
+def exercise_attachment(owners, call, caller, remote, chat):
+    import owner_custody
+    import owner_files
+
+    nodes = tuple(dict.fromkeys((caller, remote)))
+    call(caller, actor)
+    owners.call(nodes, owner_custody.setup)
+    try:
+        call(remote, owner_files.publish)
+        stamp, saved = call(remote, owner_custody.start, uuid4())
+        profile, alias = (entry[0] for entry in saved)
+        call(remote, allow, True)
+        old, destination = call(caller, attachment, chat, profile)
+        assert destination == stamp.owner
+        call(remote, allow, False)
+        call(remote, allow, True)
+        call(remote, attachment, chat, profile, old)
+        new, destination = call(caller, attachment, chat, profile)
+        assert destination == stamp.owner
+        call(remote, attachment, chat, profile, new, alias)
+        call(remote, detach)
+    finally:
+        owners.call(nodes, owner_custody.close)
+
+
+def detach(state):
+    state.holder.detach()
+
+
 def exercise_turns(report, stage, owners, members, joined, profile, contract, enroll):
     def call(who, action, *args):
         return owners.call([who], action, *args)[who]
@@ -240,6 +346,9 @@ def exercise_turns(report, stage, owners, members, joined, profile, contract, en
         call(second, recover)
         # Join the unrelated document before potentially killing its owner.
         call(third, finish, held)
+    with stage("turn-source"):
+        exercise_attachment(owners, call, first, third, key.chat)
+        report["turn_source"] = {"caller": first, "owner": third, "stale_denied": True}
     with stage("turn-approval"):
         operation = call(second, hold, pending)
         if second != third:

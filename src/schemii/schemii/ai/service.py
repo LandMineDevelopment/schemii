@@ -48,11 +48,12 @@ from .models import (
 from .repository import AiRepository, AiNotFoundError, stored_action
 from .turns import TurnStream, recover_runtime
 from schemii.common.ai.turns import Attempt, current_attempt
+from schemii.common.ai.placement import require_source
 from schemii.common.metadata.permits import PermitBusy
 from .read_workflow import run_read_workflow
 from .prompt import system_prompt
 from .action_context import action_context, intent_key, object_ids
-from . import actions, reads, working
+from . import actions, reads, working, placement
 from .action_policy import (
     ActionReference, HISTORICAL_ACTIONS, TEMPORARY_ANSWER, disabled_action_ids,
     action_modes, read_operations, restore_sources, source_evidence,
@@ -450,19 +451,6 @@ class AiService:
         self._stop_chat_work(owner, chat_id, session_id)
         return updated
 
-    def _query_authorized(self, owner, chat_id, turn_id, revision, required=(), *, admission=None):
-        try:
-            if key := admission or current_attempt.get():
-                key.match("schemii", owner, chat_id, turn_id)
-                self.repository.turns.verify(key)
-            chat = self.repository.get_chat(owner, chat_id)
-            modes = action_modes(chat.capabilities) if required else {}
-            return (chat.revision == revision
-                    and all(modes.get(key, "disabled") != "disabled" for key in required)
-                    and self.repository.get_turn(owner, chat_id, turn_id).status != "cancelled")
-        except Exception:
-            return False
-
     def transient_responses(self, owner: str, chat_id: str) -> list[SchemiiTransientResponse]:
         messages = self.repository.list_messages(owner, chat_id, self.policy.message_history_limit)
         responses = self._response_candidates(owner, chat_id, messages)
@@ -690,8 +678,7 @@ class AiService:
         attached = getattr(body, "working_source", None)
         if attached and body.result_context_operation_id:
             raise ApiProblem(422, "ai_action_forbidden", "Choose one source for this message.")
-        binding = (working.select(self.connection_access, owner, chat, attached) if attached else
-                   check_source(self.connection_access, owner, workspace) if workspace.connection_id else None)
+        binding = placement.select_input(self, owner, chat, workspace, attached)
         turn, message = self.repository.create_turn(
             owner, chat_id, body.text, body.result_context_operation_id,
             self.policy.message_history_limit,
@@ -722,7 +709,7 @@ class AiService:
             return  # Chat deletion won the race with background dispatch.
         try:
             with self._query_cancellation.scope(owner, chat_id, turn_id,
-                    is_authorized=lambda: self._query_authorized(owner, chat_id, turn_id, revision, admission=admission)):
+                    is_authorized=lambda: placement.query_authorized(self.repository, owner, chat_id, turn_id, revision, admission=admission)):
                 return self._run_turn(owner, chat_id, turn_id)
         except ConsoleCancelledError:
             # Stop may race background dispatch, before _run_turn claims work.
@@ -756,9 +743,8 @@ class AiService:
             continuation = self.repository.continuation(owner, chat_id, turn_id) or {}
             attached = (working.WorkingSource.model_validate(continuation["workingSource"])
                         if "workingSource" in continuation else stream and stream.attached)
-            binding = (working.select(self.connection_access, owner, chat, attached) if attached else
-                       check_source(self.connection_access, owner, workspace) if workspace.connection_id else None)
-            if ((stream is not None and binding != stream.binding)
+            binding = placement.select_input(self, owner, chat, workspace, attached)
+            if ((stream is not None and (binding != stream.binding or chat.revision != stream.revision))
                     or ("liveTarget" in continuation and (
                         binding is None or continuation["liveTarget"] != fingerprint(binding)))):
                 raise AiServiceError(409, "target_changed", "The database target changed. Send the request again.")
@@ -1148,6 +1134,8 @@ class AiService:
             pending = [self.repository.get_proposal(owner, chat_id, pid) for pid in state.get("pendingProposalIds", [])]
             if any(p.status in {"pending", "executing"} for p in pending):
                 return None
+            if not placement.can_continue(self, owner, chat, state):
+                return None
             return self.repository.resume_turn(owner, chat_id, proposal.turn_id)
         return None
 
@@ -1281,7 +1269,13 @@ class AiService:
                 "ai_context_changed",
                 "The workspace or design changed; request a fresh proposal",
             )
+        if self.services.connections.directory and action.get("operation") in working.ACTIONS.values():
+            source = working.WorkingSource.model_validate(action["args"])
+            placement.select_input(self, owner, chat, workspace, source)
         binding = self._reviewed_target(owner, chat, workspace, proposal, action)
+        if file_target(binding):
+            require_source(self.services.connections, owner, "schemii", chat_id, [binding], revision=chat.revision,
+                           decision=None if current_attempt.get() else proposal_id)
         authorized_action, candidate = self._authorize_action(chat.capabilities, proposal.action_type, action, design, binding)
         # Writers and discovery probes need the original evidence after a
         # queue, metadata lock or target connection wait.
@@ -1301,7 +1295,7 @@ class AiService:
         invocation = Attempt("schemii", owner, chat_id, proposal.turn_id, proposal_id)
         admission = current_attempt.get() or invocation
         def authorized(*, delivery=False):
-            if not self._query_authorized(owner, chat_id, proposal.turn_id, chat.revision, required,
+            if not placement.query_authorized(self.repository, owner, chat_id, proposal.turn_id, chat.revision, required,
                                           admission=None if delivery else admission):
                 return False
             if cleanup:

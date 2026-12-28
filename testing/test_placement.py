@@ -160,6 +160,16 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual((plan.role_id, plan.grant_revision), ("viewer", 7))
         self.assertEqual(plan.requirement.traits, {Trait.PINNED_REPORT})
         self.assertNotIn(Op.REPORT_EXPORT, plan.requirement.operations)
+        from schemii.common.connections.handoff import Action
+        request = Action(plan, "/api/v1/schemer/dashboards/d/context", method="GET")
+        for change in (dict(method="POST"), dict(path=request.path + "/other"),
+                       dict(query=b"includeDashboard=true")):
+            self.assertNotEqual(request.evidence(), replace(request, **change).evidence())
+        # Viewer-only file grants never confer AI, even when a connection
+        # happens to carry allow_ai for a different workflow.
+        with self.assertRaises(ConnectionNotFoundError):
+            report_placement(self.service, ACTOR,
+                dict(row, source_grant=dict(source_grant,allow_ai=True)), export=False, assistant=True)
         with self.assertRaises(ConnectionNotFoundError):
             report_placement(self.service, ACTOR, row, export=True)
         with self.assertRaises(PermissionError):

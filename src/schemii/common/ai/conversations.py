@@ -22,8 +22,8 @@ from schemii.common.ai.pi import PiError
 from schemii.common.ai.reviews import (
     allowed_actions, bind_sources, check_review, file_target, prompt, query_targets, review_digests,
 )
-from schemii.common.ai.targets import check_target, fingerprint
-from schemii.common.connections.routes import discovery_errors
+from schemii.common.ai.targets import fingerprint
+from schemii.common.ai.placement import check_delivery, require_source
 from schemii.common.ai.limits import record_ai_limit
 from schemii.common.ai.context import bounded_tool_receipt, compact_tool_context, final_response_system, final_response_messages
 from schemii.common.query_executions.cancellation import QueryCancellationRegistry
@@ -172,17 +172,8 @@ class Conversations:
     def _review_targets(self, owner, chat, scoped, actions):
         bindings = [self._binding(owner, chat, scoped)]
         bindings.extend(self._binding(owner, chat, scoped, action) for action in actions)
+        require_source(self.services.connections, owner, self.product, chat["id"], bindings)
         return review_digests(owner, chat, scoped, bindings, actions, self.services.connections), bindings
-
-    def _check_delivery(self, owner, scoped, targets):
-        # A report must retain the exact viewer grant. Never substitute author access.
-        for binding in targets:
-            if scoped is not None:
-                with discovery_errors():
-                    binding.require_current(scoped.target)
-            else:
-                check_target(self.services.connections.for_product(self.product), owner,
-                             binding.identity.profile_id, expected=binding)
 
     def _current_inventory(self, owner, scope, keys):
         if not keys:
@@ -276,7 +267,7 @@ class Conversations:
         denied = set()
         for binding in targets.union(*(bindings for _, _, bindings, _ in retained)):
             try:
-                self._check_delivery(owner, scoped, (binding,))
+                check_delivery(self.services.connections, self.product, owner, scoped, (binding,))
             except ApiProblem:
                 denied.add(binding)
         current = self._current_inventory(owner, scope, keys)
@@ -393,6 +384,7 @@ class Conversations:
         scoped = self._scope(owner, chat[self.subject_key], scope)
         self._require_available(owner, chat, scope)
         binding = self._binding(owner, chat, scoped)
+        require_source(self.services.connections, owner, self.product, chat_id, [binding], revision=chat["revision"])
         if len(body["text"].encode()) > self.policy.prompt_bytes:
             self._limit(owner,"ai_prompt_limit","ai.prompt_bytes",self.policy.prompt_bytes,"The message exceeds the configured prompt size. Shorten it and retry.")
         with self.lock:
@@ -477,10 +469,12 @@ class Conversations:
                 raise ApiProblem(409, "target_changed", "The database target changed. Request a fresh proposal.")
         else:
             reviewed = [self._binding(owner, previous, scoped)]
+        require_source(self.services.connections, owner, self.product, chat_id, reviewed,
+                       revision=previous["revision"], decision=body["pendingId"])
         with self.lock:
             cached = self.continuations.get((owner, chat_id))
             prior = cached[1]["targets"] if cached and cached[1]["id"] == pending["id"] else ()
-            self._check_delivery(owner, scoped, prior)
+            check_delivery(self.services.connections, self.product, owner, scoped, prior)
             def change(value):
                 pending=value["pending"]
                 if value["status"] != "waiting_approval" or not pending or pending["id"] != body["pendingId"]:
@@ -507,7 +501,7 @@ class Conversations:
                 scoped = None
                 if hasattr(self.adapter, "authorize"):
                     scoped = self._scope(owner, self.store.subject(owner, chat_id), state["scope"])
-                self._check_delivery(owner, scoped, query_targets(state) if querying else state["targets"])
+                check_delivery(self.services.connections, self.product, owner, scoped, query_targets(state) if querying else state["targets"])
             # Finish with a joint decision on the exact original authority,
             # including each tool's additional operations after provider waits.
             if check := state.get("report_check"):
@@ -533,7 +527,7 @@ class Conversations:
         subject = state["reviewed"][0]
         if subject is not None and self._binding(owner, chat, scoped) != subject:
             raise ApiProblem(409, "target_changed", "The source changed. Reload the conversation.")
-        self._check_delivery(owner, scoped, state["targets"])
+        check_delivery(self.services.connections, self.product, owner, scoped, state["targets"])
         return state, chat, scoped
 
     def _execute(self, owner, chat_id, turn_id, actions, approved=False):
@@ -570,6 +564,8 @@ class Conversations:
                 # of live connections alone would allow two sources to swap.
                 if approved and binding != state["reviewed"][index + 1]:
                     raise ApiProblem(409, "target_changed", "The reviewed source changed.")
+                if binding is not None:
+                    require_source(self.services.connections, owner, self.product, chat_id, [binding])
                 file_read = file_target(scoped.binding if scoped else binding)
                 if approved and (not index or file_read):
                     check_review(owner, chat, scoped, state, actions, self.services.connections)
@@ -578,7 +574,7 @@ class Conversations:
                 if binding is not None:
                     with self.lock:
                         state["targets"].add(binding)
-                        self._check_delivery(owner, scoped, state["targets"])
+                        check_delivery(self.services.connections, self.product, owner, scoped, state["targets"])
                         operations = self.adapter.action_operations(operation, binding, args=action["args"])
                         if scoped is not None:
                             inventory.require(scoped.dashboard.id,
