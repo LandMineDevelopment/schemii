@@ -1025,7 +1025,7 @@ class ConsoleService:
                 record.maximum_expires_at,
             )
             if expires_at <= now:
-                self._expire_live_transaction(owner_id, transaction_id, session, now)
+                self._expire_live_transaction(transaction_id, session, now)
                 raise ConsoleServiceError(
                     409,
                     "console_transaction_expired",
@@ -1082,7 +1082,7 @@ class ConsoleService:
                     LOGGER.warning("Could not record failed Console transaction, rolling back")
                 finally:
                     if not keep_for_rollback:
-                        self._expire_live_transaction(session.owner_id, transaction_id, session, self._clock())
+                        self._expire_live_transaction(transaction_id, session, self._clock())
                 raise
 
     def run_transaction(self, owner_id: str, execution_id: str, *, check_session=None) -> None:
@@ -1141,7 +1141,7 @@ class ConsoleService:
                     if completed.execution.status == "cancelled":
                         # Cancellation won the receipt race after the last dispatch.
                         # Retire the transaction before another request can commit.
-                        self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
+                        self._expire_live_transaction(transaction_id, session, self._clock())
                         return
                     if self._reads.scope(execution_id).approved_sources is not None:
                         self._authorize_record(record, self._connections)
@@ -1162,15 +1162,20 @@ class ConsoleService:
     ) -> ConsoleTransaction:
         return self._finish_transaction(owner_id, workspace_id, transaction_id, request.expected_revision, "rollback")
 
-    def close(self) -> None:
-        """Roll back every process-bound transaction during application shutdown."""
-
+    def _sessions(self):
         with self._active_transactions_lock:
-            sessions = list(self._active_transactions.items())
+            return tuple(self._active_transactions.items())
+
+    def prune(self) -> None:
+        self._reads.prune()
         now = self._clock()
-        for transaction_id, session in sessions:
+        for key, session in self._sessions():
+            self._expire_if_idle(key, session, now)
+
+    def close(self) -> None:
+        for key, session in self._sessions():
             with session.lock:
-                self._expire_live_transaction(session.owner_id, transaction_id, session, now)
+                self._expire_live_transaction(key, session, self._clock())
         self._reads.close()
 
     def is_shared_report_execution(self, execution_id: str) -> bool:
@@ -1560,9 +1565,7 @@ class ConsoleService:
     def _reclaim_expired_transaction(self, connection_id, connection_revision, global_capacity=False):
         """At capacity, retire an expired transaction before evicting a live read."""
         now = self._clock()
-        with self._active_transactions_lock:
-            candidates = tuple(self._active_transactions.items())
-        for identifier, session in candidates:
+        for identifier, session in self._sessions():
             identity = session.binding.identity
             if not global_capacity and (identity.profile_id, identity.revision) != (connection_id, connection_revision):
                 continue
@@ -1579,7 +1582,7 @@ class ConsoleService:
             with self._active_transactions_lock:
                 if self._active_transactions.get(identifier) is not session or session.expires_at > now:
                     return False
-            self._expire_live_transaction(session.owner_id, identifier, session, now)
+            self._expire_live_transaction(identifier, session, now)
             return True
         finally:
             session.lock.release()
@@ -1698,7 +1701,7 @@ class ConsoleService:
             except CommitUncertainError:
                 terminal_status = "uncertain"
             except Exception as error:
-                self._expire_live_transaction(owner_id, transaction_id, session, self._clock())
+                self._expire_live_transaction(transaction_id, session, self._clock())
                 if isinstance(error, ConsoleRepositoryError):
                     raise self._repository_error(error) from error
                 if isinstance(error, GatewayError):
@@ -1758,7 +1761,7 @@ class ConsoleService:
             check_target(self._connections, session.owner_id, record.target, TargetOperation.RAW_SESSION,
                          expected=session.binding)
         except (ConsoleServiceError, ApiProblem):
-            self._expire_live_transaction(session.owner_id, record.transaction.id, session, self._clock())
+            self._expire_live_transaction(record.transaction.id, session, self._clock())
             raise
 
     def _transaction_record(
@@ -1797,13 +1800,7 @@ class ConsoleService:
                 raise self._repository_error(error) from error
         return record
 
-    def _expire_live_transaction(
-        self,
-        owner_id: str,
-        transaction_id: str,
-        session: _ActiveConsoleTransaction,
-        now: datetime,
-    ) -> None:
+    def _expire_live_transaction(self, transaction_id: str, session: _ActiveConsoleTransaction, now: datetime) -> None:
         with self._active_transactions_lock:
             if self._active_transactions.get(transaction_id) is not session:
                 return
@@ -1816,7 +1813,7 @@ class ConsoleService:
             except GatewayError:
                 session.lease.close()
             try:
-                self._repository.expire_transaction(owner_id, transaction_id, now, rolled_back=rolled_back)
+                self._repository.expire_transaction(session.owner_id, transaction_id, now, rolled_back=rolled_back)
             except Exception:
                 LOGGER.warning("Could not record expiry of a retired Console transaction")
         finally:

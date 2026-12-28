@@ -302,6 +302,10 @@ class RetainedResults:
         finally:
             self.retire(owner_id, workspace, key)
 
+    def prune(self) -> None:
+        with ExitStack() as cleanup, self._lock:
+            self._purge(self._clock(), cleanup)
+
     def _purge(self, now: datetime, cleanup: ExitStack) -> None:
         for key, entry in list(self._executions.items()):
             if entry.expires is not None and entry.expires <= now:

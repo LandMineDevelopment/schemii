@@ -17,6 +17,7 @@ from schemii.common.backends.errors import (
     DriverUnavailableError,
 )
 from schemii.common.connections.access import check_admission
+from schemii.common.connections.admission import Claims
 from schemii.common.connections.models import (
     MAX_CONNECT_TIMEOUT_SECONDS,
     ResolvedPostgresConnection,
@@ -166,8 +167,11 @@ class Lease:
         identity: str,
         scope: OperationScope,
         retained: bool,
+        claims: Claims | None,
     ) -> None:
         self._connection = connection
+        self._claims = claims
+        self._uncertain = False
         self._capacity = capacity
         self._identity = identity
         self._binding = scope.binding
@@ -194,6 +198,7 @@ class Lease:
             self._connection.cancel_safe(timeout=1.0)
         except Exception:
             # The sticky stop still fences dispatch, commit and delivery.
+            self._uncertain = True
             if not self._connection.closed:
                 self._connection.close()
 
@@ -249,17 +254,22 @@ class Lease:
             if self._closed:
                 return
             self._closed = True
+        confirmed = False
         try:
             try:
                 self.detach()
             finally:
                 # psycopg close discards any uncommitted transaction.
+                broken = self._claims is not None and self._connection.broken
                 self._connection.close()
+                confirmed = not broken and not self._uncertain
         finally:
             self._capacity.release(
                 self._identity, retained=self._retained, connected=True
             )
             self._runtime.remove(self)
+            if self._claims is not None:
+                self._claims.close(confirmed)
 
 
 class PostgresRuntime:
@@ -339,14 +349,23 @@ class PostgresRuntime:
         if reached:
             scope.recheck()
             raise ConnectionCapacityError(*reached)
+        claims = None
         try:
             scope.recheck()
+            if scope.permits is not None:
+                lanes: tuple[str, ...] = ("monitor",) if monitoring else ("target",)
+                if retained:
+                    lanes += ("retained",)
+                claims = Claims(scope.permits, scope.binding, *lanes)
+                scope.recheck()
             connection = _open(target, monitoring)
         except BaseException:
             capacity.release(identity, retained=retained)
+            if claims is not None:
+                claims.close()
             raise
         capacity.connected()
-        lease = Lease(connection, self, capacity, identity, scope, retained)
+        lease = Lease(connection, self, capacity, identity, scope, retained, claims)
         try:
             with self._lock:
                 if self._closed:

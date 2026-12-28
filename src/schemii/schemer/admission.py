@@ -1,4 +1,4 @@
-"""Process-local source admission before report authentication or planning."""
+"""Local queues before sign-in and one shared slot per authorized report source."""
 
 import asyncio
 from contextvars import ContextVar
@@ -8,14 +8,17 @@ import anyio
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
-from schemii.common.api.errors import report_capacity_response
+from schemii.common.api.errors import ApiProblem, report_capacity_response
+from schemii.common.connections.admission import Claims
+from schemii.common.errors import MetadataCapacityError
 from schemii.common.tasks import join
 
 
 class ReportAdmission:
     """One event loop per application. Both queues hand off permits in FIFO order."""
 
-    def __init__(self, *, interactive=4, exports=2, wait_seconds=0.2):
+    def __init__(self, *, interactive=4, exports=2, wait_seconds=0.2, permits=None):
+        self.permits = permits
         self.interactive = anyio.Semaphore(interactive, max_value=interactive)
         self.exports = anyio.Semaphore(exports, max_value=exports)
         self.wait_seconds = wait_seconds
@@ -62,21 +65,39 @@ class _Source:
         self.admission = admission
         self.lane = lane
         self.rejection_timeout = None
+        self.claim = None
 
-    def release(self):
+    async def release(self):
         if self.lane is not None:
             self.lane.release()
             self.lane = None
+            if self.claim is not None:
+                with anyio.CancelScope(shield=True):
+                    await run_cleanup(self.claim.close)
 
 
 _source: ContextVar[_Source | None] = ContextVar("report_source", default=None)
 
 
-def release_source():
+def admit_source(binding):
+    """Acquire once after authentication and target authorization, off the event loop."""
+    source = _source.get()
+    if source is None or source.lane is None or source.claim is not None:
+        return
+    if source.admission.permits is not None:
+        lane = "report-export" if source.lane is source.admission.exports else "report"
+        try:
+            source.claim = Claims(source.admission.permits, binding, lane)
+        except MetadataCapacityError:
+            raise ApiProblem(503, "report_capacity_exceeded", "Reports are busy. Try again shortly.",
+                             retryable=True) from None
+
+
+async def release_source():
     """After joining workers and closing results, relinquish only source capacity."""
     source = _source.get()
     if source is not None:
-        source.release()
+        await source.release()
 
 
 async def send_busy(scope, receive, send, timeout=1):
@@ -86,12 +107,12 @@ async def send_busy(scope, receive, send, timeout=1):
         await report_capacity_response(Request(scope))(scope, receive, send)
 
 
-def defer_rejection(timeout):
+async def defer_rejection(timeout):
     """Unwind FastAPI's request, plan and stream before sending a busy response."""
     source = _source.get()
     if source is None:
         return False
-    source.release()
+    await source.release()
     source.rejection_timeout = timeout
     return True
 
@@ -136,7 +157,7 @@ class ReportAdmissionMiddleware:
                     "content-type", ""
                 )
                 if content_type.startswith("application/json"):
-                    source.release()
+                    await source.release()
             await send(message)
             if message["type"] == "http.response.body" and not message.get("more_body"):
                 finished = True
@@ -151,9 +172,11 @@ class ReportAdmissionMiddleware:
                             scope, receive, send_response, source.rejection_timeout
                         )
                 finally:
-                    source.release()
-                    _source.reset(token)
-                    admission._active.pop(owner, None)
+                    try:
+                        await source.release()
+                    finally:
+                        _source.reset(token)
+                        admission._active.pop(owner, None)
 
         # Translate raw ASGI task cancellation to cooperative scope cancellation.
         # This lets FastAPI join synchronous handlers before returning a permit,

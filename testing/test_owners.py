@@ -199,7 +199,7 @@ def enroll(state, contract, previous=None):
     state.ledger = Membership(state.metadata.connection_factory, contract)
     ledger = state.ledger
     identity = MemberIdentity(
-        uuid4(), previous.route_id if previous else uuid4(), ("api",)
+        uuid4(), previous.route_id if previous else uuid4(), ("api", "capacity")
     )
     if previous:
         denied(ledger.join, identity)
@@ -384,6 +384,10 @@ def exercise(report, stage, deadline):
             from owner_capacity import exercise_capacity
 
             report["metadata_lanes"] = exercise_capacity(owners, members)
+        with stage("resource-permits"):
+            from owner_permits import exercise_permits, recover_permits
+
+            stranded = exercise_permits(owners, members, profile)
         with stage("forced-loss"):
             victim = initial[0]
             owners.call(initial, interruptible)
@@ -404,6 +408,8 @@ def exercise(report, stage, deadline):
             )
             owners.call((members[0],), validate_membership, tuple(joined.values()))
             owners.call(members, verify_marker, "old")
+        with stage("permit-recovery"):
+            report["permits"] = recover_permits(owners, members, stranded)
         with stage("expiry"):
             owners.call(report["replacements"], marker, "current", 0)
             owners.call(members, verify_marker, "current")

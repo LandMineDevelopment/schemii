@@ -15,6 +15,7 @@ from .policy import ConnectionTargetForbiddenError
 from .store import ConnectionNotFoundError
 
 if TYPE_CHECKING:
+    from schemii.common.metadata.permits import PermitLedger
     from schemii.common.backends.adapter import DatabaseAdapter
     from schemii.common.backends.budgets import ReadCancellation
     from schemii.common.backends.working import WorkingWrite
@@ -218,6 +219,7 @@ class OperationScope:
     )
     deadline: float | None = None
     cancel: ReadCancellation | None = field(default=None, repr=False)
+    permits: PermitLedger | None = field(default=None, repr=False)
     write: WorkingWrite | None = field(default=None, repr=False)
     commit_guard: Callable[[], AbstractContextManager[Callable[[], None] | None]] = (
         field(default=nullcontext, repr=False)
@@ -228,8 +230,12 @@ class OperationScope:
     def recheck(self) -> TargetBinding:
         if self._closed.is_set():
             raise TargetChangedError()
+        if self.permits is not None:
+            self.permits.require_live()
         current = self.check()
         self.binding.require_current(current)
+        if self.permits is not None:
+            self.permits.require_live()
         if self._closed.is_set():
             raise TargetChangedError()
         return current

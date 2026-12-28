@@ -65,6 +65,7 @@ async def _maintain(application: FastAPI, stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=60)
         except asyncio.TimeoutError:
             for job in (
+                state.services.console.prune,
                 state.snapshot_reads.prune,
                 state.schemoo_ai.maintain,
                 state.schemer_ai.maintain,

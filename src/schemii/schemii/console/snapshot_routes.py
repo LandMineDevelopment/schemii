@@ -26,10 +26,11 @@ from schemii.common.connections.routes import discovery_errors
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.files import SnapshotReadError
+from schemii.common.tasks import join
 from schemii.schemii.workspaces.snapshot_routes import Service, WorkspaceId
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
-from .snapshot_reads import ReadReceipt
+from .snapshot_reads import ReadReceipt, SnapshotReads
 from .snapshot_service import SnapshotReadService
 from .snapshot_values import PAGE_LIMIT, Blob, Scalar, format_csv, format_page
 
@@ -70,8 +71,10 @@ class _ReadRoute(APIRoute):
                     and principal.authentication_source == "session"
                     and "read_id" in path
                 ):
-                    request.app.state.snapshot_reads.cancel(
-                        principal.user_id, path["workspace_id"], path["read_id"]
+                    await _cleanup(
+                        request.app.state.snapshot_reads,
+                        request.app.state.snapshot_reads.cancel,
+                        principal.user_id, path["workspace_id"], path["read_id"],
                     )
                 if remaining < 0:
                     raise ApiProblem(
@@ -180,6 +183,16 @@ def _errors() -> Iterator[None]:
         ) from None
 
 
+async def _cleanup(
+    reads: SnapshotReads, action: Callable[..., object], *args, **kwargs
+) -> None:
+    if reads.permits is None:
+        action(*args, **kwargs)
+        return
+    # A final release can return a shared slot. Join it even on disconnect.
+    await join(asyncio.create_task(asyncio.to_thread(action, *args, **kwargs)))
+
+
 class _ResponseCancellation(ReadCancellation):
     """A DELETE or prune on another thread must also wake a stalled ASGI send."""
 
@@ -279,7 +292,7 @@ class _ReadResponse(Response):
             if not delivered:
                 budget.cancel.cancel()
                 if not self.over_capacity:
-                    self.service.cancel()
+                    await _cleanup(reads, self.service.cancel)
 
         async def checked_send(message: Message) -> None:
             nonlocal started, worker
@@ -340,9 +353,9 @@ class _ReadResponse(Response):
                         monitor.result()
                 finally:
                     if publication.lease is not None:
-                        reads.release(publication, sent=delivered)
+                        await _cleanup(reads, reads.release, publication, sent=delivered)
                     elif not delivered and not self.over_capacity:
-                        self.service.cancel()
+                        await _cleanup(reads, self.service.cancel)
 
 
 def _receipt(receipt: ReadReceipt, status: int) -> Response:

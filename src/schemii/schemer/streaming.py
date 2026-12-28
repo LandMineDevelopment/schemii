@@ -147,7 +147,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
         yield {"type": "start", "snapshotAt": snapshot_at, "tiles": visible_tiles,
                "tileErrors": list(errors), "limits": LIMITS}
         if not tiles:
-            release_source()
+            await release_source()
             released = True
             yield {"type": "end"}
             return
@@ -227,7 +227,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
             closing = False
             if index == len(tiles) - 1:
                 receipt = None  # All source results are closed before final completion.
-                release_source()
+                await release_source()
                 released = True
             yield {"type": "complete", "tileId": tile_id, "rowCount": count,
                    "limitReached": reason is not None, "reason": reason, "snapshotAt": snapshot_at}
@@ -243,7 +243,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                 ))
         finally:
             if not released:
-                release_source()
+                await release_source()
     if failure is not None:
         yield failure
     yield {"type": "end"}
@@ -279,7 +279,7 @@ class ReportStreamingResponse(StreamingResponse):
                 # model and plan even if the caller retains this response.
                 self.preview = None
                 await self.body_iterator.aclose()
-                if not defer_rejection(self.lifetime_seconds):
+                if not await defer_rejection(self.lifetime_seconds):
                     await send_busy(scope, receive, send_to_client, self.lifetime_seconds)
             finally:
                 listener.cancel()

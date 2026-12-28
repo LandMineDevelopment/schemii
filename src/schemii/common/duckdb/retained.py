@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime
 from threading import BoundedSemaphore, Lock
@@ -13,6 +13,7 @@ from schemii.common.backends.adapter import DatabaseSession, RetainedRead
 from schemii.common.backends.budgets import ReadCancellation
 from schemii.common.backends.files import MAX_BYTES, MAX_ROWS, SnapshotReadError
 from schemii.common.backends.results import QueryResult, Row, Statement
+from schemii.common.connections.admission import Claims
 from schemii.common.connections.operations import TargetChangedError
 
 from .adapter import DuckDBSession, _unsupported
@@ -38,6 +39,11 @@ class _Read:
         self._next: int | None = 0
         if not _BUFFERS.acquire(blocking=False):
             raise SnapshotReadError("snapshot_busy")
+        try:
+            self._claim = Claims(adapter._scope.permits, self._binding, "retained")
+        except BaseException:
+            _BUFFERS.release()
+            raise
 
     @property
     def results(self) -> tuple[QueryResult, ...]:
@@ -48,26 +54,27 @@ class _Read:
         if self._closed:
             raise SnapshotReadError("snapshot_cancelled")
 
-    def _release_if_idle(self) -> None:
+    def _release_if_idle(self, cleanup: ExitStack) -> None:
         # Under the lock, on first close or when the last active call exits.
         if self._closed and not self._workers:
             self._rows = ()
             self._results = ()
+            cleanup.callback(self._claim.close)
             _BUFFERS.release()
 
     def close(self) -> None:
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             if not self._closed:
                 self._closed = True
-                self._release_if_idle()
+                self._release_if_idle(cleanup)
 
     def cancel(self) -> None:
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             if not self._closed:
                 self._closed = True
                 for signal in self._workers:
                     signal.cancel()
-                self._release_if_idle()
+                self._release_if_idle(cleanup)
 
     @contextmanager
     def _using(
@@ -111,11 +118,11 @@ class _Read:
             session._budget.check()
             delivered = True
         finally:
-            with self._lock:
+            with ExitStack() as cleanup, self._lock:
                 self._workers.remove(signal)
                 if not delivered:
                     self._closed = True
-                self._release_if_idle()
+                self._release_if_idle(cleanup)
                 if delivered:
                     self._check_open()
 

@@ -339,6 +339,7 @@ def open_operation(
                 deadline=deadline,
                 cancel=cancel,
                 permissions=selected.permissions,
+                permits=connections.permits,
                 write=write,
                 commit_guard=commit_guard
                 if type(target) is ResolvedWorkingCopy

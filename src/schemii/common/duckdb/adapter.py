@@ -20,6 +20,7 @@ from schemii.common.backends.results import (
     UpdateOutcome,
 )
 from schemii.common.backends.schema import ReadableSchema, SchemaModel
+from schemii.common.connections.admission import attached
 from schemii.common.connections.models import ResolvedManagedFile
 from schemii.common.connections.operations import (
     OperationScope,
@@ -98,6 +99,7 @@ class DuckDBAdapter:
         budget.check()
         binding = self._scope.require(operation)
         with (
+            attached(self._scope.permits, binding),
             self._files.connect(self._target, binding.actor_id, budget) as connection,
             execution.transaction(connection, budget) as query,
         ):

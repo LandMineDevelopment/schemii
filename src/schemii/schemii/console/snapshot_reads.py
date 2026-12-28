@@ -10,20 +10,26 @@ fault. Call prune from maintenance and close on shutdown. No background jobs her
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-import re
+from contextlib import ExitStack, contextmanager
 import secrets
 from threading import Lock
 from time import monotonic
-from typing import Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Literal
 
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
-from schemii.common.backends.files import SnapshotError, SnapshotReadError, result_bytes
-from schemii.common.backends.results import QueryResult
-from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetPermissions
-from schemii.schemii.workspaces.snapshot_models import valid_snapshot_binding
+from schemii.common.backends.files import SnapshotReadError, result_bytes
+from schemii.common.connections.admission import Claims
+from schemii.common.connections.operations import TargetBinding, TargetPermissions
+from schemii.common.errors import MetadataCapacityError
+
+from .snapshot_lease import (
+    Check, Grants, Handle, ReadPublication, ReadReceipt, ReadScope, RetainedRead, Run,
+    interrupt, invoke,
+)
+
+if TYPE_CHECKING:
+    from schemii.common.metadata.permits import PermitLedger
 
 _RESERVE_SECONDS = 30
 _RESULT_SECONDS = 120
@@ -36,121 +42,6 @@ _RESULTS = (4, 32)
 _BYTES = (8 * 1024 * 1024, 32 * 1024 * 1024)
 
 
-@dataclass(frozen=True, slots=True, repr=False)
-class ReadScope:
-    workspace_id: str
-    binding: TargetBinding
-    fingerprint: str
-    permissions: TargetPermissions
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class ReadReceipt:
-    read_id: str
-    expires_in_seconds: int
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class RetainedRead:
-    result: QueryResult
-    truncated: bool = False
-    stable_key: bool = False
-
-
-Grants = Callable[[set[str]], dict[str, Iterator[tuple[str, dict]]]]
-Check = Callable[[TargetOperation, bool, ReadBudget], ReadScope]
-Run = Callable[[ReadScope, ReadBudget], RetainedRead]
-
-
-@dataclass(slots=True, repr=False)
-class _Handle:
-    read_id: str
-    actor: str
-    workspace: str
-    operation: TargetOperation
-    expires: float
-    scope: ReadScope | None = None
-    pending_binding: TargetBinding | None = None
-    retained: RetainedRead | None = None
-    size: int = 0
-    active: list[ReadCancellation] = field(default_factory=list)
-    retired: bool = False
-    revoked: bool = False
-
-    @property
-    def binding(self) -> TargetBinding | None:
-        return self.scope.binding if self.scope else self.pending_binding
-
-    def authorize(
-        self, check: Check, budget: ReadBudget, *, export: bool = False
-    ) -> ReadScope:
-        """Each callback must freshly check session, saved catalog, grant and file."""
-        budget.check()
-        current = _invoke(check, self.operation, export, budget)
-        budget.check()
-        if (
-            type(current) is not ReadScope
-            or type(current.workspace_id) is not str
-            or current.workspace_id != self.workspace
-            or type(current.binding) is not TargetBinding
-            or not valid_snapshot_binding(self.actor, current.binding)
-            or type(current.permissions) is not TargetPermissions
-            or current.permissions.role_id is None
-            or type(current.fingerprint) is not str
-            or not re.fullmatch("[0-9a-f]{64}", current.fingerprint)
-            or (self.scope is not None and current != self.scope)
-        ):
-            raise SnapshotReadError("snapshot_stale")
-        return current
-
-
-@dataclass(slots=True, repr=False)
-class ReadPublication:
-    """Transfer the admitted lease from a worker to its HTTP response."""
-
-    lease: tuple[_Handle, ReadBudget] | None = None
-    export: bool = False
-
-    def authorize(self, check: Check) -> None:
-        assert self.lease is not None
-        handle, active = self.lease
-        handle.authorize(check, active, export=self.export)
-
-
-_Args = ParamSpec("_Args")
-_Return = TypeVar("_Return")
-
-
-def _invoke(
-    callback: Callable[_Args, _Return], *args: _Args.args, **kwargs: _Args.kwargs
-) -> _Return:
-    """Neither callback diagnostics nor chained driver errors may escape."""
-    try:
-        return callback(*args, **kwargs)
-    except (SnapshotReadError, SnapshotError) as error:
-        code = error.code
-    except TargetChangedError:
-        code = "snapshot_stale"
-    except MemoryError:
-        code = "snapshot_limit"
-    except Exception:
-        code = "snapshot_denied"
-    # Raise outside the handler to avoid retaining the private exception.
-    raise SnapshotReadError(code) from None
-
-
-def _interrupt(signals: list[ReadCancellation]) -> None:
-    # A broken driver interrupt must not prevent signalling the other leases.
-    failed = False
-    for signal in signals:
-        try:
-            signal.cancel()
-        except Exception:
-            failed = True
-    if failed:
-        raise SnapshotReadError("sqlite_unavailable") from None
-
-
 class SnapshotReads:
     """A handle is either reserved, running once, or ready for delivery.
 
@@ -158,16 +49,17 @@ class SnapshotReads:
     until the last worker unwinds. Only bookkeeping runs under the mutex.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, permits: PermitLedger | None = None) -> None:
+        self.permits = permits
         self._lock = Lock()
-        self._handles: dict[str, _Handle] = {}
+        self._handles: dict[str, Handle] = {}
         self._closed = False
 
     def _require_room(
         self,
         actor: str,
         limits: tuple[int, int],
-        cost: Callable[[_Handle], int],
+        cost: Callable[[Handle], int],
         addition: int = 1,
     ) -> None:
         # A bounded inventory is the single source of truth for all quotas.
@@ -180,7 +72,7 @@ class SnapshotReads:
         if personal > limits[0] or total > limits[1]:
             raise SnapshotReadError("snapshot_busy")
 
-    def _owned(self, actor: str, workspace: str, read_id: str) -> _Handle | None:
+    def _owned(self, actor: str, workspace: str, read_id: str) -> Handle | None:
         if (
             type(actor) is not str
             or type(workspace) is not str
@@ -197,22 +89,24 @@ class SnapshotReads:
             return None
         return handle
 
-    def _retire(self, handle: _Handle) -> list[ReadCancellation]:
+    def _retire(self, handle: Handle, cleanup: ExitStack) -> list[ReadCancellation]:
         if not handle.active:
             del self._handles[handle.read_id]
+            if handle.claim is not None:
+                cleanup.callback(handle.claim.close)
         if handle.retired:
             return []
         handle.retired = True
         return handle.active.copy()
 
     def cancel(self, actor_id: str, workspace_id: str, read_id: str) -> bool:
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             handle = self._owned(actor_id, workspace_id, read_id)
             if handle is None:
                 return False
             current = monotonic() < handle.expires
-            signals = self._retire(handle)
-        _interrupt(signals)
+            signals = self._retire(handle, cleanup)
+        interrupt(signals)
         return current
 
     def observe_binding(
@@ -251,7 +145,7 @@ class SnapshotReads:
         with its original denial instead of cancelling its own response.
         """
         signals: list[ReadCancellation] = []
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             for handle in list(self._handles.values()):
                 if handle.actor != actor_id:
                     continue
@@ -264,8 +158,8 @@ class SnapshotReads:
                     or handle.workspace == workspace
                     or (binding is not None and handle.binding == binding)
                 ):
-                    signals.extend(self._retire(handle))
-        _interrupt([signal for signal in signals if signal is not observer])
+                    signals.extend(self._retire(handle, cleanup))
+        interrupt([signal for signal in signals if signal is not observer])
 
     def grants_changing(
         self, before: Grants, after: Grants
@@ -301,7 +195,7 @@ class SnapshotReads:
         previous, current = granted(before), granted(after)
         signals = []
         lost: list[str] = []
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             for key, binding in targets.items():
                 handle = self._handles.get(key)
                 if handle is None or handle.retired:
@@ -309,15 +203,15 @@ class SnapshotReads:
                 role = handle.scope.permissions.role_rights() if handle.scope else None
                 grant = binding.actor_id, binding.identity.profile_id, role
                 if grant not in previous:
-                    signals.extend(self._retire(handle))
+                    signals.extend(self._retire(handle, cleanup))
                 elif grant not in current:
                     lost.append(key)
-        _interrupt(signals)
+        interrupt(signals)
 
         def committed() -> None:
             # A later edit might already have committed. Touch only IDs from
             # this transition, never a fresh read admitted under a new grant.
-            with self._lock:
+            with ExitStack() as cleanup, self._lock:
                 for key in lost:
                     handle = self._handles.get(key)
                     if handle is None:
@@ -325,18 +219,18 @@ class SnapshotReads:
                     if handle.active:
                         handle.revoked = True
                     else:
-                        self._retire(handle)
+                        self._retire(handle, cleanup)
 
         return committed if lost else None
 
     def prune(self) -> None:
         signals: list[ReadCancellation] = []
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             now = monotonic()
             for handle in list(self._handles.values()):
                 if self._closed or now >= handle.expires:
-                    signals.extend(self._retire(handle))
-        _interrupt(signals)
+                    signals.extend(self._retire(handle, cleanup))
+        interrupt(signals)
 
     def close(self) -> None:
         with self._lock:
@@ -388,7 +282,14 @@ class SnapshotReads:
             actor_id, workspace_id, read_id, "execute", operation, budget
         ) as (handle, active):
             scope = handle.authorize(check, active)
-            retained = _invoke(run, scope, active)
+            if self.permits is not None:
+                try:
+                    handle.claim = Claims(self.permits, scope.binding, "retained")
+                except MetadataCapacityError:
+                    raise SnapshotReadError("snapshot_busy") from None
+                active.check()
+                handle.authorize(check, active)
+            retained = invoke(run, scope, active)
             active.check()
             if (
                 type(retained) is not RetainedRead
@@ -432,7 +333,9 @@ class SnapshotReads:
                 publication.export = export
             self._finish(handle, active, publication=publication)
 
-    def _require_active(self, handle: _Handle) -> None:
+    def _require_active(self, handle: Handle) -> None:
+        if self.permits is not None:
+            self.permits.require_live()
         if self._closed or handle.retired:
             raise SnapshotReadError("snapshot_cancelled")
         if handle.revoked:
@@ -452,7 +355,7 @@ class SnapshotReads:
 
     def release(self, publication: ReadPublication, *, sent: bool) -> None:
         """Only after all native work and the ASGI send have unwound."""
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             if publication.lease is None:
                 return
             handle, active = publication.lease
@@ -470,8 +373,8 @@ class SnapshotReads:
                 or self._closed
                 or monotonic() >= handle.expires
             ):
-                signals = self._retire(handle)
-        _interrupt(signals)
+                signals = self._retire(handle, cleanup)
+        interrupt(signals)
 
     @contextmanager
     def _lease(
@@ -482,7 +385,7 @@ class SnapshotReads:
         action: Literal["reserve", "execute", "delivery"],
         operation: TargetOperation | None,
         budget: ReadBudget | None,
-    ) -> Iterator[tuple[_Handle, ReadBudget]]:
+    ) -> Iterator[tuple[Handle, ReadBudget]]:
         # Include maintenance waits in the normal reader lifetime. Check the
         # supplied budget after claiming so a pre-cancelled request retires too.
         limit = ReadBudget.start()
@@ -498,7 +401,7 @@ class SnapshotReads:
                 self._require_room(
                     actor, _RESERVATIONS, lambda h: int(h.retained is None)
                 )
-                handle = _Handle(read_id, actor, workspace, operation, limit.deadline)
+                handle = Handle(read_id, actor, workspace, operation, limit.deadline)
             else:
                 existing = self._owned(actor, workspace, read_id)
                 if existing is None or monotonic() >= existing.expires:
@@ -533,10 +436,10 @@ class SnapshotReads:
             active = ReadBudget(deadline, signal)
             yield handle, active
         except BaseException as error:
-            with self._lock:
+            with ExitStack() as cleanup, self._lock:
                 handle.active.remove(signal)
-                signals = self._retire(handle)
-            _interrupt(signals)
+                signals = self._retire(handle, cleanup)
+            interrupt(signals)
             if isinstance(error, SnapshotReadError) or not isinstance(error, Exception):
                 raise
             # Formatting happens in the caller's context manager body.
@@ -546,7 +449,7 @@ class SnapshotReads:
 
     def _finish(
         self,
-        handle: _Handle,
+        handle: Handle,
         active: ReadBudget,
         *,
         scope: ReadScope | None = None,
