@@ -2,7 +2,7 @@ function fitAvailable(state) {
   return Boolean(state.startupComplete && state.catalog && !state.catalogLoading);
 }
 
-export function bindCanvasFitControl({ button, canvas, getState, showToast, onFit }) {
+export function bindCanvasFitControl({ button, canvas, getState, showToast, onFit, signal }) {
   function updateAvailability() {
     button.disabled = !fitAvailable(getState());
   }
@@ -17,7 +17,7 @@ export function bindCanvasFitControl({ button, canvas, getState, showToast, onFi
         ? "No desired tables are available to fit."
         : "No live tables are available to fit.");
     } else onFit();
-  });
+  }, { signal });
 
   updateAvailability();
   return updateAvailability;
