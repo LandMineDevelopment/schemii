@@ -141,6 +141,7 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
         ):
             cleanup.push_async_callback(join, asyncio.create_task(work, name=name))
         cleanup.push_async_callback(state.report_admission.close)
+        state.bulk_jobs.start()
         state.accepting = True
         yield
     finally:

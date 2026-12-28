@@ -237,6 +237,8 @@ def _bind(
         ),
         active_services.console,
         schemii_connections,
+        registry=active_services.backends, serving=active_services.metadata.serving,
+        workers=active_services.admin_config.console.bulk_workers,
     )
     register_workspace_guard = getattr(
         active_services.workspaces, "add_mutation_guard", None

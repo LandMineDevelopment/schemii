@@ -2,12 +2,9 @@
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
-import hashlib
-import json
 import secrets
 import threading
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.backends import BackendUnavailableError
@@ -20,15 +17,15 @@ from schemii.common.query_executions.cancellation import QueryCancellationRegist
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.schemii.console.service import check_target, console_access_errors
 
-from . import evidence
+from . import claims, evidence
+from .workers import Workers
 
 
 def _reviewed_target(target, binding):
     """Keep the durable comparison JSON-safe without persisting endpoint or role details."""
-    evidence = json.dumps(asdict(binding), sort_keys=True, separators=(",", ":")).encode()
     # The envelope deliberately differs from the legacy flat target even if
     # the digest is lost. A damaged new job must never qualify for an upgrade.
-    return {"version": 2, "profile": asdict(target), "binding": hashlib.sha256(evidence).hexdigest()}
+    return {"version": 2, "profile": asdict(target), "binding": claims.binding_key(binding)}
 
 
 @contextmanager
@@ -67,7 +64,7 @@ def _claim(value, attempt):
 
 
 class BulkJobService:
-    def __init__(self, repository, console, connections):
+    def __init__(self, repository, console, connections, *, registry=None, serving=None, ledger=None, workers=2):
         self.repository = repository
         self.console = console
         self.connections = connections
@@ -75,9 +72,18 @@ class BulkJobService:
         self.lock = threading.RLock()
         self.active = {}
         self.active_owners = {}
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bulk-job")
-        self.capacity = threading.BoundedSemaphore(2)
+        if repository.factory and (registry is None or (serving is None) == (ledger is None)):
+            raise ValueError("Choose exactly one bulk ownership profile")
+        if ledger and ledger.role != "bulk":
+            raise ValueError("A bulk permit ledger is required")
+        self.ledger = ledger
         self.closed = False
+        self.workers = Workers(workers, self.run, lambda page: page.next(
+            repository, registry, ledger, serving, connections,
+        ))
+
+    def start(self):
+        self.workers.start()
 
     def submit(self, owner, workspace, body, identifier=None):
         """A duplicate returns its job even if no local worker is available."""
@@ -87,6 +93,10 @@ class BulkJobService:
         if duplicate is not None:
             return self.public(duplicate)
         placement = binding.identity.resource.backend
+        with console_access_errors():
+            grant = claims.review(claims.plan(
+                self.connections, owner, target.connection_id, expected=binding,
+            ))
         if identifier is None:
             dialect = console_dialect(placement)
             for batch in body.batches:
@@ -108,7 +118,7 @@ class BulkJobService:
                 return dict(
                     id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
                     consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
-                    settingsRevision=body.expected_settings_revision, target=reviewed, physicalTarget=physical,
+                    settingsRevision=body.expected_settings_revision, target=reviewed, physicalTarget=physical, review=grant,
                     name=body.name, revision=1, status="queued", createdAt=timestamp,
                     updatedAt=timestamp, elapsedMs=0, activeSince=None, errorMessage=None,
                     batches=[dict(sql=b.sql, status="pending", errorMessage=None, executionId=None)
@@ -121,6 +131,7 @@ class BulkJobService:
             if saved.get("target") != reviewed or saved.get("physicalTarget") != physical:
                 raise ApiProblem(409, "bulk_target_changed",
                                  "The saved database target changed or cannot be verified. Review a new job.")
+            saved["review"] = grant
             saved["workspaceRevision"] = body.expected_workspace_revision
             saved["settingsRevision"] = body.expected_settings_revision
             for batch in saved["batches"]:
@@ -131,32 +142,25 @@ class BulkJobService:
             touch(saved)
             return saved
 
-        with self.lock:
-            available = not self.closed and identifier not in self.active and self.capacity.acquire(blocking=False)
-            try:
-                value, accepted = self.repository.submit(
-                    owner, workspace, body, placement, review, identifier=identifier, available=available,
-                )
-                if accepted:
-                    self.executor.submit(self._run_admitted, owner, workspace, value["id"], value["revision"])
-                    available = False  # The worker now owns this permit.
-                return self.public(value)
-            finally:
-                if available:
-                    self.capacity.release()
+        if self.closed:
+            raise ApiProblem(503, "bulk_draining", "Bulk admission has stopped.")
+        value, accepted = self.repository.submit(
+            owner, workspace, body, placement, review, identifier=identifier,
+            available=bool(self.workers.slots or self.ledger),
+        )
+        if accepted:
+            if not self.repository.factory:
+                self.start()
+            self.workers.wake.set()
+        return self.public(value)
 
     def resolve_submission(self, owner, workspace, key):
         self._authorize(owner, workspace)
         return self.repository.resolve(owner, workspace, key)
 
-    def _run_admitted(self, owner, workspace, identifier, revision):
-        try:
-            self.run(owner, workspace, identifier, revision)
-        finally:
-            self.capacity.release()
-
     def stop_admission(self):
         self.closed = True
+        self.workers.drain()
 
     def close(self):
         self.stop_admission()
@@ -166,7 +170,7 @@ class BulkJobService:
             active = [(self.active_owners[key], key) for key in self.active]
         for owner, identifier in active:
             self.cancellation.cancel(owner, identifier)
-        self.executor.shutdown(wait=True)
+        self.workers.close()
 
 
     def _authorize(self, owner, workspace):
@@ -186,10 +190,14 @@ class BulkJobService:
                 raise
             raise ApiProblem(403, "bulk_connection_revoked",
                              "The saved database connection was removed or access was revoked.") from error
+        with console_access_errors():
+            planned = claims.plan(self.connections, owner, target.connection_id, expected=binding)
+        if claims.review(planned) != job["review"]:
+            raise ApiProblem(409, "bulk_grant_changed", "Review the current permissions before resuming.")
         if _reviewed_target(target, binding) != job["target"]:
             raise ApiProblem(409, "bulk_target_changed", "The saved database target changed.")
         check_query_authority()
-        return target, binding
+        return target, binding, planned
 
     @staticmethod
     def validate_batch(dialect, sql, limit):
@@ -253,7 +261,7 @@ class BulkJobService:
                 if action == "cancel":
                     if status not in {"queued", "running", "cancelling"}:
                         raise ApiProblem(409, "bulk_job_not_running", "This job is not running.")
-                    value["status"] = "cancelling" if identifier in self.active else "paused"
+                    value["status"] = "paused" if status == "queued" else "cancelling"
                 else:
                     if identifier in self.active:
                         raise ApiProblem(409, "bulk_job_active", "Wait for the active worker to stop before continuing.")
@@ -281,30 +289,15 @@ class BulkJobService:
                 raise ApiProblem(409, "bulk_job_active", "Wait for the worker to stop before deleting this job.")
             self.repository.delete(owner, workspace, identifier, revision)
 
-    def run(self, owner, workspace, identifier, revision):
+    def run(self, claim):
+        owner, workspace, identifier = claim.key
+        attempt = claim.attempt.hex
         with self.lock:
-            if identifier in self.active:
-                return
-            value = self.repository.get(owner, workspace, identifier)
-            if value["status"] != "queued" or value["revision"] != revision:
-                return
-            if self.closed:
-                self.command(owner, workspace, identifier, value["revision"], "cancel")
-                return
-            attempt = secrets.token_hex(16)
-            def begin(value):
-                if value["status"] != "queued":
-                    raise ApiProblem(409, "bulk_job_changed", "Job already claimed")
-                value["attempt"] = attempt
-                value["status"] = "running"
-                value["activeSince"] = now()
-                touch(value)
-            value = self.repository.change(owner, workspace, identifier, begin, value["revision"])
             stopped = self.active[identifier] = threading.Event()
             self.active_owners[identifier] = owner
         heartbeat_stop = threading.Event()
         def heartbeat():
-            while not heartbeat_stop.wait(1):
+            while not heartbeat_stop.wait(claims.LEASE_SECONDS / 3):
                 try:
                     def tick(value):
                         _claim(value, attempt)
@@ -312,7 +305,7 @@ class BulkJobService:
                             stop_clock(value)
                             value["activeSince"] = now()
                             value["updatedAt"] = now()
-                    self.repository.change(owner, workspace, identifier, tick)
+                    self.repository.change(owner, workspace, identifier, tick, claim=claim, renew=True)
                 except Exception:
                     logging.getLogger(__name__).exception("Bulk job heartbeat failed")
                     stopped.set()
@@ -322,7 +315,7 @@ class BulkJobService:
         heartbeat_thread.start()
         try:
             with self.cancellation.scope(owner, identifier, identifier, lambda: not stopped.is_set()):
-                self._run_batches(owner, workspace, identifier, stopped, attempt)
+                self._run_batches(claim, stopped)
         except Exception:
             # Scope cancellation can race worker startup, before a transaction exists.
             def interrupted(value):
@@ -333,7 +326,7 @@ class BulkJobService:
                     batch["status"] = "uncertain"
                 stop_clock(value)
                 touch(value)
-            self.repository.change(owner, workspace, identifier, interrupted)
+            self.repository.change(owner, workspace, identifier, interrupted, claim=claim)
         finally:
             heartbeat_stop.set()
             heartbeat_thread.join(timeout=2)
@@ -341,7 +334,9 @@ class BulkJobService:
                 self.active.pop(identifier, None)
                 self.active_owners.pop(identifier, None)
 
-    def _run_batches(self, owner, workspace, identifier, stopped, attempt):
+    def _run_batches(self, claim, stopped):
+        owner, workspace, identifier = claim.key
+        attempt = claim.attempt.hex
         while True:
             uncertain = False
             index = None
@@ -358,9 +353,9 @@ class BulkJobService:
                         value["status"] = "completed" if index is None else "paused"
                         stop_clock(value)
                         touch(value)
-                    self.repository.change(owner, workspace, identifier, finish)
+                    self.repository.change(owner, workspace, identifier, finish, claim=claim)
                     return
-                target, binding = self._batch_target(owner, workspace, value)
+                target, binding, planned = self._batch_target(owner, workspace, value)
                 settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
                 def check():
                     self.console._validate_settings_revision(owner, value["settingsRevision"])
@@ -374,13 +369,13 @@ class BulkJobService:
                         _claim(job, attempt)
                         evidence.checkpoint(job, index, transaction.evidence, committing=committing)
                         touch(job)
-                    value = self.repository.change(owner, workspace, identifier, update, value["revision"])
+                    value = self.repository.change(owner, workspace, identifier, update, value["revision"], claim=claim)
 
                 with (
                     console_access_errors(),
                     self.connections.use_operation(
                         owner, target.connection_id, TargetOperation.BULK_IMPORT,
-                        expected=binding, check_access=check,
+                        expected=binding, check_access=check, placement=planned,
                     ) as use,
                     use.adapter.session(target.namespace) as session,
                 ):
@@ -395,12 +390,14 @@ class BulkJobService:
                         checkpoint(transaction, committing=False)
                         for statement in statements:
                             check()
+                            claim.confirm("dispatching", index)
                             transaction.execute((Statement(statement),))
                         check()
                         checkpoint(transaction, committing=True)
                         # Cancellation or revocation during durable publication must
                         # still stop dispatch. The provider checks again at COMMIT.
                         check()
+                        claim.confirm("committing", index)
                         transaction.commit()
                         uncertain = True
                     except Exception:
@@ -421,7 +418,7 @@ class BulkJobService:
                     job["activeSince"] = now()
                     touch(job)
 
-                self.repository.change(owner, workspace, identifier, committed)
+                self.repository.change(owner, workspace, identifier, committed, claim=claim)
             except Exception as error:
                 failure_message = (
                     str(error)[:2048] if isinstance(error, (ApiProblem, ConsoleServiceError, GatewayError))
@@ -452,5 +449,5 @@ class BulkJobService:
                         value["batches"][index]["errorMessage"] = message
                     stop_clock(value)
                     touch(value)
-                self.repository.change(owner, workspace, identifier, failed)
+                self.repository.change(owner, workspace, identifier, failed, claim=claim)
                 return

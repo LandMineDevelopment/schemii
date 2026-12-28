@@ -197,7 +197,7 @@ def enroll(state, contract, previous=None):
     state.ledger = Membership(state.metadata.connection_factory, contract)
     ledger = state.ledger
     identity = MemberIdentity(
-        uuid4(), previous.route_id if previous else uuid4(), ("api", "capacity", "custody")
+        uuid4(), previous.route_id if previous else uuid4(), ("api", "capacity", "custody", "bulk")
     )
     if previous:
         denied(ledger.join, identity)
@@ -349,9 +349,10 @@ def exercise(report, stage, deadline):
                 assert response.json()["persistence"] == "durable"
 
         # The real serving lifespan has ended. These owners only open repositories.
-        with stage("bulk-admission"):
-            from test_bulk_admission import durable
-            owners.call(initial, durable, packages)
+        if report["suite"] == "owner-processes":
+            with stage("bulk-admission"):
+                from test_bulk_admission import durable
+                owners.call(initial, durable, packages)
         with stage("shared-profile"):
             profile = owners.call(initial, seed, count)[initial[0]]
             owners.call(initial, marker, "old", 2)
@@ -373,6 +374,14 @@ def exercise(report, stage, deadline):
             for run in ("first", "repeat"):
                 with stage(f"{run}-{size}"):
                     owners.call(members, read_target, profile)
+        if report["suite"] == "owner-bulk":
+            from owner_bulk import exercise_bulk
+
+            exercise_bulk(report, stage, owners, members, joined, profile, contract, enroll)
+            with stage("reap"):
+                stack.close()
+                assert report["workers_reaped"]
+            return
         with stage("retained-authority"):
             from owner_grants import exercise_grants
             from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
@@ -459,12 +468,19 @@ def exercise(report, stage, deadline):
             assert report["workers_reaped"]
 
 
+MODES = {
+    None: "owner-processes",
+    "--files": "owner-files",
+    "--bulk": "owner-bulk",
+}
+
+
 def run(count, *, mode=None):
-    suite = {None: "owner-processes", "--files": "owner-files"}[mode]
-    return run_scenario(count, suite, exercise)
+    return run_scenario(count, MODES[mode], exercise)
 
 
 if __name__ == "__main__":
-    if sys.argv[2:] not in ([], ["--files"]):
+    mode = sys.argv[2] if len(sys.argv) == 3 else None
+    if len(sys.argv) not in (2, 3) or mode not in MODES:
         raise SystemExit(2)
-    raise SystemExit(run(int(sys.argv[1]), mode=sys.argv[2] if len(sys.argv) == 3 else None))
+    raise SystemExit(run(int(sys.argv[1]), mode=mode))

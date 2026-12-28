@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 from secrets import token_hex
 from threading import Event
+from concurrent.futures import ThreadPoolExecutor
 from time import time_ns
 from types import SimpleNamespace
 from unittest import TestCase
@@ -49,6 +50,14 @@ class Provider:
         )
         return TargetBinding(owner, "schemii", identity)
 
+    def plan_operation(self, *args, **options):
+        self.check_operation(*args)
+        return SimpleNamespace(
+            role_id=None,
+            grant_revision=1,
+            requirement=SimpleNamespace(profile_version=1),
+        )
+
     @contextmanager
     def use_operation(self, *args, expected, **kwargs):
         assert expected == self.check_operation(*args)
@@ -85,6 +94,39 @@ class Provider:
 
 
 class Evidence(TestCase):
+    def test_scan_once_and_stale_attempt_cannot_publish(self):
+        from dataclasses import replace
+        from uuid import uuid4
+        from schemii.schemii.bulk_jobs.claims import Scan
+
+        workspaces = InMemoryWorkspaceRepository()
+        workspace = workspaces.create("actor", WorkspaceCreateRecord()).id
+        jobs = JobRepository(None, workspaces)
+        jobs.memory["job"] = dict(
+            id="job",
+            ownerId="actor",
+            workspaceId=workspace,
+            status="queued",
+            revision=1,
+            batches=[dict(status="pending")],
+        )
+
+        def scan(_):
+            return Scan().next(jobs, None, None, None, None)
+
+        with ThreadPoolExecutor(3) as workers:
+            (winner,) = [c for c in workers.map(scan, range(3)) if c]
+        stale = replace(winner, attempt=uuid4())
+        with self.assertRaises(ApiProblem):
+            jobs.change(
+                *winner.key, lambda value: value.update(status="completed"), claim=stale
+            )
+        before = jobs.get(*winner.key)
+        after = jobs.change(*winner.key, lambda value: None, claim=winner, renew=True)
+        assert (
+            before == after and after["revision"] == 2 and after["status"] == "running"
+        )
+
     def attempt(self, provider, fail_dispatch=False):
         workspaces = InMemoryWorkspaceRepository()
         work = workspaces.create(
@@ -130,7 +172,7 @@ class Evidence(TestCase):
         submitted = self.service.submit("actor", work.id, body)
         self.args = ("actor", work.id, submitted["id"])
         assert stopped.wait(1)
-        self.service.executor.shutdown(wait=True)
+        self.service.workers.close()
         self.job = self.service.get(*self.args)
         assert self.job["status"] == "reconciliation_required"
         assert (
