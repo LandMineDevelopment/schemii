@@ -180,11 +180,11 @@ class Commands:
 _current: ContextVar[Live | None] = ContextVar("request_control", default=None)
 
 
-def registered(cancel, status):
+def registered(cancel, status, *, delivery=False):
     """Remember only the request's receipt, including a not-yet-run background job."""
     live = _current.get()
     if live is not None:
-        live.cancel, live.status = cancel, status
+        live.cancel, live.status, live.delivery = cancel, status, delivery
 
 
 def upload_outcome(*, accepted: bool):
@@ -229,6 +229,7 @@ class Live:
     uncertain: bool = False
     completed: bool = False
     accepted: bool = False
+    delivery: bool = False
     cancel: Callable | None = None
     status: Callable | None = None
 
@@ -298,7 +299,9 @@ class Live:
                 status = self.status()
                 if status == "cancelled":
                     self.stopped, self.completed = True, False
-                elif status == "succeeded":
+                # A completed source query can still have unsent rows. Only
+                # the joined HTTP response proves that delivery completed.
+                elif status == "succeeded" and not self.delivery:
                     self.completed = True
                 elif status in {"reserved", "running", "uncertain"}:
                     self.uncertain, self.completed = True, False

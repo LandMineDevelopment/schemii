@@ -26,11 +26,7 @@ from schemii.common.query_executions.commands import Commands, checkpoint, regis
 from schemii.schemii.console.csv_export import ConsoleCsvExport, csv_batch
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from schemii.common.metadata.locations import retaining
-from schemii.common.metadata.limit_events import (
-    LimitEventNotice,
-    LimitEventRecorder,
-    new_limit_event,
-)
+from schemii.common.metadata.limit_events import LimitEventNotice, LimitEventRecorder, new_limit_event
 from schemii.common.backends.adapter import ConsoleDialect, ManagedTransaction, RawAccess, RetainedRead, RetainedSession
 from schemii.common.backends.budgets import ReadCancellation
 from schemii.common.backends.errors import (
@@ -704,7 +700,11 @@ class ConsoleService:
         generation = record.generation if self._watcher else None
         key = record.execution.id
         self._reads.remember(record.execution, scope, protect=protect, generation=generation)
-        registered(lambda: self.cancel_owned(record.owner_id, key), lambda: self.get_owned(record.owner_id, key).status)
+        registered(
+            lambda: self.cancel_owned(record.owner_id, key),
+            lambda: self.get_owned(record.owner_id, key).status,
+            delivery=scope.operation in (TargetOperation.REPORT_READ, TargetOperation.REPORT_EXPORT),
+        )
         if generation is not None and self._watcher:
             handle = Handle(key, generation)
             actor = record.owner_id
