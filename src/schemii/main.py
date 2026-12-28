@@ -375,6 +375,8 @@ def create_app(
     )
     application.add_middleware(ReportAdmissionMiddleware)
     application.add_middleware(ServingMiddleware)
+    from schemii.common.api.placements import router as placements
+    application.include_router(placements, prefix="/api/v1", include_in_schema=False)
     application.include_router(auth_router)
     application.include_router(account_resources_router)
     application.include_router(managed_connections_router)

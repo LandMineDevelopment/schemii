@@ -242,6 +242,12 @@ def open_operation(
     with cancellable_query(cancel.cancel) as check_turn:
         check_admission(deadline, cancel)
         selected = check(None)
+        routed = None
+        if connections.directory is not None:
+            from .handoff import delivery_check
+            routed = delivery_check()
+            if routed:
+                routed(selected.binding, selected.permissions, operation)
         identity = selected.binding.identity
         owner, key = identity.owner_id, identity.profile_id
         if not owner:
@@ -285,6 +291,8 @@ def open_operation(
         def recheck() -> TargetBinding:
             check_limits()
             current = selected.require_current(check(selected.permissions))
+            if routed:
+                routed(current, selected.permissions, operation)
             check_turn()
             check_limits()
             return current

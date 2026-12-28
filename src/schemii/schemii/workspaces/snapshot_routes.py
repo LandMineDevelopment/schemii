@@ -163,9 +163,9 @@ def list_snapshot_workspaces(
 ) -> SnapshotInventory:
     """List live profile choices and the owner's saved diagrams."""
     with _errors():
-        backends = request.app.state.services.connections.backends
+        sources = request.app.state.services.connections
         return service.inventory(
-            enabled=backends.file_inspection_enabled(),
+            enabled=sources.directory is not None or sources.backends.file_inspection_enabled(),
             saved_only=saved_only,
         )
 

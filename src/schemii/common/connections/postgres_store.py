@@ -394,7 +394,7 @@ class PostgresConnectionRepository:
                 """,
                 (SCHEMII_CONNECTION_OWNER_ID, prefix[profile_type]),
             )
-            return [profile_type.model_validate(self._file_from_row(row).public_profile()) for row in cursor.fetchall()]
+            return [profile_type.model_validate(self.file_from_row(row).public_profile()) for row in cursor.fetchall()]
 
     def resolve_file(self, connection_id: str, *, cursor: Any = None) -> ResolvedFile:
         if cursor is not None:
@@ -433,10 +433,10 @@ class PostgresConnectionRepository:
         row = cursor.fetchone()
         if row is None:
             raise ConnectionNotFoundError("Managed file profile was not found")
-        return self._file_from_row(row)
+        return self.file_from_row(row)
 
     @staticmethod
-    def _file_from_row(row: dict[str, Any]) -> ResolvedFile:
+    def file_from_row(row: dict[str, Any]) -> ResolvedFile:
         omitted = _NETWORK_COLUMNS | _SNAPSHOT_COLUMNS | {"writable_id", "resource_id"}
         fields = {key: row[key] for key in row.keys() - {"credential_stored"}}
         if (
@@ -600,7 +600,7 @@ class PostgresConnectionRepository:
     @staticmethod
     def profile_from_row(row: dict[str, Any]) -> ConnectionProfile:
         if isinstance(key := row.get("id"), str) and is_file_id(key):
-            return PostgresConnectionRepository._file_from_row(row).public_profile()
+            return PostgresConnectionRepository.file_from_row(row).public_profile()
         return PostgresConnectionRepository._postgres_from_row(row)
 
     @staticmethod

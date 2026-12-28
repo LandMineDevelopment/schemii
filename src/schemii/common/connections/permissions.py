@@ -11,7 +11,6 @@ from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
-from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
 from schemii.common.backends.placement import SessionTrait
 from schemii.common.backends.registry import dialect
 from schemii.common.query_executions.cancellation import cancellable_query, check_query_stop
@@ -39,7 +38,6 @@ from .operations import (
     required_grants,
     supported_operation,
 )
-from .policy import ConnectionTargetForbiddenError
 from .snapshots import timed_lock
 from .store import ConnectionMutationGuardRegistrar, ConnectionNotFoundError, ConnectionRepository
 
@@ -400,7 +398,9 @@ class ProductConnectionAccess:
         profiles: dict[str, tuple[ConnectionProfile, list[TargetPermissions]]] = {}
         registry = self._connections.backends
         for profile in rows:
-            if not include_disabled and not registry.enabled(type(profile), backend=profile.backend):
+            if not (include_disabled or self._connections.directory) and not registry.enabled(
+                type(profile), backend=profile.backend,
+            ):
                 continue
             registry.saved_registration(profile)
             key = profile.id
@@ -427,26 +427,6 @@ class ProductConnectionAccess:
         inventory = self._inventory(actor_id, authority, metadata, include_disabled=False)
         return [profile for profile, _ in inventory.values()]
 
-    def _available(self, actor: str, profile: ConnectionProfile, budget: ReadBudget) -> bool:
-        budget.check()
-        try:
-            provider = self._connections.backends.for_profile(profile)
-            if isinstance(profile, PostgresConnectionProfile):
-                self._connections._target_policy.validate(profile)
-            else:
-                target = self._connections._repository.resolve_file(profile.id)
-                if target.public_profile() != profile or provider.files is None:
-                    return False
-                self._connections.backends.for_target(target)
-                provider.files.validate(target, actor, budget)
-            return True
-        except (
-            BackendUnavailableError, ConnectionTargetForbiddenError, ConnectionNotFoundError,
-            SnapshotError, SnapshotReadError, WorkingError,
-        ):
-            budget.check()
-            return False
-
     def describe(
         self, actor_id: str, *, deadline: float | None = None, cancel: ReadCancellation | None = None,
     ) -> builtins.list[ConnectionDescription]:
@@ -455,7 +435,15 @@ class ProductConnectionAccess:
         auth = self._connections._auth
         durable = auth is not None and auth.store.factory is not None
         profiles = self.list(actor_id, include_disabled=True)
-        available = {profile.id: profile for profile in profiles if self._available(actor_id, profile, budget)}
+        from .directory import local_available, supports
+
+        directory = self._connections.directory
+        offers = directory.offers(profiles) if directory else {}
+        available = {
+            profile.id: profile for profile in profiles
+            if (profile.id in offers if directory and is_file_id(profile.id)
+                else local_available(self._connections, actor_id, profile, budget))
+        }
         current = self._inventory(
             actor_id, auth, self._connections._repository, include_disabled=True,
         )
@@ -467,7 +455,8 @@ class ProductConnectionAccess:
             key = profile.id
             live = available.get(key) == profile
             working = self.product == "schemii" and is_working_id(key)
-            supported = provider.operations
+            remote = directory is not None and is_file_id(key)
+            supported = provider.placement.operations if remote else provider.operations
             if working and not durable:
                 # A saved review and every file write need a durable receipt.
                 supported = supported - FILE_WRITES - {TargetOperation.MIGRATION_REVIEW}
@@ -480,6 +469,7 @@ class ProductConnectionAccess:
                 supported = supported - {TargetOperation.MODEL_READ}
             actions = tuple(
                 op for op in TargetOperation if live
+                and (not remote or supports(self.product, op, provider, offers[key]))
                 and supported_operation(self.product, op, supported, managed=profile.ownership == "schemii")
                 and product_permitted(self.product, op, managed=profile.ownership == "schemii")
                 and (not is_file_id(key) or any(
@@ -493,7 +483,7 @@ class ProductConnectionAccess:
                 can_review=working and TargetOperation.INSPECT_CATALOG in actions
                 and any(file_permitted(self.product, key, (TargetOperation.INSPECT_CATALOG,), grant,
                                        require_schema=True) for grant in grants),
-                can_check_outcome=working and durable and TargetOperation.UPDATE_ROW in provider.operations
+                can_check_outcome=working and durable and TargetOperation.UPDATE_ROW in supported
                 and any(file_permitted(self.product, key, (TargetOperation.UPDATE_ROW,), grant) for grant in grants),
             ))
         budget.check()

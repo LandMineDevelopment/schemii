@@ -133,12 +133,70 @@ class PlacementTests(unittest.TestCase):
                     for p in profiles
                 ],
             )
+        cls.service = service
         cls.auth = auth
         service.set_authority(auth)
         cls.session = WriteSession(auth, auth.login(ACTOR, password)[0])
         cls.console = service.for_product("schemii")
         cls.report = service.for_product("schemer")
         cls.model = service.for_product("schemoo")
+
+    def test_report_only_selection(self):
+        from schemii.schemer.report_decision import report_placement
+
+        self.service.directory = object()
+        self.addCleanup(setattr, self.service, "directory", None)
+        profile = self.reader.model_dump(exclude={"database"})
+        profile.update(dict.fromkeys((
+            "host", "port", "database_name", "username", "ssl_mode", "connect_timeout",
+            "writable_id", "snapshot_id", "snapshot_sha256",
+        )))
+        source_grant = dict(owner_id=SCHEMII_CONNECTION_OWNER_ID, role_id="viewer",
+                            connection_id=self.reader.id, allow_authoring=False, allow_analytics=True)
+        row = dict(model_id="report", model_database=self.reader.database, profile=profile, source=profile,
+                   connection_id=self.reader.id, role_id="viewer", source_grant=source_grant,
+                   grant_revision=7, can_export=False)
+        plan = report_placement(self.service, ACTOR, row, export=False)
+        self.assertEqual((plan.role_id, plan.grant_revision), ("viewer", 7))
+        self.assertEqual(plan.requirement.traits, {Trait.PINNED_REPORT})
+        self.assertNotIn(Op.REPORT_EXPORT, plan.requirement.operations)
+        with self.assertRaises(ConnectionNotFoundError):
+            report_placement(self.service, ACTOR, row, export=True)
+        with self.assertRaises(PermissionError):
+            report_placement(self.service, ACTOR, dict(row, role_id="other"), export=False)
+        row["can_export"] = True
+        plan = report_placement(self.service, ACTOR, row, export=True)
+        self.assertIn(Op.REPORT_EXPORT, plan.requirement.operations)
+
+    def test_discovery_never_splices_offers(self):
+        from types import SimpleNamespace
+        from schemii.common.backends.placement import ResourceOffer
+
+        plan = self.report.plan_operation(ACTOR, self.reader.id, Op.REPORT_EXPORT)
+        need = plan.requirement
+        first, second = (need.operations - {Op.REPORT_EXPORT}, frozenset({Op.REPORT_EXPORT}))
+        offers = {}
+
+        def describe():
+            rows = self.report.describe(ACTOR)
+            return next(item for item in rows if item.profile.id == self.reader.id)
+
+        def owner(ops):
+            return ResourceOffer(need.resource, need.profile_version, need.locality, ops, need.traits)
+
+        self.service.directory = SimpleNamespace(offers=lambda visible: offers)
+        self.addCleanup(setattr, self.service, "directory", None)
+        self.assertFalse(describe().available)
+        offers[self.reader.id] = (owner(first), owner(second))
+        split = describe()
+        self.assertIn(Op.REPORT_READ, split.actions)
+        self.assertNotIn(Op.REPORT_EXPORT, split.actions)
+        offers[self.reader.id] = (owner(need.operations),)
+        joined = describe()
+        self.assertIn(Op.REPORT_EXPORT, joined.actions)
+        self.assertNotIn("publication", joined.model_dump_json())
+        offers.clear()
+        self.assertFalse(describe().actions)
 
     def test_unmounted_authority_and_generation(self):
         for profile in (self.archive, self.reader):

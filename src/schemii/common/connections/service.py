@@ -55,6 +55,7 @@ from .store import (
 from .working import ManagedWorkingService
 
 if TYPE_CHECKING:
+    from .directory import Directory
     from schemii.common.metadata.custody import Custodian
     from schemii.common.metadata.permits import PermitLedger
     from schemii.common.auth.service import AuthService
@@ -105,6 +106,7 @@ class ConnectionService:
         permits: PermitLedger | None = None,
         custodians: tuple[Custodian, ...] = (),
     ) -> None:
+        self.directory: Directory | None = None
         self.backends = backends
         self.permits = permits
         self.custodians = custodians
@@ -230,7 +232,8 @@ class ConnectionService:
 
     def target_identity(self, profile: ConnectionProfile) -> TargetIdentity:
         """Compare visible metadata without opening a target or a credential."""
-        provider = self.backends.for_profile(profile)
+        provider = (self.backends.saved_registration(profile) if self.directory
+                    else self.backends.for_profile(profile))
         if isinstance(profile, PostgresConnectionProfile):
             self._target_policy.validate(profile)
         return provider.identity_for(profile)
@@ -241,10 +244,12 @@ class ConnectionService:
         report_only: bool = False, also: tuple[TargetOperation, ...] = (),
     ) -> TargetBinding:
         """Check a scoped projection without checking out another metadata connection."""
-        provider = self.backends.for_profile(profile)
+        provider = (self.backends.saved_registration(profile) if self.directory
+                    else self.backends.for_profile(profile))
+        supported = provider.placement.operations if self.directory else provider.operations
         operations = (operation, *also)
         for item in operations:
-            require_operation(product, item, provider.operations, managed=profile.ownership == "schemii")
+            require_operation(product, item, supported, managed=profile.ownership == "schemii")
         if report_only and (
             product != "schemer" or TargetOperation.TEST_CONNECTION in operations
             or TargetOperation.LIST_NAMESPACES in operations
@@ -282,6 +287,8 @@ class ConnectionService:
     ) -> TargetBinding:
         """Grant saved metadata without resolving credentials. Files also need a live probe."""
         access = self.for_product("admin")
+        if self.directory and operation is TargetOperation.ASSIGN_ROLE and is_file_id(connection_id):
+            return self.directory.verified_grant(actor_id, connection_id)
         if operation is TargetOperation.ASSIGN_ROLE and not is_file_id(connection_id):
             return access.check_operation(
                 actor_id, connection_id, operation, deadline=deadline, cancel=cancel,

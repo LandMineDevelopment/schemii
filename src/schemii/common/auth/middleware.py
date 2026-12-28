@@ -28,6 +28,10 @@ def permits_api(path, method, capabilities):
     rights = set(capabilities)
     author_products = bool(rights.intersection({'schemii:access','schemoo:access'})) or (
         'schemer:access' in rights and SCHEMER_AUTHOR in rights)
+    if path == '/api/v1/common/verify-grant':
+        return method == 'POST' and PROVISION_CAPABILITY in rights
+    if path == '/api/v1/common/placements':
+        return method == 'POST' and bool(rights.intersection(PRODUCT_CAPABILITIES) or PROVISION_CAPABILITY in rights)
     if path in ACCOUNT_ENDPOINTS:
         return True
     if path.startswith(('/api/v1/admin/','/_developer/','/api/v1/developer')) or path in DEVELOPER_ENDPOINTS:

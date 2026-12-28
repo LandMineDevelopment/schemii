@@ -7,6 +7,7 @@ import re
 from collections.abc import Awaitable, Callable
 from ipaddress import ip_address
 from typing import Any, Protocol
+from contextlib import AbstractContextManager
 from uuid import UUID
 
 import anyio
@@ -119,6 +120,23 @@ class Ingress:
         return response
 
 
+class Forward(Response):
+    """A pre-authorized destination in this app. Do not redirect or buffer a live body."""
+
+    def __init__(self, path: str, method: str, query: bytes, guard: AbstractContextManager):
+        super().__init__()
+        if not path.startswith("/api/v1/") or method not in {"POST", "GET", "PUT", "PATCH"}:
+            raise PermissionError
+        self.path, self.method, self.query, self.guard = path, method, query, guard
+
+    async def deliver(self, app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
+        routed = dict(scope, path=self.path, raw_path=self.path.encode(), method=self.method,
+                      query_string=self.query, headers=[(k, v) for k, v in scope["headers"]
+                                                       if not k.lower().startswith(b"x-schemii-")])
+        with self.guard:
+            await app(routed, receive, send)
+
+
 class OwnerIngressMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -161,5 +179,8 @@ class OwnerIngressMiddleware:
             )
         except ApiProblem as problem:
             response = _response(request, problem)
+        if isinstance(response, Forward):
+            await response.deliver(self.app, scope, receive, send)
+            return
         response.headers["Cache-Control"] = "no-store"
         await response(scope, receive, send)

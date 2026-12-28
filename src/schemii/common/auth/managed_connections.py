@@ -18,6 +18,7 @@ from schemii.common.connections.models import (
     PostgresConnectionUpdate,
 )
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
+from schemii.common.connections.enrollment import approved_snapshots, approved_working, register
 from schemii.common.connections.routes import (
     ConnectionDiscoveryResponse,
     SnapshotListResponse,
@@ -212,7 +213,9 @@ def available_snapshots(
 ):
     """Show only public fields of generations validated by the operator registry."""
     with discovery_errors():
-        available = _connections(request).snapshots.list_available(actor, **budget_options(budget))
+        sources = _connections(request)
+        available = (list(approved_snapshots(sources.directory, actor)) if sources.directory
+                     else sources.snapshots.list_available(actor, **budget_options(budget)))
         return {"snapshots": available}
 
 
@@ -242,7 +245,7 @@ def register_snapshot(
         else:
             service, resource = connections.snapshots, body.snapshot_id
         try:
-            profile = service.register(actor, resource, body.generation, **budget_options(budget))
+            profile = register(request, actor, service, resource, body.generation, budget_options(budget))
         except ConnectionLimitError as error:
             raise ApiProblem(409, "connection_limit_reached", "The managed connection limit has been reached") from error
     _audit(request, actor, "schemii_snapshot.create", profile.id)
@@ -284,7 +287,9 @@ def available_working_copies(
     request: Request, actor: str = Depends(admin), budget: SnapshotRequestBudget = None,
 ):
     with discovery_errors():
-        return {"working_copies": _connections(request).working.list_available(actor, **budget_options(budget))}
+        sources = _connections(request)
+        return {"working_copies": approved_working(sources.directory, actor) if sources.directory
+                else sources.working.list_available(actor, **budget_options(budget))}
 
 
 @router.get("/schemii-working-copies", response_model=RegisteredWorkingList)
@@ -302,7 +307,8 @@ def register_working_copy(
 ):
     with discovery_errors():
         try:
-            profile = _connections(request).working.register(actor, body.writable_id, **budget_options(budget))
+            profile = register(request, actor, _connections(request).working, body.writable_id,
+                               None, budget_options(budget))
         except ConnectionLimitError as error:
             raise ApiProblem(409, "connection_limit_reached", "The managed connection limit has been reached") from error
     _audit(request, actor, "schemii_working_copy.create", profile.id)

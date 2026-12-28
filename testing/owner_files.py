@@ -3,8 +3,11 @@
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from secrets import token_hex
+from time import time
+from types import SimpleNamespace
 
 from owner_grants import ACTOR
 from owner_permits import FixtureOwner, refused
@@ -15,10 +18,13 @@ from schemii.common.auth.store import FILE_FLAGS
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.registry import BackendRegistry
 from schemii.common.backends.results import Statement
+from schemii.common.connections.directory import Directory
 from schemii.common.connections.file_routes import FileRoutes
+from schemii.common.connections.handoff import Handoffs, Intent
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.routing import ReservationConflict, Routes
+from schemii.product_placement import resolve
 
 
 def setup(state):
@@ -48,6 +54,10 @@ def setup(state):
         [replace(p, open=None, files=None) for p in owner.backends.immutable()]
     )
     state.remote = FileRoutes(routes, caller)
+    owner.directory = Directory(routes, owner)
+    caller.directory = Directory(routes, caller)
+    state.picker = Handoffs(caller.directory, partial(resolve, caller))
+    state.preview = Handoffs(owner.directory, partial(resolve, owner))
 
 
 def publish(state):
@@ -58,7 +68,7 @@ def publish(state):
             user_ids=[ACTOR],
             connections=[],
             dashboards=[],
-            capabilities=[PROVISION_CAPABILITY, "schemii:access"],
+            capabilities=[PROVISION_CAPABILITY, "schemii:access", "schemoo:access"],
         )
     visible = state.publications.enter_context(state.public.publications.serving())
     assert len(visible) >= 2 and visible == state.public.publications.refresh()
@@ -102,7 +112,7 @@ def consume(state, key, register):
                     connection_id=result.id,
                     owner_id=SCHEMII_CONNECTION_OWNER_ID,
                     allow_authoring=True,
-                    **dict.fromkeys(FILE_FLAGS, False),
+                    **{flag: flag == "allow_analytics" for flag in FILE_FLAGS},
                 )
             )
         return result.id
@@ -115,13 +125,141 @@ def consume(state, key, register):
     return target.binding.identity.resource.backend
 
 
+def choose(state, profile):
+    state.ledger.renew(state.member)
+    api = state.picker
+    ui = api.directory.connections.for_product("schemoo")
+    visible = ui.get(ACTOR, profile)
+    assert api.directory.offers([visible])[profile]
+    operation = api.issue(ACTOR, state.file_session, Intent("model.catalog", profile, "main"))
+    return api.directory.routes.reserve(
+        operation, lambda cursor, key, *, locked: api.place(
+            cursor, ACTOR, key, locked=locked, session=state.file_session
+        ),
+    )
+
+
+def accept(state, key):
+    state.ledger.renew(state.member)
+    api = state.preview
+    dispatch = api.directory.routes.consume(
+        key, lambda cursor, op, *, locked: api.place(
+            cursor, ACTOR, op, locked=locked, session=state.file_session
+        ),
+    )
+    action = api.receive(state.file_session, dispatch)
+    refused(ReservationConflict, api.receive, state.file_session, dispatch)
+    ui = api.directory.connections.for_product("schemoo")
+    profile = action.plan.binding.identity.profile_id
+    with api.deliver(action, dispatch), ui.use_operation(ACTOR, profile, Op.MODEL_READ) as target:
+        return target.adapter.identity.resource.backend
+
+
+def reports(state, profile):
+    """The chosen source must also serve the complete author and shared contexts."""
+    from schemii.schemer.dashboard_store import PostgresDashboardRepository
+    from schemii.schemer.routes import dashboard_context
+    from schemii.schemoo.catalog import ModelCatalogs
+    from schemii.schemoo.store import PostgresModelRepository
+
+    state.ledger.renew(state.member)
+    factory = state.metadata.connection_factory
+    services = SimpleNamespace(
+        connections=state.public.connections,
+        console=None,
+        model_catalogs=ModelCatalogs(),
+        models=PostgresModelRepository(factory),
+        dashboards=PostgresDashboardRepository(factory),
+    )
+    db = services.connections.get(SCHEMII_CONNECTION_OWNER_ID, profile).database
+    model = services.models.create(
+        ACTOR,
+        dict(name="Notes", connection_id=profile, database=db, namespace="main"),
+        connection_owner_id=SCHEMII_CONNECTION_OWNER_ID,
+    )
+    saved = services.dashboards.create(
+        ACTOR, dict(name="Notes", model_id=model.id, model_revision=model.revision)
+    )
+    auth, viewer, token = state.file_auth, "report_reader", token_hex()
+    with auth.store.transaction(write=True) as tx:
+        grant = next(g for g in tx["roles"]["file_admin"]["connections"] if g["connection_id"] == profile)
+        for role, ai in (("author_a", False), ("author_b", True)):
+            tx["roles"][role] = dict(
+                id=role,
+                name=role,
+                user_ids=[ACTOR],
+                capabilities=["schemer:access", "schemer:author"],
+                connections=[dict(grant, allow_ai=ai)],
+                dashboards=[],
+            )
+        tx["users"][viewer] = dict(
+            id=viewer,
+            username=viewer,
+            display_name=viewer,
+            disabled=False,
+            is_admin=False,
+            password_hash="unused",
+        )
+        tx["sessions"][sha256(token.encode()).hexdigest()] = dict(user_id=viewer, expires_at=time() + 120)
+        tx["roles"][viewer] = dict(
+            id=viewer,
+            name=viewer,
+            user_ids=[viewer],
+            capabilities=["schemer:access"],
+            connections=[dict(grant, allow_authoring=False)],
+            dashboards=[
+                dict(
+                    dashboard_id=saved.id,
+                    owner_id=ACTOR,
+                    connection_id=profile,
+                    connection_owner_id=SCHEMII_CONNECTION_OWNER_ID,
+                    can_export=False,
+                    can_drill=False,
+                )
+            ],
+        )
+    client, api = state.picker, state.preview
+    app = SimpleNamespace(state=SimpleNamespace(services=services, auth=auth))
+    with client.directory.routes.transaction() as cursor:
+        for purpose, verb, suffix in (
+            ("replace", "PUT", ""),
+            ("patch", "PATCH", ""),
+            ("duplicate", "POST", "/duplicate"),
+            ("layout", "PUT", "/layout"),
+            ("explore", "PUT", "/explore"),
+        ):
+            action = client.resolve(cursor, ACTOR, state.file_session, Intent("model." + purpose, model.id))
+            assert (action.method, action.path) == (verb, f"/api/v1/schemoo/models/{model.id}{suffix}")
+            assert action.revisions == (model.id, model.revision)
+
+    def authorize_at(member, actor, session):
+        return lambda c, op, *, locked: member.place(c, actor, op, locked=locked, session=session)
+
+    for actor, cookie, role in ((ACTOR, state.file_token, "author_b"), (viewer, token, viewer)):
+        session = WriteSession(auth, cookie)
+        op = client.issue(actor, session, Intent("dashboard.context", saved.id))
+        key = client.directory.routes.reserve(op, authorize_at(client, actor, session))
+        dispatch = api.directory.routes.consume(key, authorize_at(api, actor, session))
+        action = api.receive(session, dispatch)
+        assert (
+            action.plan.role_id == role
+            and action.method == "GET"
+            and action.query == b"includeDashboard=true"
+        )
+        request = SimpleNamespace(app=app, cookies={"schemii_session": cookie})
+        with api.deliver(action, dispatch):
+            response = dashboard_context(
+                saved.id, request, SimpleNamespace(user_id=actor), include_dashboard=True
+            )
+        assert response["dashboard"].id == saved.id and bool(response["catalog"]) == (actor == ACTOR)
+    auth.logout(token)
+
+
 def revoke(state, key):
     for members in ([], [ACTOR]):
         with state.file_auth.store.transaction(write=True) as tx:
             tx["roles"]["file_admin"]["user_ids"] = members
-        refused(
-            PermissionError, state.public.routes.consume, key, authorize(state.public)
-        )
+        refused(PermissionError, state.public.routes.consume, key, authorize(state.public))
 
 
 def change_generation(state, profile, key):
@@ -184,6 +322,8 @@ def exercise_files(owners, members):
             key = issue(backend)
             profile = profiles[backend] = run(owner, consume, key, True)
             assert run(owner, consume, issue(backend, profile), False) == backend
+            assert run(owner, accept, run(caller, choose, profile)) == backend
+        run(owner, reports, profiles["sqlite"])
         alias = run(owner, consume, issue("duckdb"), True)
         assert alias != profiles["duckdb"]
         run(owner, revoke, issue("duckdb", alias))
