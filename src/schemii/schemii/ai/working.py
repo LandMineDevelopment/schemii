@@ -9,6 +9,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.files import WorkingError
+from schemii.common.connections.handoff import selected_permissions
 from schemii.common.connections.operations import required_grants
 from schemii.common.connections.routes import discovery_errors
 from schemii.schemii.catalog.service import visible_catalog_document
@@ -308,7 +309,9 @@ def tools(service, chat, source, binding):
 
 def _inspect(service, binding, source, apply):
     if not apply:
-        return inspect_file(service.connection_access, binding)
+        return inspect_file(
+            service.connection_access, binding, expected_permissions=selected_permissions(binding)
+        )
     changes, review = _review(service, binding, source)
     digest, readable = inspect_file(
         service.connection_access,

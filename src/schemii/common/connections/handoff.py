@@ -285,6 +285,14 @@ def selected_action() -> Action | None:
     return None
 
 
+def selected_permissions(binding: TargetBinding) -> TargetPermissions | None:
+    """Recheck a narrower probe against the role that authorized the complete request."""
+    action = selected_action()
+    if action and action.plan.binding.reference == binding.reference:
+        return action.plan._observed
+    return None
+
+
 _current: ContextVar[Callable[[TargetBinding, TargetPermissions, Op], None] | None] = (
     ContextVar("selected_operation", default=None)
 )

@@ -51,7 +51,7 @@ export async function requestJson(path, {
     const dispatch = await ownerAction(path, method, body, controller.signal, fetcher);
     controller.signal.throwIfAborted();
     control?.ensureActive();
-    if (dispatch && path.includes('?') && /\/(results|reads)\//.test(path)) {
+    if (dispatch && path.includes('?') && /\/(?:results\/|reads\/|ai\/chats\/[^/]+\/activity\?)/.test(path)) {
       headers['Query-Page'] = path.slice(path.indexOf('?') + 1);
     }
     const response = await fetcher(dispatch || path, {

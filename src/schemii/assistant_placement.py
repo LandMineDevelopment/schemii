@@ -11,16 +11,19 @@ from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.placement import SessionTrait
 from schemii.common.connections.handoff import Action
 from schemii.common.connections.models import is_working_id
+from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemii.ai.repository import _action_payload
 from schemii.schemii.ai.source_decision import CATALOG_OPERATIONS
 from schemii.schemii.migrations.working_service import AssistantApproval
 from schemii.schemer.report_decision import placed_report, report_placement
 
+_HISTORY = {"activity", "proposals", "operations", "transient-responses"}
+
 
 def _workspace(cursor, actor, chat, verb, item):
     cursor.execute(
         """
-        SELECT revision,provider_id FROM schemii.ai_chats
+        SELECT revision,provider_id,status FROM schemii.ai_chats
           WHERE id=%s AND owner_id=%s AND status<>'deleted' FOR SHARE
     """,
         (chat, actor),
@@ -58,7 +61,9 @@ def _workspace(cursor, actor, chat, verb, item):
         profile = payload["args"]["connectionId"]
         versions += (item, proposal["revision"], proposal["digest"])
         verb = f"proposals/{item}/executions"
-    elif verb == "continue" and item is None:
+    elif (verb == "continue" or verb in _HISTORY) and item is None:
+        if row["status"] != "waiting_approval":
+            return None
         cursor.execute(
             """
             SELECT t.id,s.state->'workingSource'->>'connectionId' AS profile,
@@ -123,8 +128,15 @@ def resolve_assistant(sources, cursor, actor, session, intent, *, author, model)
         if not work:
             return None
         profile, actions, versions, verb = work
-        plan = author(sources, cursor, actor, session, product, profile, actions)
-        return Action(plan, f"{path}/{verb}", versions)
+        reading = verb in _HISTORY
+        try:
+            plan = author(sources, cursor, actor, session, product, profile, actions)
+        except ConnectionNotFoundError:
+            # A revoked attachment is redacted by the host conversation.
+            if reading:
+                return None
+            raise
+        return Action(plan, f"{path}/{verb}", versions, method="GET" if reading else "POST")
     if (
         product not in {"schemoo", "schemer"}
         or verb not in {"messages", "approval", "open"}

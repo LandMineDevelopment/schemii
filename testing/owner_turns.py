@@ -94,10 +94,16 @@ def recover(state):
         store.prune(True)
 
 
-def pause(state, key):
+def pause(state, key, profile):
     repo = state.ai
     with repo.turns.run(key, repo.interrupt):
         assert repo.claim_turn(ACTOR, key.chat, key.turn)
+        review = dict(reviewId=str(uuid4()), workspaceId="sw_" + uuid4().hex,
+                      revision=1, digest="b" * 64)
+        repo.save_continuation(
+            ACTOR, key.chat, key.turn,
+            {"workingSource": {"connectionId": profile, "review": review}},
+        )
         proposal = repo.create_proposal(
             ACTOR,
             key.chat,
@@ -238,11 +244,23 @@ def actor(state):
 
 def allow(state, ai, reviewed=False):
     with state.file_auth.store.transaction(write=True) as tx:
-        for grant in tx["roles"]["file_admin"]["connections"]:
+        role = tx["roles"]["file_admin"]
+        for grant in role["connections"]:
             grant.update(allow_ai=ai, allow_ai_write=reviewed)
+        if reviewed:
+            # The ordinary catalog lookup prefers the row editor. Only the
+            # second role authorizes the complete reviewed attachment.
+            for grant in role["connections"]:
+                grant.update(allow_row_updates=False)
+            tx["roles"]["editor"] = dict(
+                role, id="editor", name="Row editor",
+                connections=[dict(g, allow_row_updates=True, allow_ai_write=False,
+                                  allow_schema_apply=False, allow_schema_changes=False)
+                             for g in role["connections"]],
+            )
 
 
-def attachment(state, chat, profile, key=None, alias=None, reviewed=False):
+def attachment(state, chat, profile, key=None, alias=None, reviewed=False, history=None):
     from functools import partial
     from schemii.common.ai.targets import assistant_session
     from schemii.common.ai.placement import require_source
@@ -266,7 +284,8 @@ def attachment(state, chat, profile, key=None, alias=None, reviewed=False):
         purpose = (
             "assistant.schemii.review" if reviewed else "assistant.schemii.messages"
         )
-        op = api.issue(ACTOR, session, Intent(purpose, chat, profile))
+        intent = Intent("assistant.schemii." + history, chat) if history else Intent(purpose, chat, profile)
+        op = api.issue(ACTOR, session, intent)
         handoff = lane.routes.reserve(op, authorized)
         return handoff, lane.routes.resolve(handoff, authorized)
     if alias is None:
@@ -294,7 +313,15 @@ def attachment(state, chat, profile, key=None, alias=None, reviewed=False):
                 return bound
 
             binding = read(profile)
-            if reviewed:
+            if history:
+                from types import SimpleNamespace
+                from schemii.schemii.ai.working import CATALOG, propose
+
+                assert chosen.path == f"/api/v1/schemii/ai/chats/{chat}/{history}"
+                assert chosen.method == "GET" and chosen.plan.role_id == "file_admin"
+                service = SimpleNamespace(connection_access=sources.for_product("schemii"))
+                propose(service, ACTOR, target, WorkingSource(connection_id=profile), binding, CATALOG, {})
+            elif reviewed:
                 preview(sources.for_product("schemii"), profile, session, binding)
             assert refused(ApiProblem, read, alias).code == "ai_source_changed"
     finally:
@@ -338,7 +365,7 @@ def preview(access, profile, session, binding):
         assert plan.table == "parts" and plan.rows == 2
 
 
-def exercise_attachment(owners, call, caller, remote, chat, stage):
+def exercise_attachment(owners, call, caller, remote, key, stage):
     import owner_custody
     import owner_files
 
@@ -349,6 +376,8 @@ def exercise_attachment(owners, call, caller, remote, chat, stage):
     call(remote, owner_files.publish)
     stamp, saved = call(remote, owner_custody.start, uuid4())
     profile, alias = (entry[0] for entry in saved)
+    chat = key.chat
+    pending = call(caller, pause, key, profile)
     call(remote, allow, True)
     old, destination = call(caller, attachment, chat, profile)
     assert destination == stamp.owner
@@ -363,10 +392,16 @@ def exercise_attachment(owners, call, caller, remote, chat, stage):
         routed, destination = call(caller, attachment, chat, profile, None, None, True)
         assert destination == stamp.owner
         call(remote, attachment, chat, profile, routed, alias, True)
+    with stage("pending-history"):
+        for history in ("activity", "proposals"):
+            route, destination = call(caller, attachment, chat, profile, None, None, True, history)
+            assert destination == stamp.owner
+            call(remote, attachment, chat, profile, route, alias, True, history)
         call(remote, detach)
     # Failed processes are reaped by Owners. A second send to a dead worker
     # would replace its original redacted failure with a broken pipe.
     owners.call(nodes, owner_custody.close)
+    return pending
 
 
 def detach(state):
@@ -388,12 +423,11 @@ def exercise_turns(report, stage, owners, members, joined, profile, contract, en
         held = call(third, message, "schemer", "second_actor")
         call(second, message, "schemoo", "third_actor", True)
         call(third, recover)
-        pending = call(first, pause, key)
-        call(second, recover)
         # Join the unrelated document before potentially killing its owner.
         call(third, finish, held)
     with stage("turn-source"):
-        exercise_attachment(owners, call, first, third, key.chat, stage)
+        pending = exercise_attachment(owners, call, first, third, key, stage)
+        call(second, recover)
         report["turn_source"] = {"caller": first, "owner": third, "stale_denied": True}
     with stage("turn-approval"):
         operation = call(second, hold, pending)

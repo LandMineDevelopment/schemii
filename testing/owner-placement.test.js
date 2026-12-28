@@ -83,6 +83,20 @@ test('reserve one whole stream before sending data and never resend after owner 
   }
   await requestJson('/api/v1/schemer/dashboards/s', { fetcher,method:'PUT',body:{tiles:[]} });
   assert.equal(calls.at(-1)[1], 'PUT');
+  const progress = 'after=17&view=snapshot&revision=3&streamId=stream&offset=24&executingProposalId=prop_' + 'a'.repeat(32);
+  for (const read of ['activity', 'proposals', 'operations', 'transient-responses']) {
+    const query = read === 'activity' ? progress : undefined;
+    const path = '/api/v1/schemii/ai/chats/c/' + read + (query ? '?' + query : '');
+    await requestJson(path, { fetcher:async (url, options) => {
+      if (url.endsWith('/placements')) {
+        assert.deepEqual(JSON.parse(options.body), { purpose:'assistant.schemii.' + read, resource:'c' });
+        return Response.json({ reservation:'b'.repeat(32) });
+      }
+      assert.ok(url.endsWith('/dispatch'));
+      assert.equal(options.headers['Query-Page'], query);
+      return Response.json({});
+    } });
+  }
   const copy = 'schemii/workspaces/ws/console/sessions/raw/copy';
   const ticket = 'cpy_' + 'a'.repeat(32);
   for (const [method, path, purpose, resource, item] of [

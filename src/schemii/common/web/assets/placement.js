@@ -66,6 +66,8 @@ function selector(path, method, body) {
     return intent('dashboard.create', body.modelId);
   }
   const read = method === 'GET';
+  const pending = read && /^schemii\/ai\/chats\/([^/]+)\/(activity|proposals|operations|transient-responses)$/.exec(key);
+  if (pending) return intent('assistant.schemii.' + pending[2], pending[1]);
   const chat = /^(schemii|schemoo|schemer)\/ai\/chats\/([^/]+)(?:\/(messages|continue|approval|proposals\/([^/]+)\/executions))?$/.exec(key);
   if (chat) {
     const [, product, id, action, proposal] = chat;
