@@ -9,9 +9,9 @@ if [[ $# != 1 ]]; then
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
     --owners:3|--owners:4)
       [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count"
-      [[ $# == 3 || ${4-} =~ ^--(files|bulk|bulk-recovery|controls|turns|credentials|pi)$ ]] || fail "unknown owner verification mode"
+      [[ $# == 3 || ${4-} =~ ^--(files|bulk|bulk-recovery|controls|turns|credentials|pi|upgrades)$ ]] || fail "unknown owner verification mode"
       ;;
-    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi]" ;;
+    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi | --upgrades]" ;;
   esac
 fi
 set +x
@@ -136,6 +136,10 @@ CREATE ROLE schemii_metadata_migration LOGIN NOINHERIT CONNECTION LIMIT 1 PASSWO
 CREATE ROLE schemii_metadata_recovery LOGIN NOINHERIT CONNECTION LIMIT 8 PASSWORD '$metadata';
 GRANT metadata_login TO schemii_metadata_ordinary, schemii_metadata_control,
   schemii_metadata_migration, schemii_metadata_recovery WITH INHERIT TRUE, SET FALSE;"
+    if [[ ${3-} == --upgrades ]]; then
+      extra_setup+="
+CREATE ROLE schemii_metadata_single LOGIN NOINHERIT CONNECTION LIMIT 1 PASSWORD '$metadata';"
+    fi
   fi
   printf '%s\n' "$writer" "$reader" > "$root/logins"
   printf '%s\n' "$metadata" > "$root/metadata"
@@ -212,6 +216,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_credentials.py,dst=/testing/owner_credentials.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_pi.py,dst=/testing/owner_pi.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_maintenance.py,dst=/testing/owner_maintenance.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_upgrades.py,dst=/testing/owner_upgrades.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

@@ -95,7 +95,9 @@ def readiness(
     # Ownership can change while the dependency check is in flight.
     if not metadata.serving.live:
         result.reason = "owner_lost"
-    elif not state.accepting:
+    elif not state.accepting or (
+        getattr(metadata, "member", None) and not metadata.member.accepting
+    ):
         result.reason = "draining"
     elif not routing:
         result.reason = "ingress_unavailable"
