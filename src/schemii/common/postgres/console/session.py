@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from schemii.common.backends import TargetOperation as Op
+from schemii.common.backends.adapter import BulkEvidence, BulkOutcome
 from schemii.common.backends.console import ConsoleStatementValidationError
 from schemii.common.backends.results import QueryResult, Statement
 from schemii.common.connections.models import ResolvedPostgresConnection
@@ -15,6 +16,7 @@ from schemii.common.connections.policy import ConnectionTargetForbiddenError
 
 from ..dialect import PostgresDialect
 from ..query_plans import build_explain_sql, query_authorities
+from ..transactions import bulk_identity, current_transaction, identity_token, transaction_status
 from .execution import validate_read_only_statements
 from .gateway import RetainedRead
 from .incremental import execute_console_statements
@@ -214,9 +216,40 @@ class ConsoleSession:
             lease.close()
             raise
 
-    def bulk_transaction(self) -> BulkTransaction:
+    def bulk_identity(self) -> str:
         self._scope.require(Op.BULK_IMPORT)
-        return BulkTransaction(self._prepare(retained=True, write=True), self._gateway)
+        lease = self._prepare(retained=False)
+        try:
+            identity = bulk_identity(self._gateway, lease, self._target.database)
+            lease.check_access()
+            return identity
+        finally:
+            self._gateway._cleanup(lease)
+
+    def bulk_transaction(self, expected_identity: str) -> BulkTransaction:
+        self._scope.require(Op.BULK_IMPORT)
+        lease = self._prepare(retained=True, write=True)
+        try:
+            identity = bulk_identity(self._gateway, lease, self._target.database)
+            if identity != expected_identity:
+                raise TargetChangedError()
+            evidence = BulkEvidence(identity, current_transaction(self._gateway, lease))
+            lease.check_access()
+            return BulkTransaction(lease, self._gateway, evidence)
+        except BaseException:
+            lease.close()
+            raise
+
+    def bulk_outcome(self, transaction_id: str) -> BulkOutcome:
+        self._scope.require(Op.BULK_IMPORT)
+        lease = self._prepare(retained=False)
+        try:
+            outcome = transaction_status(self._gateway, lease, self._target.database, transaction_id)
+            lease.check_access()
+            evidence = BulkEvidence(identity_token(outcome.target_identity), transaction_id)
+            return BulkOutcome(evidence, outcome.status)
+        finally:
+            self._gateway._cleanup(lease)
 
     def raw(self, autocommit: bool, *, row_limit: int, byte_limit: int) -> RawSession:
         self._scope.require(Op.RAW_SESSION)

@@ -1,4 +1,5 @@
 """One explicit transaction per batch, with a durable pre-commit uncertainty fence."""
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
@@ -19,6 +20,8 @@ from schemii.common.query_executions.cancellation import QueryCancellationRegist
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.schemii.console.service import check_target, console_access_errors
 
+from . import evidence
+
 
 def _reviewed_target(target, binding):
     """Keep the durable comparison JSON-safe without persisting endpoint or role details."""
@@ -28,21 +31,23 @@ def _reviewed_target(target, binding):
     return {"version": 2, "profile": asdict(target), "binding": hashlib.sha256(evidence).hexdigest()}
 
 
-def _review_resume(value, target, binding):
-    reviewed = _reviewed_target(target, binding)
-    original = value.get("target")
-    if original == reviewed:
-        return
-    # Only explicit human review can upgrade an exact legacy PostgreSQL job.
-    # It has no generation evidence, so a versioned resource cannot qualify.
-    if (binding.identity.resource.backend == "postgresql"
-            and binding.identity.resource.generation is None
-            and original == reviewed["profile"]
-            and type(original["connection_revision"]) is int):
-        value["target"] = reviewed
-        return
-    raise ApiProblem(409, "bulk_target_changed",
-                     "The saved database target changed or cannot be verified. Review the remaining batches in a new job.")
+@contextmanager
+def _proof_session(connections, owner, target, binding):
+    """Never open the target under an admission or checkpoint lock."""
+    try:
+        with (
+            console_access_errors(),
+            connections.use_operation(
+                owner, target.connection_id, TargetOperation.BULK_IMPORT, expected=binding,
+            ) as use,
+            use.adapter.session(target.namespace) as session,
+        ):
+            if not isinstance(session, BulkSession):
+                raise BackendUnavailableError()
+            yield session
+    except GatewayError:
+        raise ApiProblem(409, "bulk_evidence_unavailable",
+                         "Transaction evidence is unavailable for this database. No batch was sent.") from None
 
 
 def now():
@@ -58,6 +63,11 @@ def stop_clock(value):
     if value["activeSince"]:
         value["elapsedMs"] += max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(value["activeSince"])).total_seconds() * 1000))
         value["activeSince"] = None
+
+
+def _claim(value, attempt):
+    if value.get("attempt") != attempt or value["status"] not in {"running", "cancelling"}:
+        raise ApiProblem(409, "bulk_claim_lost", "Bulk job ownership changed.")
 
 
 class BulkJobService:
@@ -77,11 +87,20 @@ class BulkJobService:
         """A duplicate returns its job even if no local worker is available."""
         settings = self.console._validate_settings_revision(owner, body.expected_settings_revision)
         target, binding = self._target(owner, workspace, body.expected_workspace_revision)
+        duplicate = self.repository.duplicate(owner, workspace, body, identifier)
+        if duplicate is not None:
+            return self.public(duplicate)
         placement = binding.identity.resource.backend
         if identifier is None:
             dialect = console_dialect(placement)
             for batch in body.batches:
                 self.validate_batch(dialect, batch.sql, settings.statement_limit)
+
+        with _proof_session(self.connections, owner, target, binding) as session:
+            physical = session.bulk_identity()
+            if not isinstance(physical, str) or not physical.strip():
+                raise evidence.unresolved()
+        reviewed = _reviewed_target(target, binding)
 
         def review(saved):
             if saved is None:
@@ -89,7 +108,7 @@ class BulkJobService:
                 return dict(
                     id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
                     consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
-                    settingsRevision=body.expected_settings_revision, target=_reviewed_target(target, binding),
+                    settingsRevision=body.expected_settings_revision, target=reviewed, physicalTarget=physical,
                     name=body.name, revision=1, status="queued", createdAt=timestamp,
                     updatedAt=timestamp, elapsedMs=0, activeSince=None, errorMessage=None,
                     batches=[dict(sql=b.sql, status="pending", errorMessage=None, executionId=None)
@@ -99,7 +118,9 @@ class BulkJobService:
                 batch["status"] not in {"failed", "committed", "pending"} for batch in saved["batches"]
             ):
                 raise ApiProblem(409, "bulk_job_not_resumable", "Resolve any uncertain batch before resuming.")
-            _review_resume(saved, target, binding)
+            if saved.get("target") != reviewed or saved.get("physicalTarget") != physical:
+                raise ApiProblem(409, "bulk_target_changed",
+                                 "The saved database target changed or cannot be verified. Review a new job.")
             saved["workspaceRevision"] = body.expected_workspace_revision
             saved["settingsRevision"] = body.expected_settings_revision
             for batch in saved["batches"]:
@@ -182,6 +203,7 @@ class BulkJobService:
             "id", "workspaceId", "consoleId", "name", "status", "revision", "createdAt", "updatedAt",
             "elapsedMs", "errorMessage",
         )}
+        result["canResume"] = value["status"] in {"paused", "failed"} and bool(value.get("physicalTarget"))
         result["batches"] = [
             {key: batch[key] for key in (
                 "sql", "status", "errorMessage", "executionId", "committedAt", "reconciledAt", "reconciledOutcome",
@@ -207,8 +229,21 @@ class BulkJobService:
             jobs.append(summary)
         return {"jobs": jobs}
 
-    def command(self, owner, workspace, identifier, revision, action, outcome=None):
+    def _outcome(self, owner, workspace, identifier, revision):
+        job = self.repository.get(owner, workspace, identifier)
+        if job["revision"] != revision:
+            raise ApiProblem(409, "bulk_job_changed", "Refresh the job before checking its outcome.")
+        _, proof = evidence.pending(job)
+        current = self.console._workspace(owner, workspace)
+        target, binding = self._target(owner, workspace, current.revision)
+        if _reviewed_target(target, binding) != job["target"]:
+            raise evidence.unresolved()
+        with _proof_session(self.connections, owner, target, binding) as session:
+            return session.bulk_outcome(proof.transaction_id)
+
+    def command(self, owner, workspace, identifier, revision, action):
         self._authorize(owner, workspace)
+        outcome = self._outcome(owner, workspace, identifier, revision) if action == "reconcile" else None
         with self.lock:
             def update(value):
                 status = value["status"]
@@ -219,17 +254,15 @@ class BulkJobService:
                 else:
                     if identifier in self.active:
                         raise ApiProblem(409, "bulk_job_active", "Wait for the active worker to stop before continuing.")
-                    if action != "reconcile":
-                        raise ApiProblem(422, "bulk_review_required", "A new review is required.")
-                    if status != "reconciliation_required":
-                        raise ApiProblem(409, "bulk_reconciliation_not_required", "This job has no uncertain batch.")
-                    batch = next(b for b in value["batches"] if b["status"] == "uncertain")
-                    batch["status"] = "committed" if outcome == "committed" else "pending"
-                    batch["reconciledAt"] = now()
-                    batch["reconciledOutcome"] = outcome
-                    batch["errorMessage"] = None
-                    value["status"] = "completed" if all(b["status"] == "committed" for b in value["batches"]) else "paused"
-                    value["errorMessage"] = None
+                    if action == "reconcile":
+                        if outcome is None:
+                            raise evidence.unresolved()
+                        evidence.reconcile(value, outcome, now())
+                    elif action == "archive" and status == "reconciliation_required":
+                        value["status"] = "archived"
+                        value["errorMessage"] = "Outcome unresolved. This archived job cannot be resumed."
+                    else:
+                        raise ApiProblem(409, "bulk_job_changed", "Refresh the job before continuing.")
                 touch(value)
             value = self.repository.change(owner, workspace, identifier, update, revision)
             if action == "cancel" and identifier in self.active:
@@ -255,9 +288,11 @@ class BulkJobService:
             if self.closed:
                 self.command(owner, workspace, identifier, value["revision"], "cancel")
                 return
+            attempt = secrets.token_hex(16)
             def begin(value):
                 if value["status"] != "queued":
                     raise ApiProblem(409, "bulk_job_changed", "Job already claimed")
+                value["attempt"] = attempt
                 value["status"] = "running"
                 value["activeSince"] = now()
                 touch(value)
@@ -269,6 +304,7 @@ class BulkJobService:
             while not heartbeat_stop.wait(1):
                 try:
                     def tick(value):
+                        _claim(value, attempt)
                         if value["activeSince"]:
                             stop_clock(value)
                             value["activeSince"] = now()
@@ -283,10 +319,11 @@ class BulkJobService:
         heartbeat_thread.start()
         try:
             with self.cancellation.scope(owner, identifier, identifier, lambda: not stopped.is_set()):
-                self._run_batches(owner, workspace, identifier, stopped)
+                self._run_batches(owner, workspace, identifier, stopped, attempt)
         except Exception:
             # Scope cancellation can race worker startup, before a transaction exists.
             def interrupted(value):
+                _claim(value, attempt)
                 batch = next((b for b in value["batches"] if b["status"] in {"running", "committing"}), None)
                 value["status"] = "reconciliation_required" if batch else "paused"
                 if batch:
@@ -301,18 +338,20 @@ class BulkJobService:
                 self.active.pop(identifier, None)
                 self.active_owners.pop(identifier, None)
 
-    def _run_batches(self, owner, workspace, identifier, stopped):
+    def _run_batches(self, owner, workspace, identifier, stopped, attempt):
         while True:
             uncertain = False
             index = None
             try:
                 value = self.repository.get(owner, workspace, identifier)
+                _claim(value, attempt)
                 index = next((i for i,b in enumerate(value["batches"]) if b["status"] != "committed"), None)
                 if index is not None and value["batches"][index]["status"] != "pending":
                     uncertain = True
                     raise RuntimeError("Batch requires reconciliation")
-                if index is None or self.closed or stopped.is_set():
+                if index is None or self.closed or stopped.is_set() or value["status"] == "cancelling":
                     def finish(value):
+                        _claim(value, attempt)
                         value["status"] = "completed" if index is None else "paused"
                         stop_clock(value)
                         touch(value)
@@ -321,15 +360,18 @@ class BulkJobService:
                 target, binding = self._batch_target(owner, workspace, value)
                 settings = self.console._validate_settings_revision(owner, value["settingsRevision"])
                 def check():
+                    self.console._validate_settings_revision(owner, value["settingsRevision"])
                     self._batch_target(owner, workspace, value)
                     if self.closed or stopped.is_set():
                         raise RuntimeError("Batch cancelled before commit")
 
-                def checkpoint(status):
+                def checkpoint(transaction, *, committing):
+                    nonlocal value
                     def update(job):
-                        job["batches"][index]["status"] = status
+                        _claim(job, attempt)
+                        evidence.checkpoint(job, index, transaction.evidence, committing=committing)
                         touch(job)
-                    self.repository.change(owner, workspace, identifier, update)
+                    value = self.repository.change(owner, workspace, identifier, update, value["revision"])
 
                 with (
                     console_access_errors(),
@@ -345,28 +387,32 @@ class BulkJobService:
                     check()
                     if not isinstance(session, BulkSession):
                         raise BackendUnavailableError()
-                    transaction = session.bulk_transaction()
+                    transaction = session.bulk_transaction(value["physicalTarget"])
                     try:
-                        checkpoint("running")
+                        checkpoint(transaction, committing=False)
                         for statement in statements:
                             check()
                             transaction.execute((Statement(statement),))
                         check()
-                        checkpoint("committing")
+                        checkpoint(transaction, committing=True)
                         # Cancellation or revocation during durable publication must
                         # still stop dispatch. The provider checks again at COMMIT.
                         check()
                         transaction.commit()
+                        uncertain = True
                     except Exception:
                         uncertain = True
                         if not transaction.commit_dispatched:
                             transaction.rollback()
                             uncertain = False
                         raise
-                    # Until the success checkpoint is durable, do not permit replay.
-                    uncertain = True
+                    finally:
+                        transaction.close()
 
                 def committed(job):
+                    _claim(job, attempt)
+                    if job["batches"][index] != value["batches"][index]:
+                        raise evidence.unresolved()
                     job["batches"][index].update(status="committed", committedAt=now(), errorMessage=None)
                     stop_clock(job)
                     job["activeSince"] = now()
@@ -379,6 +425,7 @@ class BulkJobService:
                     else "The database batch failed. Review the batch before resuming."
                 )
                 def failed(value):
+                    _claim(value, attempt)
                     # A metadata transport can fail after the checkpoint landed.
                     if index is not None and value["batches"][index]["status"] == "committed":
                         value["status"] = "completed" if all(
@@ -389,7 +436,7 @@ class BulkJobService:
                         return
                     if uncertain:
                         value["status"] = "reconciliation_required"
-                        message = "Commit outcome is uncertain. Verify this batch in PostgreSQL before reconciling; it will not be retried automatically."
+                        message = "Outcome unconfirmed. Check the database outcome before resuming. Nothing will be retried automatically."
                     elif stopped.is_set():
                         value["status"] = "paused"
                         message = "Cancelled; the current transaction was rolled back. Previously committed batches remain committed."

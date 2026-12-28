@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from schemii.common.backends import TargetOperation as Op
+from schemii.common.backends.adapter import BulkEvidence
 from schemii.common.backends.console import ConsoleStatementValidationError
 from schemii.common.backends.errors import CommitUncertainError, QueryError
 from schemii.common.backends.results import QueryResult, Statement
@@ -92,12 +93,17 @@ class ManagedTransaction(RetainedLease):
 class BulkTransaction:
     """A single attached batch. No raw, retained or COPY capabilities."""
 
-    def __init__(self, lease, gateway):
+    def __init__(self, lease, gateway, evidence: BulkEvidence):
+        self._evidence = evidence
         self._lease = lease
         self._gateway = gateway
         self._closed = False
         self._commit_dispatched = False
         self._remaining = gateway._maximum_console_statements
+
+    @property
+    def evidence(self) -> BulkEvidence:
+        return self._evidence
 
     @property
     def commit_dispatched(self) -> bool:

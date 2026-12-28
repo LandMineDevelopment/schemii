@@ -9,6 +9,7 @@ from datetime import datetime
 from schemii.common.api.errors import ApiProblem
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
+from .evidence import archive_record
 from .submissions import Submission, SubmissionStore, fingerprint
 
 ACTIVE = ("queued", "running", "cancelling")
@@ -22,6 +23,7 @@ class JobRepository:
         self.lock = threading.RLock()
         self.memory_depth = memory_depth
         self.submissions = SubmissionStore()
+        self.archives = {}
 
     @contextmanager
     def _cursor(self):
@@ -185,6 +187,37 @@ class JobRepository:
                 "The bulk queue is full. Review again when space is available.",
             )
 
+    def duplicate(self, owner, workspace, body, identifier):
+        key = Submission(owner, workspace, body.submission_key)
+        with self._write(owner, workspace) as (cursor, _):
+            return self._duplicate(cursor, key, fingerprint(body, identifier))
+
+    def _duplicate(self, cursor, key, digest):
+        owner, workspace = key.owner, key.workspace
+        receipt = self.submissions.lookup(cursor, key)
+        if receipt:
+            if receipt["request_digest"] is None:
+                raise ApiProblem(
+                    409,
+                    "bulk_submission_closed",
+                    "This submission was closed before acceptance.",
+                )
+            if receipt["request_digest"] != digest:
+                raise ApiProblem(
+                    409,
+                    "bulk_submission_changed",
+                    "Review changed. Use a new submission key.",
+                )
+            saved = self._read(cursor, owner, workspace, receipt["job_id"])
+            if saved is None:
+                raise ApiProblem(
+                    410,
+                    "bulk_submission_deleted",
+                    "The job was deleted. No work was repeated.",
+                )
+            return saved
+        return None
+
     def submit(
         self,
         owner,
@@ -200,27 +233,8 @@ class JobRepository:
         key = Submission(owner, workspace, body.submission_key)
         digest = fingerprint(body, identifier)
         with self._write(owner, workspace) as (cursor, revision):
-            receipt = self.submissions.lookup(cursor, key)
-            if receipt:
-                if receipt["request_digest"] is None:
-                    raise ApiProblem(
-                        409,
-                        "bulk_submission_closed",
-                        "This submission was closed before acceptance.",
-                    )
-                if receipt["request_digest"] != digest:
-                    raise ApiProblem(
-                        409,
-                        "bulk_submission_changed",
-                        "Review changed. Use a new submission key.",
-                    )
-                saved = self._read(cursor, owner, workspace, receipt["job_id"])
-                if saved is None:
-                    raise ApiProblem(
-                        410,
-                        "bulk_submission_deleted",
-                        "The job was deleted. No work was repeated.",
-                    )
+            saved = self._duplicate(cursor, key, digest)
+            if saved is not None:
                 return saved, False
             if revision != body.expected_workspace_revision:
                 raise ApiProblem(
@@ -275,7 +289,19 @@ class JobRepository:
         with self._write(owner, workspace) as (cursor, _):
             value = self._read(cursor, owner, workspace, identifier, lock=True)
             self._validate(value, revision)
+            original = archive_record(value) if value["status"] == "reconciliation_required" else None
             update(value)
+            if value["status"] == "archived":
+                if original is None:
+                    raise ApiProblem(409, "bulk_archive_unavailable", "Only unresolved jobs can be archived.")
+                if cursor is None:
+                    self.archives[identifier] = original
+                else:
+                    cursor.execute(
+                        """INSERT INTO schemii.bulk_archives(job_id,owner_id,workspace_id,checkpoint)
+                           VALUES (%s,%s,%s,%s::jsonb)""",
+                        (identifier, owner, workspace, json.dumps(original)),
+                    )
             if value["status"] == "queued":
                 raise RuntimeError("Only a reviewed submission can queue a bulk job")
             if cursor is None:

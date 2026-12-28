@@ -41,7 +41,7 @@ from ..gateway import (
 )
 from .compiler import compile_migration_steps
 from .conversions import compile_conversion, conversion_candidates
-from .identity import physical_identity
+from ..transactions import current_transaction, physical_identity, transaction_status
 from .rebuilds import column_order_differences
 from .tables import tables_requiring_empty_for_required_columns
 from .type_changes import classify_type_change
@@ -407,15 +407,7 @@ class PostgresDDL:
             )
             if identity != plan.target_identity:
                 raise TargetChangedError()
-            xid_row = gateway._one(
-                gateway._execute_rows(
-                    database_connection,
-                    "SELECT pg_current_xact_id()::text AS transaction_id",
-                )
-            )
-            transaction_id = xid_row.get("transaction_id")
-            if not isinstance(transaction_id, str) or not transaction_id:
-                raise CatalogValidationError()
+            transaction_id = current_transaction(gateway, database_connection)
             database_connection.check_access()
             on_started(transaction_id, identity)
             for step in plan.steps:
@@ -469,30 +461,15 @@ class PostgresDDL:
     def transaction_status(self, transaction_id: str) -> TransactionEvidence:
         self._scope.require(TargetOperation.MIGRATION_APPLY)
         gateway = self._gateway
-        if not isinstance(transaction_id, str) or not transaction_id.isdigit():
-            raise TransactionStatusError()
         database_connection: Any | None = None
         try:
             database_connection = gateway._connect(self._target)
             gateway._begin_read_only(database_connection)
-            identity = physical_identity(
-                gateway, database_connection, self._target.database
+            result = transaction_status(
+                gateway, database_connection, self._target.database, transaction_id
             )
-            row = gateway._one(
-                gateway._execute_rows(
-                    database_connection,
-                    "SELECT pg_xact_status(%s::xid8) AS status",
-                    (transaction_id,),
-                )
-            )
-            status = row.get("status")
-            if status not in {"committed", "aborted", "in progress"}:
-                raise TransactionStatusError()
             self._scope.recheck()
-            return TransactionEvidence(
-                status=status,
-                target_identity=identity,
-            )
+            return result
         except (KeyError, TypeError, ValueError):
             raise TransactionStatusError() from None
         finally:

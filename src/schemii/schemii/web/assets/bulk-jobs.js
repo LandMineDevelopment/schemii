@@ -55,14 +55,32 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
     }
     start.disabled = pending || unresolved;
     check.disabled = pending;
-    for (const button of actions.querySelectorAll("[data-needs-receipt]")) {
-      button.disabled = pending || unresolved;
+    choices.disabled = pending || !jobs.length;
+    refresh.disabled = pending;
+    for (const button of actions.querySelectorAll("button")) {
+      button.disabled = pending || (unresolved && "needsReceipt" in button.dataset);
+    }
+  }
+  function beginAction() {
+    pending = true;
+    clearTimeout(polling);
+    ++loadGeneration;
+    resolution = "";
+    error.textContent = "";
+    updateRecovery();
+  }
+  async function finishAction() {
+    pending = false;
+    renderedRevision = null;
+    await load();
+    if (dialog.open && (document.activeElement === document.body || document.activeElement === dialog)) {
+      const next = check.hidden ? (choices.disabled ? refresh : choices) : check;
+      next.focus();
     }
   }
   check.onclick = async () => {
     if (pending) return;
-    pending = true;
-    updateRecovery();
+    beginAction();
     try {
       const result = await submissions.resolve();
       if (result.jobId) selected = result.jobId;
@@ -72,19 +90,13 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
     } catch (failure) {
       error.textContent = failure.message;
     } finally {
-      pending = false;
-      updateRecovery();
-      await load();
-      if (dialog.open && (document.activeElement === document.body || document.activeElement === dialog)) {
-        const next = check.hidden ? (choices.disabled ? refresh : choices) : check;
-        next.focus();
-      }
+      await finishAction();
     }
   };
   const batchCount = count => count + (count === 1 ? " batch" : " batches");
   const ticking = setInterval(() => {
     const job = jobs.find(item => item.id === selected);
-    if (job) progress.textContent = `${job.status === "reconciliation_required" ? "Needs verification" : job.status} · ${job.completedBatches} / ${batchCount(job.totalBatches)} committed · Active time: ${formatElapsed(elapsedBase + (active ? performance.now() - elapsedAt : 0))}`;
+    if (job && renderedRevision) progress.textContent = `${job.status === "reconciliation_required" ? "Needs verification" : job.status} · ${job.completedBatches} / ${batchCount(job.totalBatches)} committed · Active time: ${formatElapsed(elapsedBase + (active ? performance.now() - elapsedAt : 0)).replace(" ", "\u00a0")}`;
   }, 100);
   function addBatch(sql = "") {
     const textarea = element("textarea", { attrs: { "aria-label": "Batch SQL", rows: "5", spellcheck: "false" } });
@@ -102,7 +114,6 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
       choiceKey = nextChoiceKey;
     }
     choices.value = selected || "";
-    choices.disabled = !jobs.length;
     if (!job) { progress.textContent = "No bulk jobs yet."; detail.replaceChildren(); actions.replaceChildren(); return; }
     elapsedBase = job.elapsedMs || 0; elapsedAt = performance.now(); active = ["running", "cancelling"].includes(job.status);
     if (renderedRevision === `${job.id}:${job.revision}`) return;
@@ -114,12 +125,12 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
       if (batch.errorMessage) row.append(element("p", { text: batch.errorMessage }));
       detail.append(row);
     });
-    function action(label, path, extra = {}, confirmation = null) {
+    function action(label, path) {
       const button = element("button", { type: "button", text: label, className: "ui-button" });
       if (path === "resume") button.dataset.needsReceipt = "";
       button.onclick = async () => {
         if (pending) return;
-        pending = true; button.disabled = true; resolution = "";
+        beginAction();
         try {
           let resumeSettings = {};
           if (path === "resume") {
@@ -131,33 +142,43 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
           if (disposed || signal?.aborted) return;
           const perform = () => {
             const url = `${base}/${job.id}/${path}`;
-            const command = { expectedRevision: job.revision, ...extra, ...resumeSettings };
+            const command = { expectedRevision: job.revision, ...resumeSettings };
             return path === "resume" ? submissions.submit(url, command) : requestJson(url, { method: "POST", body: command });
           };
           if (path === "resume") await confirmAction({ signal, title: "Resume remaining batches?", message: `${job.completedBatches} committed batches will be skipped. Resume the remaining batches using your current console settings?`, details: "The server verifies that this is still the original database target. Each remaining batch commits independently.", confirmLabel: "Resume remaining batches", busyLabel: "Resuming…", onConfirm: perform });
-          else if (confirmation) await confirmAction({ signal, title: label, message: confirmation, details: "Verify the target database before confirming an uncertain outcome. An incorrect answer can duplicate writes or skip needed work.", confirmLabel: label, busyLabel: "Saving…", onConfirm: perform });
+          else if (path === "archive") await confirmAction({
+            signal, title: "Archive unresolved job?",
+            message: "The database outcome is still unknown. This job can never be resumed or checked again.",
+            details: "Archiving keeps an unresolved receipt. It cannot undo database changes. Check the target before starting new work.",
+            confirmLabel: label, busyLabel: "Archiving…", onConfirm: perform,
+          });
           else await perform();
         } catch (failure) { error.textContent = failure.message; }
-        finally { pending = false; renderedRevision = null; await load(); }
+        finally { await finishAction(); }
       };
       actions.append(button);
     }
     if (["queued", "running", "cancelling"].includes(job.status)) action("Stop job", "cancel");
-    if (["paused", "cancelled", "failed", "interrupted"].includes(job.status)) action("Resume remaining batches", "resume");
-    if (job.status === "uncertain" || job.batches.some(batch => batch.status === "uncertain")) {
-      action("I verified this batch committed", "reconcile", { outcome: "committed" }, "Record this batch as committed, so resuming skips it?");
-      action("I verified this batch rolled back", "reconcile", { outcome: "rolled_back" }, "Record this batch as rolled back, so resuming runs it again?");
+    if (job.canResume) action("Resume remaining batches", "resume");
+    else if (["paused", "failed"].includes(job.status)) {
+      detail.append(element("p", { text: "The original database identity is missing. Check the target before reviewing a new job." }));
     }
-    if (["completed", "paused", "failed"].includes(job.status)) {
+    if (job.status === "reconciliation_required") {
+      action("Check database outcome", "reconcile");
+      action("Archive unresolved job", "archive");
+    }
+    if (["completed", "paused", "failed", "archived"].includes(job.status)) {
       const remove = element("button", { type: "button", text: "Delete job record", className: "ui-button" });
       remove.dataset.needsReceipt = "";
       remove.onclick = async () => {
         if (pending) return;
-        pending = true;
+        beginAction();
         try {
-          await confirmAction({ signal, title: "Delete job record?", message: `Delete “${job.name}” and its saved checkpoints?`, details: "Committed database changes remain. You will no longer be able to resume this job.", confirmLabel: "Delete job record",
+          await confirmAction({ signal, title: "Delete job record?", message: `Delete “${job.name}” and its saved checkpoints?`, details: job.status === "archived"
+              ? "The unresolved receipt remains on file. This does not change the database."
+              : "Committed database changes remain. You will no longer be able to resume this job.", confirmLabel: "Delete job record",
             onConfirm: () => requestJson(`${base}/${job.id}?expectedRevision=${job.revision}`, { method: "DELETE" }) });
-        } finally { pending = false; renderedRevision = null; await load(); }
+        } finally { await finishAction(); }
       };
       actions.append(remove);
     }
@@ -182,7 +203,7 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
           ? selectedDocument : { ...item, batches: selectedDocument.batches });
       }
       render();
-    } catch (failure) { if (!disposed) error.textContent = `${failure.message} Use Refresh jobs to reconnect.`; }
+    } catch (failure) { if (!disposed && ticket === loadGeneration) error.textContent = `${failure.message} Use Refresh jobs to reconnect.`; }
     finally {
       if (!disposed && ticket === loadGeneration) {
         updateRecovery();
@@ -190,14 +211,24 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
       }
     }
   }
-  choices.onchange = () => { selected = choices.value; renderedRevision = null; void load(); };
+  choices.onchange = () => {
+    selected = choices.value;
+    renderedRevision = null;
+    resolution = "";
+    error.textContent = "";
+    progress.textContent = "Loading job…";
+    detail.replaceChildren();
+    actions.replaceChildren();
+    updateRecovery();
+    void load();
+  };
   add.onclick = () => addBatch();
   refresh.onclick = () => { error.textContent = ""; void load(); };
   start.onclick = async () => {
     if (pending) return;
     const sqlBatches = [...batches.querySelectorAll("textarea")].map(node => ({ sql: node.value.trim() }));
     if (!name.value.trim() || !sqlBatches.length || sqlBatches.some(batch => !batch.sql)) { error.textContent = "Enter a job name and SQL for every batch."; return; }
-    pending = true; start.disabled = true; error.textContent = ""; resolution = "";
+    beginAction();
     try {
       await confirmAction({ signal, title: "Start bulk job?", message: `Run ${batchCount(sqlBatches.length)} against ${workspace.database}.${workspace.namespace}?`,
         details: "Each batch commits independently. Stopping the job does not undo earlier committed batches.", confirmLabel: "Start bulk job", busyLabel: "Starting…",
@@ -210,7 +241,7 @@ export function openBulkJobs({ workspace, consoleId, initialSql = "", signal }) 
           });
           selected = job.id; editor.open = false;
         } });
-    } finally { pending = false; updateRecovery(); await load(); }
+    } finally { await finishAction(); }
   };
   close.onclick = () => dialog.close();
   signal?.addEventListener("abort", close.onclick, { once: true });

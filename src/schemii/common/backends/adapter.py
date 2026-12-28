@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from sqlglot import exp
@@ -335,8 +335,25 @@ class RawAccess(Protocol):
     ) -> RawSession: ...
 
 
+@dataclass(frozen=True, slots=True)
+class BulkEvidence:
+    """Opaque private provider proof for one transaction on one physical target."""
+
+    identity: str
+    transaction_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class BulkOutcome:
+    evidence: BulkEvidence
+    status: Literal["committed", "aborted", "in progress"]
+
+
 class BulkTransaction(Protocol):
     """One batch. No general session, raw SQL transaction control or COPY."""
+
+    @property
+    def evidence(self) -> BulkEvidence: ...
 
     @property
     def commit_dispatched(self) -> bool: ...
@@ -352,4 +369,8 @@ class BulkTransaction(Protocol):
 
 @runtime_checkable
 class BulkSession(Protocol):
-    def bulk_transaction(self) -> BulkTransaction: ...
+    def bulk_identity(self) -> str: ...
+
+    def bulk_transaction(self, expected_identity: str) -> BulkTransaction: ...
+
+    def bulk_outcome(self, transaction_id: str) -> BulkOutcome: ...

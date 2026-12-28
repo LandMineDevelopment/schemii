@@ -1,4 +1,3 @@
-from typing import Literal
 from pydantic import Field, model_validator, field_validator
 from schemii.common.api.models import ApiModel
 
@@ -33,10 +32,6 @@ class JobCreate(SubmissionKey):
 
 class JobCommand(ApiModel):
     expected_revision: int = Field(strict=True, ge=1)
-
-
-class ReconcileCommand(JobCommand):
-    outcome: Literal["committed", "rolled_back"]
 
 
 class ResumeCommand(JobCommand, SubmissionKey):
