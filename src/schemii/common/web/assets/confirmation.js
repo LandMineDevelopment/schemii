@@ -1,13 +1,15 @@
 import { element } from "./dom.js";
 
-// Native modal focus containment and one-shot async confirmation are shared by
-// destructive actions. An uncertain failure must be reviewed, not blindly retried.
-export function confirmAction({ title, message, details, confirmLabel = "Delete", busyLabel = "Deleting…", onConfirm }) {
+// Default to destructive styling. Additive actions opt into primary styling
+// while keeping the same focus containment and one-shot async confirmation.
+export function confirmAction({
+  title, message, details, confirmLabel = "Delete", busyLabel = "Deleting…", destructive = true, onConfirm,
+}) {
   const previousFocus = document.activeElement;
   const dialog = element("dialog", { className: "ui-dialog ui-confirmation", attrs: { "aria-label": title } });
   const error = element("p", { className: "ui-confirmation__error", attrs: { role: "alert" } });
   const cancel = element("button", { type: "button", className: "ui-button", text: "Cancel", attrs: { autofocus: "" } });
-  const confirm = element("button", { type: "button", className: "ui-button ui-confirmation__submit", text: confirmLabel });
+  const confirm = element("button", { type: "button", className: destructive ? "ui-button ui-confirmation__submit" : "ui-button primary", text: confirmLabel });
   const body = element("div", { className: "ui-confirmation__body" }, [element("p", { text: message }), element("p", { className: "hint", text: details }), error]);
   dialog.append(element("header", { className: "ui-dialog__head" }, [element("h2", { text: title })]), body, element("footer", { className: "ui-dialog__actions" }, [cancel, confirm]));
   let pending = false, succeeded = false;

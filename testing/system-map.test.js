@@ -128,6 +128,9 @@ test("browse the map, inspect a single snapshot and recover from unavailable or 
   await expect(find("#selection-note")).toBeHidden();
   await find('[data-lens="database"]').click();
   await expect(picker).toHaveAccessibleName(/Find entry.*Test connection/);
+  await expect(find("#step-count")).toHaveText("1");
+  await expect(find("#step-label")).toHaveText("Node");
+  await expect(find("#link-label")).toHaveText("Links");
   await expect(find("#inventory-note")).toContainText("PostgreSQL only");
   await expect(find(".data-return-type")).toHaveText("ConnectionTest");
   await expect(find(".data-flow-transformation")).toContainText("∅ → ConnectionTest");
