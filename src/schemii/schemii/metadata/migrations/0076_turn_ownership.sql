@@ -8,7 +8,7 @@ CREATE TABLE metadata.ai_attempts (
     turn_id text NOT NULL,
     approval text,
     generation uuid UNIQUE,
-    started boolean NOT NULL DEFAULT false
+    dispatch uuid
 );
 CREATE INDEX ai_attempts_product ON metadata.ai_attempts (product, attempt);
 ALTER TABLE schemii.ai_turns ADD COLUMN attempt uuid;

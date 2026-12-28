@@ -370,8 +370,7 @@ class AiService:
             )
         responses = []
         if page.messages is not None:
-            answered = {item.turn_id for item in page.messages if item.role == "assistant"}
-            responses = self._response_candidates(owner, chat_id, answered)
+            responses = self._response_candidates(owner, chat_id, page.messages)
         stream_sources = set()
         stream_attempt = None
         if page.status == "working" and page.turn_status == "running" and page.turn_id:
@@ -455,18 +454,19 @@ class AiService:
             return False
 
     def transient_responses(self, owner: str, chat_id: str) -> list[SchemiiTransientResponse]:
-        self.repository.get_chat(owner, chat_id)
-        responses = self._response_candidates(owner, chat_id)
+        messages = self.repository.list_messages(owner, chat_id, self.policy.message_history_limit)
+        responses = self._response_candidates(owner, chat_id, messages)
         evidence = {item for _, sources in responses for item in sources}
         current = self._current_sources(owner, chat_id, evidence)
         return [response for response, sources in responses if sources <= current]
 
-    def _response_candidates(self, owner, chat_id, answered=None):
+    def _response_candidates(self, owner, chat_id, messages):
+        answered = {item.turn_id for item in messages if item.role == "assistant"}
         with self._transient_lock:
             self._prune_transient_locked()
             responses = [(response, binding, sources)
                          for (actor, chat, turn), (response, _, binding, sources) in self._transient_responses.items()
-                         if actor == owner and chat == chat_id and (answered is None or turn in answered)]
+                         if actor == owner and chat == chat_id and turn in answered]
         unavailable = set()
         for binding in {binding for _, binding, sources in responses if not sources}:
             try:

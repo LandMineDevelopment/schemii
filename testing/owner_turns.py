@@ -1,5 +1,6 @@
 """One deployment quota, independent issuers and an interrupted approved tool."""
 
+from contextvars import Context
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -8,6 +9,7 @@ from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.conversation_store import ConversationStore
 from schemii.common.ai.turns import Attempt, LANE
 from schemii.common.api.errors import ApiProblem
+from schemii.common.errors import MetadataCapacityError
 from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.permits import Limits, Termination
 from schemii.schemii.ai.models import AiCapabilities
@@ -179,6 +181,46 @@ def finish(state, key):
     assert read(state, key) == "idle"
 
 
+def checkout_failure(state):
+    store = state.chats["schemer"]
+    turns = store.turns
+
+    def unavailable():
+        raise MetadataCapacityError("checkout unavailable")
+
+    def dispatch():
+        with turns.run(key, store.interrupt):
+            raise AssertionError("undispatched turn reached provider")
+
+    key = message(state, store.product, "checkout")
+    factory = turns.factory
+    try:
+        turns.factory = unavailable
+        refused(MetadataCapacityError, dispatch)
+    finally:
+        turns.factory = factory
+    assert read(state, key) == "failed"
+
+    # A duplicate invocation must never retire the current dispatch.
+    key = message(state, store.product, "checkout")
+    control = turns.permits.control
+
+    def join():
+        with turns.run(key, store.interrupt):
+            Context().run(refused, MembershipLost, dispatch)
+            turns.verify(key)
+            turns.permits.control = unavailable
+
+    try:
+        refused(MetadataCapacityError, join)
+    finally:
+        turns.permits.control = control
+    assert read(state, key) == "working"
+    store.prune()
+    assert read(state, key) == "failed"
+    finish(state, message(state, store.product, "checkout"))
+
+
 def exercise_turns(report, stage, owners, members, joined, profile, contract, enroll):
     def call(who, action, *args):
         return owners.call([who], action, *args)[who]
@@ -187,6 +229,7 @@ def exercise_turns(report, stage, owners, members, joined, profile, contract, en
     with stage("turn-admission"):
         owners.call(members, start)
         key = call(first, create, profile)
+        call(first, checkout_failure)
         if first != second:
             call(second, wrong_owner, key)
         call(second, message, "schemoo", ACTOR, True)

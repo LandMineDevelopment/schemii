@@ -60,7 +60,8 @@ class TurnOwners:
         self.policy, self.factory = policy, factory
         self.permits: PermitLedger | None = None
         self._lock = Lock()
-        self._local: dict[Attempt, bool] = {}
+        self._local: dict[Attempt, UUID | None] = {}
+        self._pending: dict[tuple[Attempt, UUID], Callable[[Any, Attempt], None]] = {}
 
     @contextmanager
     def _cursor(self, *, control: bool = False) -> Iterator[Any]:
@@ -91,7 +92,7 @@ class TurnOwners:
                 self._limit(
                     len(self._local), sum(i.actor == key.actor for i in self._local)
                 )
-                self._local[key] = False
+                self._local[key] = None
             return
 
         generation = None
@@ -135,32 +136,31 @@ class TurnOwners:
         if not cursor.fetchone():
             raise MembershipLost("Expected a single-server deployment")
 
-    def check(self, cursor: Any, key: Attempt, *, start: bool = False) -> None:
+    def check(self, cursor: Any, key: Attempt, *, start: UUID | None = None) -> None:
         if cursor is None:
             with self._lock:
-                if self._local.get(key) != (not start):
+                if key not in self._local or (self._local[key] is None) != bool(start):
                     raise MembershipLost("Turn admission ended")
                 if start:
-                    self._local[key] = True
+                    self._local[key] = start
             return
         if self.permits:
             if self.permits.owner.ref != self.permits.ref:
                 raise MembershipLost("Assistant permit owner changed")
             self.permits.owner.guard(cursor, role="api", existing=True)
         if start:
-            query = (
-                "UPDATE metadata.ai_attempts SET started=true WHERE NOT started AND "
-            )
+            query = "UPDATE metadata.ai_attempts SET dispatch=%s WHERE dispatch IS NULL AND "
             tail = " RETURNING generation"
         else:
-            query = "SELECT generation FROM metadata.ai_attempts WHERE started AND "
+            query = "SELECT generation FROM metadata.ai_attempts WHERE dispatch IS NOT NULL AND "
             tail = " FOR SHARE"
         cursor.execute(
             query
             + """attempt=%s AND product=%s AND actor=%s AND chat_id=%s AND turn_id=%s
                    AND approval IS NOT DISTINCT FROM %s"""
             + tail,
-            (key.id, key.product, key.actor, key.chat, key.turn, key.approval),
+            ((start,) if start else ())
+            + (key.id, key.product, key.actor, key.chat, key.turn, key.approval),
         )
         row = cursor.fetchone()
         if not row:
@@ -213,33 +213,87 @@ class TurnOwners:
             self.verify(parent)
             yield
             return
-        with self._cursor() as cursor:
-            if key.approval:
-                if not provider:
-                    raise MembershipLost("Approval provider required")
-                self.reserve(cursor, key, provider)
-            self.check(cursor, key, start=True)
-        token = current_attempt.set(key)
+        dispatch = uuid4()
         try:
-            yield
+            with self._cursor() as cursor:
+                if key.approval:
+                    if not provider:
+                        raise MembershipLost("Approval provider required")
+                    self.reserve(cursor, key, provider)
+                self.check(cursor, key, start=dispatch)
+            token = current_attempt.set(key)
+            try:
+                yield
+            finally:
+                current_attempt.reset(token)
         finally:
-            current_attempt.reset(token)
-            self._joined(key, settle)
+            try:
+                self._joined(key, dispatch, settle)
+            except MembershipLost:
+                raise
+            except Exception:
+                # The call ended, but its cleanup transaction did not acknowledge.
+                # Keep only the local proof of completion, never the invocation.
+                with self._lock:
+                    self._pending[key, dispatch] = settle
+                raise
 
-    def _joined(self, key: Attempt, settle: Callable[[Any, Attempt], None]) -> None:
+    def settle_pending(self) -> None:
+        with self._lock:
+            pending = self._pending.copy()
+        for (key, dispatch), settle in pending.items():
+            try:
+                self._joined(key, dispatch, settle)
+            except MembershipLost:
+                # Recovery belongs to the new owner.
+                pass
+            with self._lock:
+                self._pending.pop((key, dispatch), None)
+
+    def _joined(
+        self, key: Attempt, dispatch: UUID, settle: Callable[[Any, Attempt], None]
+    ) -> None:
         with self._cursor(control=True) as cursor:
             if cursor is None:
+                with self._lock:
+                    if self._local.get(key) != dispatch:
+                        return
                 settle(None, key)
                 with self._lock:
                     self._local.pop(key, None)
                 return
-            self.check(cursor, key)
-            settle(cursor, key)
+            # A failed checkout can only retire an undispatched attempt. A lost
+            # acknowledgement can also retire this invocation's own dispatch.
+            if self.permits:
+                self.permits.owner.guard(cursor, role="api", existing=True)
+            else:
+                self._single(cursor)
             cursor.execute(
-                "DELETE FROM metadata.ai_attempts WHERE attempt=%s RETURNING generation",
-                (key.id,),
+                """DELETE FROM metadata.ai_attempts
+                   WHERE attempt=%s AND product=%s AND actor=%s AND chat_id=%s AND turn_id=%s
+                     AND approval IS NOT DISTINCT FROM %s AND (dispatch IS NULL OR dispatch=%s)
+                   RETURNING generation""",
+                (
+                    key.id,
+                    key.product,
+                    key.actor,
+                    key.chat,
+                    key.turn,
+                    key.approval,
+                    dispatch,
+                ),
             )
-            generation = cursor.fetchone()["generation"]
+            row = cursor.fetchone()
+            if not row:
+                return
+            generation = row["generation"]
+            if self.permits:
+                require_ticket(
+                    cursor, Ticket(self.permits.ref, key.id, generation), lane=LANE
+                )
+            elif generation is not None:
+                raise MembershipLost("Turn owner changed")
+            settle(cursor, key)
             if self.permits:
                 # The attempt, exact permit and all its slots retire in one transaction.
                 if not self.permits.finish_in(

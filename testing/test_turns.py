@@ -2,6 +2,7 @@
 
 from contextvars import Context
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest import TestCase
 
 from schemii.common.admin_config import AiPolicy
@@ -9,6 +10,7 @@ from schemii.common.ai.conversation_store import ConversationStore
 from schemii.common.ai.turns import Attempt, current_attempt
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.membership import MembershipLost
+from schemii.schemii.ai.service import AiService
 from schemii.schemii.ai.models import AiCapabilities
 from schemii.schemii.ai.repository import InMemoryAiRepository
 
@@ -74,3 +76,32 @@ class AssistantTurns(TestCase):
         with repo.turns.run(resumed.admission, repo.interrupt):
             self.assertTrue(repo.claim_turn(key.actor, key.chat, key.turn))
             repo.finish_turn(key.actor, key.chat, key.turn, "Done")
+
+    def test_only_confirmed_answers_are_visible(self):
+        policy = AiPolicy()
+        repo = InMemoryAiRepository(policy)
+        ai = AiService(
+            repo,
+            None,
+            SimpleNamespace(admin_config=SimpleNamespace(ai=policy)),
+            connection_access=SimpleNamespace(),
+        )
+        chat = repo.create_chat(
+            "owner", "ws_" + "a" * 32, "Chat", "fixture", "model", AiCapabilities()
+        )
+        for success in (False, True):
+            turn, _ = repo.create_turn("owner", chat.id, "Read", None, 20)
+            with repo.turns.run(turn.admission, repo.interrupt):
+                self.assertTrue(repo.claim_turn("owner", chat.id, turn.id))
+                ai._store_transient_response("owner", chat.id, turn.id, "Answer")
+                self.assertEqual(ai.transient_responses("owner", chat.id), [])
+                if success:
+                    repo.finish_turn("owner", chat.id, turn.id, "Temporary")
+                else:
+                    repo.fail_turn(
+                        "owner", chat.id, turn.id, "interrupted", "Interrupted"
+                    )
+            visible = ai.transient_responses("owner", chat.id)
+            self.assertEqual(
+                [item.turn_id for item in visible], [turn.id] if success else []
+            )

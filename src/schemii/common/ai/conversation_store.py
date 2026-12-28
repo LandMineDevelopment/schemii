@@ -185,6 +185,7 @@ class ConversationStore:
             else: cursor.execute("DELETE FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s", (owner,self.product,chat_id))
 
     def prune(self, recover=False):
+        self.turns.settle_pending()
         cutoff = self._cutoff()
         with self.lock:
             if self.factory is None:
