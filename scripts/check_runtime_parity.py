@@ -150,11 +150,31 @@ def check(root: Path = ROOT) -> dict:
     metadata = int(
         contract["shared_environment"]["SCHEMII_METADATA_MAXIMUM_CONNECTIONS"]
     )
+    limits = profile["metadata_role_budget"]
+    budget_source = (root / "src/schemii/common/metadata/capacity.py").read_text()
     require(
-        profile["metadata_reserve"] >= 8
-        and metadata + profile["metadata_reserve"]
-        <= profile["postgres_max_connections"],
-        "Docker: metadata/recovery headroom",
+        set(limits)
+        == {
+            "ordinary",
+            "control",
+            "readiness",
+            "migration",
+            "recovery",
+            "administrative",
+        }
+        and all(
+            type(value) is int
+            and value > 0
+            and f"{name}: int = {value}\n" in budget_source
+            for name, value in limits.items()
+        )
+        and limits["migration"] == 1
+        and limits["recovery"] >= profile["metadata_reserve"] >= 8
+        # Single mode has two readiness slots and a dedicated serving session.
+        # The isolated PostgreSQL image also reserves three superuser slots.
+        and max(metadata + 2 + 1 + profile["metadata_reserve"], sum(limits.values()))
+        <= profile["postgres_max_connections"] - 3,
+        "Docker: metadata lane or recovery headroom drift",
     )
     require(
         set(contract["dependency_inputs"])

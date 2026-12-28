@@ -53,7 +53,11 @@ relevant check and record its result and elapsed time.
   checks use independent repository workers, without starting a server or
   publishing a port. They exercise a shared saved target, a forced exit
   inside a transaction, surviving readers, replacement and controlled event
-  expiry. This is not a cluster deployment or a lease failover test.
+  expiry. The membership stage refuses stale claims and drains to one member.
+  The metadata-capacity stage saturates a three-session ordinary role and
+  exercises independent control, readiness, migration and recovery access.
+  Use the dedicated fixture for this internal rehearsal. Production still
+  admits only a single server.
   Require exit zero, one passed `owner-processes` report with the requested
   cohorts, distinct process identities, first and repeat timings, loss and
   replacement evidence and `workers_reaped: true`, then the separate cleanup
