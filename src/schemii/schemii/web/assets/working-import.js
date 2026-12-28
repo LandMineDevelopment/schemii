@@ -119,7 +119,7 @@ export function importEditor(catalog) {
       element("label", {}, ["Destination table", table]), order,
       element("label", {}, ["Tab-separated rows", rows]),
       element("small", { attrs: { id: "batch-guide" },
-        text: "No header or quoting. Use \\N for NULL, \\\\N for literal \\N and lowercase hex for blobs. Up to 100 rows, 63 columns and 256 KiB." }),
+        text: "No header or quoting. Use \\N for NULL, \\\\N for literal \\N and lowercase hex for blobs. Up to 100 rows and 63 columns. Limit each row to 64 KiB including its row ID, and the batch to 256 KiB." }),
       mapping,
     ]),
     read: () => typedBatch(target(), selects.map(select => target().columns[select.value]), rows.value),

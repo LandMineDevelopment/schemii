@@ -523,7 +523,7 @@
           <footer class="diagram-controls" aria-label="Snapshot diagram controls">
             <button class="ui-button compact" id="snapshot-explore" type="button" data-ui-icon-leading="search" aria-expanded="false" aria-controls="snapshot-browser">Explorer</button>
             <span id="snapshot-summary"></span>
-            <button class="ui-icon-button" id="snapshot-overview" type="button" data-ui-icon="info" aria-label="Diagram details and warnings"></button>
+            <button class="ui-button compact" id="snapshot-overview" type="button" data-ui-icon-leading="info" aria-label="Diagram details and warnings">Details</button>
             <span class="canvas-hint">Arrow keys pan the canvas or move a focused card</span>
             <div class="zoom-controls">
               <button class="ui-icon-button" id="snapshot-out" type="button" data-ui-icon="zoom-out" aria-label="Zoom out"></button>
@@ -574,7 +574,7 @@
               <span id="snapshot-design-summary"></span>
               <button class="ui-button compact" id="snapshot-design-next" type="button" hidden>Next draft</button>
             </div>
-            <div id="snapshot-design-status" role="status" aria-atomic="true"></div>
+            <div id="snapshot-design-status" tabindex="-1" role="status" aria-atomic="true"></div>
             <div id="snapshot-design-changes" role="group" aria-label="Changed definitions" hidden></div>
             <div id="snapshot-design-definition" hidden>
               <div class="snapshot-design-bar">

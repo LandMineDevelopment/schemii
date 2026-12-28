@@ -93,7 +93,8 @@
   #snapshot-design-definition, #snapshot-design-status { padding: 8px; }
   #snapshot-design :is(textarea, input) { font-size: 16px; }
   #snapshot-design-editor { min-height: 7em; height: 36dvh; }
-  .snapshot-design-head .ui-action-group { gap: 4px; }
+  .snapshot-design-head .ui-action-group { width: 100%; gap: 4px; }
+  .snapshot-design-head .ui-action-group .ui-button { flex: 1 1 auto; }
   #snapshot-design .ui-button { padding-inline: 7px; }
 }
 @media (max-height: 450px) {
@@ -119,6 +120,11 @@
   line-height: 1.5;
 }
 .working-change .ui-dialog__head > div { flex: 1 1 0; }
+.working-target { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: var(--ui-type-label); }
+.working-target strong { color: var(--accent); }
+.working-target :is(details, code) { flex-basis: 100%; color: var(--muted); }
+.working-target summary { width: fit-content; }
+#snapshot-design-status:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 .working-change .ui-dialog__actions { flex-wrap: wrap; }
 .working-change .ui-dialog__actions button:first-child { margin-right: auto; }
 .working-change :is(h3, p, pre) { margin: 0; font-size: inherit; }
