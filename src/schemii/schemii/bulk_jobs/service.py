@@ -34,20 +34,16 @@ def _reviewed_target(target, binding):
 @contextmanager
 def _proof_session(connections, owner, target, binding):
     """Never open the target under an admission or checkpoint lock."""
-    try:
-        with (
-            console_access_errors(),
-            connections.use_operation(
-                owner, target.connection_id, TargetOperation.BULK_IMPORT, expected=binding,
-            ) as use,
-            use.adapter.session(target.namespace) as session,
-        ):
-            if not isinstance(session, BulkSession):
-                raise BackendUnavailableError()
-            yield session
-    except GatewayError:
-        raise ApiProblem(409, "bulk_evidence_unavailable",
-                         "Transaction evidence is unavailable for this database. No batch was sent.") from None
+    with (
+        console_access_errors(),
+        connections.use_operation(
+            owner, target.connection_id, TargetOperation.BULK_IMPORT, expected=binding,
+        ) as use,
+        use.adapter.session(target.namespace) as session,
+    ):
+        if not isinstance(session, BulkSession):
+            raise BackendUnavailableError()
+        yield session
 
 
 def now():
@@ -96,10 +92,14 @@ class BulkJobService:
             for batch in body.batches:
                 self.validate_batch(dialect, batch.sql, settings.statement_limit)
 
-        with _proof_session(self.connections, owner, target, binding) as session:
-            physical = session.bulk_identity()
-            if not isinstance(physical, str) or not physical.strip():
-                raise evidence.unresolved()
+        try:
+            with _proof_session(self.connections, owner, target, binding) as session:
+                physical = session.bulk_identity()
+                if not isinstance(physical, str) or not physical.strip():
+                    raise evidence.unresolved()
+        except GatewayError:
+            raise ApiProblem(409, "bulk_evidence_unavailable",
+                             "Transaction evidence is unavailable for this database. No batch was sent.") from None
         reviewed = _reviewed_target(target, binding)
 
         def review(saved):
@@ -238,8 +238,11 @@ class BulkJobService:
         target, binding = self._target(owner, workspace, current.revision)
         if _reviewed_target(target, binding) != job["target"]:
             raise evidence.unresolved()
-        with _proof_session(self.connections, owner, target, binding) as session:
-            return session.bulk_outcome(proof.transaction_id)
+        try:
+            with _proof_session(self.connections, owner, target, binding) as session:
+                return session.bulk_outcome(proof.transaction_id)
+        except GatewayError:
+            raise evidence.unresolved() from None
 
     def command(self, owner, workspace, identifier, revision, action):
         self._authorize(owner, workspace)

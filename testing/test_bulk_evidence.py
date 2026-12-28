@@ -10,6 +10,7 @@ from unittest import TestCase
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetIdentity, TargetOperation, TargetResource
 from schemii.common.backends.adapter import BulkEvidence, BulkOutcome
+from schemii.common.backends.errors import TransactionStatusError
 from schemii.common.backends.registry import console_dialect
 from schemii.common.connections.operations import TargetBinding
 from schemii.schemii.bulk_jobs.models import JobCreate, ResumeCommand
@@ -63,6 +64,8 @@ class Provider:
         return self
 
     def bulk_outcome(self, transaction_id):
+        if self.outcome is None:
+            raise TransactionStatusError()
         return self.outcome
 
     def execute(self, statements):
@@ -167,6 +170,12 @@ class Evidence(TestCase):
         source = Provider()
         self.attempt(source)
         saved = source.outcome
+        source.outcome = None
+        with self.assertRaises(ApiProblem) as failure:
+            self.resolve()
+        assert failure.exception.code == "bulk_outcome_unconfirmed"
+        assert "No batch was sent" not in str(failure.exception)
+        assert self.service.get(*self.args) == self.job
         for identity, xid, status in (
             ("other", "333", "committed"),
             ("database", "334", "aborted"),
