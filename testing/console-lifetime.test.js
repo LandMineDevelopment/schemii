@@ -35,7 +35,7 @@ test("a cached page resumes status once without resubmission and Stop during FET
       return { id: "run", status: "succeeded", results: [{ id: "result", command: "SELECT 2" }] };
     },
     getConsoleResultPage: () => new Promise((_, reject) => { rejectPage = reject; }),
-    cancelConsoleExecution: async (workspace, id) => { calls.push(["stop", workspace, id]); },
+    cancelConsoleExecution: async (workspace, id) => { calls.push(["stop", workspace, id]); return { status: "cancelled" }; },
     closeConsoleResult: async (...args) => { calls.push(["release", ...args]); },
   });
   await ui.editor.run();
@@ -232,9 +232,17 @@ test("managed export stays disabled while paging and reopens for the same receip
   await settle();
   assert.equal(download.disabled, false);
   const create = document.createElement;
-  document.createElement = tag => Object.assign(create(tag), { click() {} });
+  const id = "ctl_" + "b".repeat(32), sent = [];
+  install(t, "fetch", async (url, options) => {
+    sent.push(options.method);
+    return Response.json(url.endsWith(id) ? { state: "confirmed" } : { id });
+  });
+  document.createElement = tag => Object.assign(create(tag), { submit() { void ui.editor.cancel(); } });
   download.emit("click");
+  await settle();
   assert.deepEqual(downloads, [["work", "run", "x"]]);
+  assert.deepEqual(sent, ["POST", "DELETE"]);
+  assert.equal(ui.notices.at(-1), "Stop confirmed.");
 });
 
 test("teardown dismisses an open library review and disables its stale confirmation", async t => {

@@ -1,3 +1,4 @@
+import { QueryControl, stopText } from '#common/query-control.js';
 import { ownerAction } from '#common/http.js';
 
 // HTTP errors arrive before admission. An error frame belongs to a stream that
@@ -31,10 +32,18 @@ async function streamFailure(response) {
 }
 
 /** Parse NDJSON incrementally, including split UTF-8 characters and partial lines. */
-export async function readResultStream(url, body, onFrame, signal, fetcher = fetch) {
+export async function readResultStream(url, body, onFrame, signal, control, fetcher = fetch) {
+  const detach = control.listen(signal);
+  try {
+    const id = await control.reserve(url, 'POST');
+    return await readStream(url, body, onFrame, signal, fetcher, id);
+  } finally { detach(); }
+}
+
+async function readStream(url, body, onFrame, signal, fetcher, id) {
   const action = await ownerAction(url, 'POST', body, signal, fetcher);
   signal?.throwIfAborted();
-  const response = await fetcher(action || url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(body), signal });
+  const response = await fetcher(action || url, { method: 'POST', credentials: 'same-origin', headers: { 'Query-Control': id, 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(body), signal });
   if (!response.ok) throw await streamFailure(response);
   if (!response.body) throw new Error('Streaming responses are unavailable in this browser.');
   const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = '', ended = false;
@@ -68,6 +77,7 @@ export class CacheBudget {
 export class ResultCache {
   constructor({ start, pageSize = 100, onChange = () => {}, budget = new CacheBudget() }) {
     Object.assign(this, { start, pageSize, onChange, budget, rows: [], columns: [], plan: null, started: false, closed: false, loading: false, hasMore: true, error: '', elapsedMs: 0, bytes: 0, limitReached: false });
+    this.control = new QueryControl();
     this.controller = new AbortController(); this.listeners = new Set();
   }
   subscribe(callback) { this.listeners.add(callback); return () => this.listeners.delete(callback); }
@@ -108,7 +118,7 @@ export class ResultCache {
   }
   async run() {
     try {
-      await this.start(frame => this.accept(frame), this.controller.signal);
+      await this.start(frame => this.accept(frame), this.controller.signal, this.control);
       if (!this.closed && !this.complete && !this.error && !this.limitReached) throw new Error('The result stream did not complete.');
     } catch (error) {
       const canceledAfterCompletion = this.complete && error.name === 'AbortError';
@@ -124,15 +134,20 @@ export class ResultCache {
   }
   async page(index) { await this.loadMore(); const offset = index * this.pageSize; return { ...this.snapshot(), rows: this.rows.slice(offset, offset + this.pageSize), pageOffset: offset }; }
   snapshot() { return { complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
-  async close() {
+  async close(groupStop) {
     if (this.closed) return;
     this.closed = true;
     this.controller.abort();
-    if (this.loading) {
-      this.fail(new Error('Query stopped.'));
-      this.notify();
-    }
     this.hasMore = false;
+    if (this.loading && !this.disposed) {
+      this.fail(new Error('Stopping…'));
+      this.notify();
+      const state = await (groupStop || this.control.stop());
+      if (!this.disposed) {
+        this.fail(new Error(stopText(state)));
+        this.notify();
+      }
+    }
   }
   dispose() {
     if (this.disposed) return;
@@ -146,11 +161,11 @@ export class ResultCache {
 
 /** Fans one eager dashboard stream into independently browsable tile caches. */
 export class DashboardResultGroup {
-  constructor({ start }) { this.start = start; this.listeners = new Map(); this.controller = new AbortController(); }
+  constructor({ start }) { this.start = start; this.control = new QueryControl(); this.listeners = new Map(); this.controller = new AbortController(); }
   tile(tileId, callback) {
     this.listeners.set(tileId, callback);
     this.pending ||= Promise.resolve().then(() => {
-      if (!this.controller.signal.aborted) return this.start(frame => this.accept(frame), this.controller.signal);
+      if (!this.controller.signal.aborted) return this.start(frame => this.accept(frame), this.controller.signal, this.control);
     });
     return this.pending;
   }
@@ -164,5 +179,6 @@ export class DashboardResultGroup {
   async close() {
     this.listeners.clear();
     this.controller.abort();
+    return this.control.stop();
   }
 }

@@ -1,3 +1,4 @@
+import { QueryControl, stopText } from '#common/query-control.js';
 import { resultCount, createResultGrid, updateStreamStatus } from './scroll-results.js';
 import { element } from '#common/dom.js';
 import { createIconButton, downloadContent } from '#common/ui.js';
@@ -72,6 +73,13 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const chartActions = element('div', { className: 'actions' });
   const detailActions = element('div', { className: 'actions' });
   let currentSelection, exportRequest;
+  const footers = new Map();
+  function clearFooter(host) {
+    const mounted = footers.get(host);
+    footers.delete(host);
+    mounted?.transfer?.abort();
+    host.replaceChildren();
+  }
   let detailCache, unsubscribeDrill, mainFrame, detailFrame;
   function scheduleMain() {
     mainFrame ??= requestAnimationFrame(() => { mainFrame = null; renderMain(); });
@@ -86,11 +94,12 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   }
   function closeDetails() {
     exportRequest?.abort();
+    clearFooter(detailFooter);
     unsubscribeDrill?.(); unsubscribeDrill = null;
     cancelAnimationFrame(detailFrame); detailFrame = null;
     hideDrill(detailCache);
     detailCache = currentSelection = null;
-    detailBody.replaceChildren(); detailFooter.replaceChildren(); chips.replaceChildren();
+    detailBody.replaceChildren(); chips.replaceChildren();
     detailStatus.textContent = '';
     detailPane.hidden = true;
   }
@@ -133,14 +142,14 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     host.hidden = !canExport;
     if (!canExport) return;
     const selection = host === detailFooter;
-    const withCsv = !!verifyExport && stream.rows.length > 0;
-    if (host.childElementCount && host.dataset.csv === String(withCsv)) return;
-    host.dataset.csv = String(withCsv);
-    host.replaceChildren();
+    const existing = footers.get(host);
+    if (existing?.stream === stream) return existing.update();
+    clearFooter(host);
     const status = element('span', { className: 'hint', attrs: { role: 'status' } });
     host.append(status);
-    if (withCsv) {
-      const csv = element('button', { type: 'button', className: 'ui-button', text: 'Cached CSV',
+    let csv;
+    if (verifyExport) {
+      csv = element('button', { type: 'button', className: 'ui-button', text: 'Cached CSV',
         title: selection ? 'Export cached records for this selection as CSV' : 'Export cached rows as CSV' });
       csv.onclick = async () => {
         exportRequest?.abort();
@@ -158,19 +167,44 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const download = element('button', { type: 'button', className: 'ui-button',
       text: selection ? 'Download selected records' : 'Download full results',
       title: 'Runs a fresh query. Results may differ from this preview.' });
-    download.disabled = !stream.download;
-    download.onclick = async () => {
-      exportRequest?.abort();
-      const controller = exportRequest = new AbortController();
-      download.disabled = true;
-      try { await stream.download?.(controller.signal); }
-      catch (error) { if (!controller.signal.aborted) status.textContent = error.message; }
-      finally { download.disabled = !stream.download || stream.disposed; }
-    };
-    host.append(download);
+    const note = element('small', { className: 'export-snapshot-note' });
     const scope = selection ? 'the selection' : 'the full query';
-    host.append(element('small', { className: 'export-snapshot-note',
-      text: (withCsv ? 'Cached CSV uses the preview. ' : '') + `Download reruns ${scope}.` }));
+    const mounted = {
+      stream, transfer: null,
+      update() {
+        const cached = csv && stream.rows.length > 0;
+        if (csv) csv.hidden = !cached;
+        note.textContent = (cached ? 'Cached CSV uses the preview. ' : '') + `Download reruns ${scope}.`;
+        if (!mounted.transfer) download.disabled = !stream.download || stream.disposed;
+      },
+    };
+    footers.set(host, mounted);
+    mounted.update();
+    download.onclick = async () => {
+      if (mounted.transfer) {
+        download.disabled = true;
+        status.textContent = 'Stopping download…';
+        mounted.transfer.abort();
+        return;
+      }
+      const controller = new AbortController(), control = new QueryControl();
+      mounted.transfer = controller;
+      const label = download.textContent, title = download.title;
+      download.textContent = 'Stop download';
+      download.title = 'Stop this download only';
+      try {
+        const state = await stream.download(control, controller.signal, text => { status.textContent = text; });
+        status.textContent = state === 'completed' && !control.stopping
+          ? 'Transfer finished. Check browser downloads.' : stopText(state);
+      } catch (error) { status.textContent = error.message; }
+      finally {
+        mounted.transfer = null;
+        download.textContent = label;
+        download.title = title;
+        download.disabled = !stream.download || stream.disposed;
+      }
+    };
+    host.append(download, note);
   }
   function renderMain() {
     if (!dialog.open) return;
@@ -231,6 +265,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const unsubscribe = cache.subscribe(scheduleMain);
   dialog.onclose = () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    clearFooter(chartFooter);
     unsubscribe(); cancelAnimationFrame(mainFrame); closeDetails(); dialog.remove();
   };
   document.body.append(dialog); pane('chart'); dialog.showModal(); renderMain(); void cache.loadMore();

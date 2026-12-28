@@ -2,7 +2,7 @@ import { installAutoPageLoader } from "#common/data-grid.js";
 import { parseQueryPlan } from "#common/query-plan.js";
 
 export function cursorUnavailable(error) {
-  return error.code === "console_result_gone" || error.code === "console_result_replay_required";
+  return error.code === "query_stopped" || error.code === "console_result_gone" || error.code === "console_result_replay_required";
 }
 
 export function pageErrorPhase(error) {
@@ -42,7 +42,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     try {
       const page = tab.rawSessionId
         ? { columns: tab.summary.columns, rows: tab.summary.rows, truncated: tab.summary.truncated, nextCursor: null, rawPreview: true }
-        : await request(tab, signal => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { signal }));
+        : await request(tab, (signal, control) => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { signal, control }));
       if (!isCurrent(tab)) return;
       tab.page = page;
       if (tab.explainRequest) {
@@ -68,7 +68,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     tab.loadingMore = true;
     view.updateProgress(tab);
     try {
-      const next = await request(tab, signal => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { cursor: page.nextCursor, signal }));
+      const next = await request(tab, (signal, control) => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { cursor: page.nextCursor, signal, control }));
       if (!isCurrent(tab)) return;
       // Console pages belong to exactly one result. Unlike shared relation
       // previews we can grow this buffer without copying all prior rows.

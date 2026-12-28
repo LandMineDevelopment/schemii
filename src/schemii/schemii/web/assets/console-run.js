@@ -1,3 +1,4 @@
+import { QueryControl, controlledDownload, receiptState, stopText } from "#common/query-control.js";
 import { scheduleExecutionPoll } from "#common/query-execution.js";
 import { consoleIdForWorkspace } from "./console-storage.js";
 import { executionActive } from "./console-activity.js";
@@ -14,7 +15,7 @@ export function createConsoleRun({
   let consoleId = consoleIdForWorkspace(null);
   let execution = null;
   let busy = false;
-  let cancelling = false;
+  let cancelling = false, command = null, settingsRead = null;
   let operationExecutionId = null;
   let activityMonitor = null;
   let cancelPoll = null;
@@ -22,7 +23,7 @@ export function createConsoleRun({
   let paused = false, deferredPoll = null;
   const { displayTabInfo } = activity;
 
-  function operationActive() { return executionActive(execution) || Boolean(operationExecutionId); }
+  function operationActive() { return executionActive(execution) || Boolean(operationExecutionId || command); }
 
   const locked = () => paused || busy || operationActive();
   const getGeneration = () => generation;
@@ -52,13 +53,6 @@ export function createConsoleRun({
     }
   }
 
-  function finishExportMonitoring() {
-    stopMonitoring();
-    operationExecutionId = null;
-    updateControls();
-    displayTabInfo(selectedTab(activeQuery()));
-  }
-
   function ownsActivity(watch) {
     return activityMonitor === watch && watch.generation === generation && watch.query === activeQuery();
   }
@@ -78,19 +72,7 @@ export function createConsoleRun({
         ? await api.getRawActivity(workspace()?.id, execution.sessionId, options)
         : await api.getConsoleActivity(executionId, options);
       if (!ownsActivity(watch)) return;
-      if (exportWatch) {
-        if (sample.executionId != null && sample.executionId !== executionId) return finishExportMonitoring();
-        if (sample.phase !== "exporting") {
-          if (exportWatch.started || Date.now() > exportWatch.deadline) return finishExportMonitoring();
-          // A quick download can finish between samples. Keep the result's
-          // own receipt until the server confirms an active export.
-          return displayTabInfo(exportWatch.tab);
-        }
-        exportWatch.started = true;
-        operationExecutionId = sample.cancellable ? executionId : null;
-        updateControls();
-        if (!showsActivity(watch, selectedTab(watch.query))) return;
-      }
+      if (exportWatch && (sample.phase !== "exporting" || !showsActivity(watch, selectedTab(watch.query)))) return;
       const currentExecution = !exportWatch && execution?.id === executionId && !operationExecutionId ? execution : null;
       if (!exportWatch && !operationActive()) {
         displayTabInfo(selectedTab(activeQuery()));
@@ -99,7 +81,6 @@ export function createConsoleRun({
       activity.sample(sample, currentExecution);
     } catch (error) {
       if (!ownsActivity(watch)) return;
-      if (exportWatch && Date.now() > exportWatch.deadline) return finishExportMonitoring();
       if (!showsActivity(watch, selectedTab(watch.query))) return;
       activity.unavailable(error);
     } finally {
@@ -122,8 +103,27 @@ export function createConsoleRun({
     else watch.timer = setTimeout(() => monitor(watch), 300);
   }
 
-  function watchExport(tab) {
-    if (api.getConsoleActivity) startMonitoring(tab.executionId, { tab, started: false, deadline: Date.now() + 15000 });
+  async function watchExport(tab, path) {
+    if (locked()) return;
+    const control = command = new QueryControl();
+    const current = () => control === command;
+    operationExecutionId = tab.executionId;
+    startMonitoring(tab.executionId, { tab });
+    updateControls();
+    try {
+      const state = await controlledDownload(path, { signal: reads.signal, control, current });
+      if (current() && !control.stopping) showToast(state === "completed"
+        ? "Transfer finished. Check browser downloads." : "Download could not be confirmed. Check browser downloads.");
+    } catch (error) {
+      if (current()) onError(error);
+    } finally {
+      if (current()) {
+        stopMonitoring();
+        command = operationExecutionId = null;
+        updateControls();
+        displayTabInfo(selectedTab(activeQuery()));
+      }
+    }
   }
 
   function select(tab) {
@@ -138,11 +138,12 @@ export function createConsoleRun({
     operationExecutionId = tab.executionId;
     updateControls();
     startMonitoring(tab.executionId);
-    try { return await callback(reads.signal); }
+    command = new QueryControl();
+    try { return await callback(reads.signal, command); }
     finally {
       if (operationGeneration === generation) {
         stopMonitoring();
-        operationExecutionId = null;
+        command = operationExecutionId = null;
         updateControls();
         // The request can outlive its tab. Restore the visible receipt even
         // when the page itself must be discarded.
@@ -256,27 +257,32 @@ export function createConsoleRun({
     reset();
     const owner = { generation, session, explain: explain === null ? null : { sql: source, analyze: explain } };
     activity.start();
+    if (!session) command = new QueryControl();
     busy = true;
     updateControls();
     renderStatus("submitting");
     try {
-      const policy = await api.getConsoleSettings({ signal: reads.signal });
+      settingsRead = new AbortController();
+      const policy = await api.getConsoleSettings({ signal: settingsRead.signal });
       if (owner.generation !== generation) return;
+      settingsRead = null;
+      command?.ensureActive();
       const binding = { consoleId, expectedWorkspaceRevision: current.revision, expectedSettingsRevision: policy.revision };
       let submitted;
       if (session) {
         submitted = await session.submit(current, binding, source, generation, explain, control);
       } else if (owner.explain) {
         owner.explain.settings = policy;
-        submitted = await api.explainConsoleQuery(current.id, { ...binding, sql: source, analyze: explain });
+        submitted = await api.explainConsoleQuery(current.id, { ...binding, sql: source, analyze: explain }, { control: command });
       } else {
-        submitted = await api.createConsoleExecution(current.id, { ...binding, mode: "managed_read", statements: [source] });
+        submitted = await api.createConsoleExecution(current.id, { ...binding, mode: "managed_read", statements: [source] }, { control: command });
       }
       if (owner.generation !== generation) {
         if (submitted) void releaseExecution(current.id, submitted);
         return;
       }
       execution = submitted;
+      command = null;
       busy = false;
       startMonitoring(execution.id);
       renderStatus(execution.status);
@@ -284,6 +290,23 @@ export function createConsoleRun({
       schedulePoll(0, owner);
     } catch (error) {
       if (owner.generation !== generation) return;
+      settingsRead = null;
+      const stopping = command?.stopping;
+      command = null;
+      if (stopping) {
+        const state = await stopping;
+        if (owner.generation !== generation) return;
+        error = new Error(stopText(state));
+        if (state === "confirmed") {
+          busy = false;
+          execution = null;
+          activity.finishElapsed("Elapsed");
+          activity.finishActivity("cancelled", error.message);
+          renderFailure({ status: "cancelled", errorMessage: error.message });
+          updateControls();
+          return;
+        }
+      }
       busy = false;
       execution = null;
       // A rejected revision needs a session refresh but never executed SQL.
@@ -300,19 +323,21 @@ export function createConsoleRun({
     const current = workspace();
     if (!current || !operationActive() || cancelling) return;
     const requestGeneration = generation;
-    const id = operationExecutionId || execution.id;
+    const id = operationExecutionId || execution?.id;
     const info = operationExecutionId ? activityMonitor?.info : activity.info;
     cancelling = true;
     updateControls();
     try {
-      if (execution?.sessionId && execution.id === id) await api.cancelRawSession(current.id, execution.sessionId);
-      else {
-        const stop = api.cancelConsoleExecution(current.id, id);
-        if (info) info.stopped = stop.then(() => true, () => false);
-        await stop;
-      }
-      if (requestGeneration === generation && operationActive() && (operationExecutionId || execution?.id) === id) {
-        showToast("Console cancellation requested.");
+      const local = command;
+      const stop = local && (local.booking || !operationExecutionId) ? local.stop()
+        : execution?.sessionId && execution.id === id ? api.cancelRawSession(current.id, execution.sessionId).then(() => "requested")
+        : api.cancelConsoleExecution(current.id, id).then(receiptState);
+      settingsRead?.abort();
+      if (info) info.stopped = stop.then(state => state === "confirmed", () => false);
+      showToast(stopText("requested"));
+      const state = await stop;
+      if (requestGeneration === generation && (!command || local === command)) {
+        showToast(stopText(state));
         if (cancelPoll && execution?.id === id) {
           const owner = deferredPoll[1];
           cancelPoll();
@@ -321,7 +346,7 @@ export function createConsoleRun({
         }
       }
     } catch (error) {
-      if (requestGeneration === generation) onError(error);
+      if (requestGeneration === generation) showToast(stopText("unconfirmed"));
     } finally {
       if (requestGeneration === generation) {
         cancelling = false;
@@ -347,6 +372,10 @@ export function createConsoleRun({
 
   function reset(previousId) {
     ++generation;
+    if (command) void command.stop();
+    command = null;
+    settingsRead?.abort();
+    settingsRead = null;
     reads.abort();
     reads = new AbortController();
     cancelPoll?.();

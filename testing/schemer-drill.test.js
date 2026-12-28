@@ -21,6 +21,8 @@ test('viewer drill rechecks the original report on every open and recovers after
   });
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const payload = JSON.parse(options.body);
+    if (url.endsWith('/query-controls')) return Response.json({ id: 'ctl_' + '1'.repeat(32) });
+    assert.ok(options.headers['Query-Control']);
     requests.push([url, payload]);
     if (live.forbidden) return Response.json({ code: 'report_action_forbidden' }, { status: 403 });
     const row = payload.selection ? ['west'] : ['west', 100, 50];

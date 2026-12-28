@@ -24,6 +24,7 @@ export class ApiError extends Error {
 
 export async function requestJson(path, {
   method = "GET",
+  control = null,
   body,
   signal = null,
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -45,8 +46,10 @@ export async function requestJson(path, {
     : null;
 
   try {
+    if (control) headers["Query-Control"] = await control.reserve(path, method);
     const dispatch = await ownerAction(path, method, body, controller.signal, fetcher);
     controller.signal.throwIfAborted();
+    control?.ensureActive();
     const response = await fetcher(dispatch || path, {
       method: dispatch ? "POST" : method,
       headers,

@@ -1,22 +1,9 @@
 import { CacheBudget, DashboardResultGroup, ResultCache, lostAccess, readResultStream } from './result-cache.js';
 import { sameQuery, sourceChanged } from './dashboard-refresh.js';
-import { ownerAction } from '#common/http.js';
+import { controlledDownload } from '#common/query-control.js';
 
 const MAX_DRILLS = 16;
 const tileUrl = (view, id) => `${view.url}/tiles/${encodeURIComponent(id)}`;
-
-async function exportRows(view, id, selection, signal, current) {
-  const url = `${tileUrl(view, id)}/export`, payload = { ...view.body, selection };
-  const action = await ownerAction(url, 'POST', payload, signal);
-  signal?.throwIfAborted();
-  if (!current()) return;
-  const form = document.createElement('form');
-  form.method = 'POST'; form.action = action || url; form.target = '_blank';
-  const input = document.createElement('input');
-  input.type = 'hidden'; input.name = 'payload';
-  input.value = JSON.stringify(payload);
-  form.append(input); document.body.append(form); form.submit(); form.remove();
-}
 
 // One in-memory view. Never index results by URL alone or persist them across
 // a new context, selection, session or permission boundary.
@@ -29,10 +16,10 @@ export class DashboardStreams {
     this.budget = new CacheBudget();
   }
   stop(keep = false) {
-    void this.group?.close();
+    const group = this.group, groupStop = group?.close();
     this.group = null;
     for (const cache of this.main.values()) {
-      if (keep) void cache.close();
+      if (keep) void cache.close(cache.group === group ? groupStop : null);
       else cache.dispose();
     }
     if (!keep) this.main.clear();
@@ -60,6 +47,7 @@ export class DashboardStreams {
     }
     // Retire subscribers before aborting the shared transport. Completed
     // siblings own their results even while other queries are still running.
+    const groupStop = this.group?.close();
     const tiles = new Map(next.tiles.map(tile => [tile.id, tile]));
     for (const tile of previous.tiles) {
       const cache = this.main.get(tile.id);
@@ -68,14 +56,13 @@ export class DashboardStreams {
         this.remove(tile.id);
       } else if (cache.loading) {
         cache.clearRows();
-        void cache.close(); // publish a stopped state and an explicit retry
+        void cache.close(cache.group === this.group ? groupStop : null);
       } else if (!cache.complete || cache.error || cache.limitReached) {
         this.remove(tile.id);
       } else {
         void cache.close();
       }
     }
-    void this.group?.close();
     this.group = null;
     for (const cache of this.drills.values()) cache.dispose();
     this.drills.clear();
@@ -96,7 +83,7 @@ export class DashboardStreams {
     this.stop();
     this.view = view;
     const group = new DashboardResultGroup({
-      start: (emit, signal) => readResultStream(`${view.url}/executions/stream`, view.body, emit, signal),
+      start: (emit, signal, control) => readResultStream(`${view.url}/executions/stream`, view.body, emit, signal, control),
     });
     this.group = group;
     try {
@@ -126,7 +113,7 @@ export class DashboardStreams {
     const view = this.view, id = tile.id;
     const cache = new ResultCache({
       pageSize: tile.limit, budget: this.budget,
-      start: async (emit, signal) => {
+      start: async (emit, signal, control) => {
         if (group) return group.tile(id, emit);
         if (selection && view.permissions.drill !== true) throw sourceChanged();
         if (selection || replacing) await this.verify(view, signal);
@@ -134,7 +121,7 @@ export class DashboardStreams {
         return readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
           if (frame.type === 'start') emit({ ...frame, plan: frame.tiles.find(item => item.tileId === id)?.plan });
           else emit(frame);
-        }, signal);
+        }, signal, control);
       },
       onChange: () => {
         if (lostAccess(cache.failure)) { this.denied(cache.failure); return; }
@@ -143,11 +130,14 @@ export class DashboardStreams {
       },
     });
     cache.tileId = id;
-    if (view.permissions.export) cache.download = signal => {
+    cache.group = group;
+    if (view.permissions.export) cache.download = (control, signal, update) => {
       // A title-only save can keep this preview while changing the dashboard revision.
       const requested = this.view;
       const current = () => !cache.disposed && this.view === requested && requested?.permissions.export;
-      if (current()) return exportRows(requested, id, selection, signal, current);
+      if (current()) return controlledDownload(`${tileUrl(requested, id)}/export`, {
+        body: { ...requested.body, selection }, control, signal, update, current,
+      });
     };
     return cache;
   }

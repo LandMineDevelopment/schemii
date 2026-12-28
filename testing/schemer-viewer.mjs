@@ -113,16 +113,23 @@ await offlineReport(response, async page => {
   await expect(viewer.locator('.drill-body .stream-progress')).toBeInViewport({ ratio: .95 });
   await expect(button('Cached CSV')).toBeVisible();
   await showSql('detail', 'Detail rows');
+  // A completed drill may be replaced before the old transfer's Stop reply.
+  let held, stops = 0;
+  const controls = '**/common/query-controls/*';
+  await page.route(controls, route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { state: 'active' } });
+    if (++stops === 1) { held = route; return; }
+    return route.fulfill({ json: { state: 'confirmed' } });
+  });
   await page.evaluate(() => {
-    const original = HTMLFormElement.prototype.submit;
+    window.downloads = [];
     HTMLFormElement.prototype.submit = function () {
-      HTMLFormElement.prototype.submit = original;
-      window.exportedSelection = JSON.parse(new FormData(this).get('payload')).selection;
+      window.downloads.push(JSON.parse(new FormData(this).get('payload')).selection);
     };
   });
   await button('Download selected records').click();
-  await page.waitForFunction(() => window.exportedSelection);
-  const selection = await page.evaluate(() => window.exportedSelection);
+  await page.waitForFunction(() => window.downloads.length);
+  const selection = await page.evaluate(() => window.downloads[0]);
   assert.deepEqual(selection, drills[1]);
   assert.equal(selection.dimensions[0].value, 'cancelled');
 
@@ -134,6 +141,18 @@ await offlineReport(response, async page => {
   await button('Close details').click();
   await expect(viewer.locator('.drill-pane')).toBeHidden();
   await expect(viewer.locator('.bar-group').first()).toBeFocused();
+  await expect.poll(() => Boolean(held)).toBe(true);
+  await viewer.locator('.bar-label').last().click();
+  await expect(viewer.locator('.filter-chips span')).toHaveText('status = "shipped"');
+  await button('Download selected records').click();
+  await page.waitForFunction(() => window.downloads.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.downloads[1]), drills[2]);
+  await held.fulfill({ json: { state: 'confirmed' } });
+  await button('Stop download').click();
+  await expect(button('Download selected records')).toBeEnabled();
+  assert.equal(stops, 2);
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/selection.png' });
+  await page.unroute(controls);
   await close();
 
   permissions.edit = false;

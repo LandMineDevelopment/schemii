@@ -20,6 +20,8 @@ export async function offlineReport(handle, run) {
         if (path.startsWith(prefix)) return route.fulfill({ path: root + path.slice(prefix.length) });
       }
       if (path === '/schemer') return route.fulfill({ path: 'src/schemii/schemer/web/index.html' });
+      if (path === '/api/v1/common/query-controls') return route.fulfill({ json: { id: 'ctl_' + crypto.randomUUID().replaceAll('-', '') } });
+      if (path.startsWith('/api/v1/common/query-controls/')) return route.fulfill({ json: { state: 'confirmed' } });
       if (path.startsWith('/api/')) return handle(route, path);
       return route.abort();
     });
