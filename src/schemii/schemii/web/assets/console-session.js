@@ -34,7 +34,7 @@ export function createConsoleSession({
   });
   const bar = createTransactionBar({
     transactionBar, transactionStatus, commitButton, rollbackButton, onChange: updateControls,
-    onBegin: () => { if (isWrite && !locked()) void runControl("BEGIN"); },
+    onBegin: () => { if (isWrite && !locked()) void runControl({ sql: "BEGIN" }); },
   });
   const bulkJobs = document.getElementById("bulk-jobs-tool");
   if (bulkJobs) bulkJobs.onclick = () => {
@@ -149,16 +149,17 @@ export function createConsoleSession({
 
   async function submit(current, binding, source, owner, explain, control) {
     const commitMode = control ? "manual" : bar.selectedCommitMode();
-    const session = await ensure(current, binding, owner);
+    // Finish only the reviewed session. Never reopen it after the settings read.
+    const session = control?.reviewed ?? await ensure(current, binding, owner);
     if (!session || owner !== getGeneration()) return null;
     try {
       return explain === null
-        ? await api.runRawSql(current.id, session.id, source, commitMode)
+        ? await api.runRawSql(current.id, session.id, source, commitMode, control?.revision)
         : await api.explainRawSql(current.id, session.id, source, explain, commitMode);
     } catch (error) {
       // A transport failure after dispatch cannot prove the write was rejected.
       const uncertain = !error.status || error.status === 408 || error.status >= 500 || error.code === "invalid_response";
-      if (uncertain && owner === getGeneration() && transaction?.id === session.id) {
+      if ((uncertain || error.code === "console_session_changed") && owner === getGeneration() && transaction?.id === session.id) {
         transaction = { ...session, transactionStatus: "unknown" };
       }
       throw error;
@@ -168,9 +169,11 @@ export function createConsoleSession({
   function requestFinish(action) {
     if (!transactionOpen(transaction) || locked()) return;
     const reviewed = transaction, generation = getGeneration();
+    const revision = reviewed.revision;
+    if (!Number.isSafeInteger(revision) || revision < 1) return reconcile();
     const finish = () => {
       if (!isWrite || locked() || generation !== getGeneration() || reviewed !== transaction) return;
-      return runControl(action.toUpperCase());
+      return runControl({ sql: action.toUpperCase(), reviewed, revision });
     };
     if (typeof confirm !== "function") return finish();
     const committing = action === "commit";

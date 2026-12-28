@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 
 import { createSqlConsole } from "../src/schemii/schemii/web/assets/sql-console.js";
+import { api } from "../src/schemii/schemii/web/assets/api.js";
 import { Control, install, library } from "./console-fixture.js";
 
 function consoleUI(t, api, options = {}) {
@@ -117,7 +118,7 @@ test("a delayed page from a retired workspace cannot render or trigger another f
 
 test("uncertain restore checks the original session, commits only once and retires its review on switch", async t => {
   const key = "schemii.sql.raw-session-id.work";
-  const session = { id: "raw_" + "b".repeat(32), status: "open", transactionStatus: "intrans" };
+  const session = { id: "raw_" + "b".repeat(32), status: "open", transactionStatus: "intrans", revision: 7 };
   const data = new Map([[key, session.id]]);
   install(t, "sessionStorage", { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key) });
   let retry = false, approve, closed;
@@ -144,8 +145,48 @@ test("uncertain restore checks the original session, commits only once and retir
   data.set(key, "replacement");
   closed();
   await settle();
-  assert.deepEqual(writes, [["work", session.id, "COMMIT", "manual"]]);
+  assert.deepEqual(writes, [["work", session.id, "COMMIT", "manual", 7]]);
   assert.equal(data.get(key), "replacement");
+});
+
+for (const action of ["commit", "rollback"]) test(`${action} needs a fresh review after another tab changes the transaction`, async t => {
+  const id = "raw_" + "c".repeat(32), sent = [], errors = [];
+  let revision = 3, approve, settings;
+  install(t, "sessionStorage", { getItem: key => key.includes("raw-session-id") ? id : null, setItem() {}, removeItem() {} });
+  install(t, "fetch", async (_, { body }) => {
+    const request = JSON.parse(body);
+    sent.push(request);
+    if (request.expectedRevision !== revision) {
+      return Response.json({ error: { code: "console_session_changed", message: "Transaction changed after review." } }, { status: 409 });
+    }
+    return Response.json({ id: "finish", sessionId: id, status: "running" });
+  });
+  const ui = consoleUI(t, {
+    getConsoleSettings: () => new Promise(resolve => { settings = resolve; }),
+    getRawSession: async () => ({ id, status: "open", transactionStatus: "intrans", revision }),
+    runRawSql: api.runRawSql, closeRawSession: async () => {},
+  }, {
+    confirm: review => { approve = review.callback; }, onError: error => errors.push(error.code),
+    writeModeToggleButton: new Control(), transactionStatus: new Control(), commitButton: new Control(), rollbackButton: new Control(),
+  });
+  await settle();
+  const finish = ui[action + "Button"];
+  finish.emit("click");
+  const first = approve();
+  revision = 5;
+  settings({ revision: 1 });
+  await first;
+  assert.deepEqual(errors, ["console_session_changed"]);
+  assert.equal(ui.runButton["aria-label"], "Check session");
+  assert.ok(ui.results.find(node => node.textContent === "Transaction changed after review."));
+  await approve();
+  await ui.editor.run();
+  assert.equal(sent.length, 1);
+  finish.emit("click");
+  const next = approve();
+  settings({ revision: 1 });
+  await next;
+  assert.deepEqual(sent, [3, 5].map(expectedRevision => ({ sql: action.toUpperCase(), commitMode: "manual", expectedRevision })));
 });
 
 test("a lost write acknowledgement requires a status check before another execution", async t => {

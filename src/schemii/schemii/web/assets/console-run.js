@@ -286,7 +286,8 @@ export function createConsoleRun({
       if (owner.generation !== generation) return;
       busy = false;
       execution = null;
-      const uncertain = session?.uncertain;
+      // A rejected revision needs a session refresh but never executed SQL.
+      const uncertain = session?.uncertain && error.code !== "console_session_changed";
       activity.finishElapsed(uncertain ? "Elapsed" : "Could not start after");
       activity.finishActivity(uncertain ? "uncertain" : "failed", error.message);
       renderFailure({ status: uncertain ? "uncertain" : "not_started", errorCode: error.code, errorMessage: error.message });

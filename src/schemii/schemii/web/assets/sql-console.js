@@ -115,7 +115,7 @@ export function createSqlConsole({
     transactionStatus, commitButton, rollbackButton, modeRoot, draft,
   }, {
     api, target: () => available() ? workspace() : null, runner, selectedSource, signal, confirm,
-    updateControls, showToast, onError, runControl: sql => run(false, null, sql),
+    updateControls, showToast, onError, runControl: control => run(false, null, control),
     onUpload(receipt) {
       const query = activeQuery();
       const tab = copyUploadTab(query, receipt);
@@ -334,11 +334,11 @@ export function createSqlConsole({
     }
   }
 
-  function run(all = false, explain = null, controlSql = null) {
+  function run(all = false, explain = null, control = null) {
     const current = workspace();
     if (!available(current) || locked()) return;
     if (session?.uncertain) return session.reconcile();
-    const source = controlSql ?? selectedSource(all);
+    const source = control?.sql ?? selectedSource(all);
     if (!source) return;
     library?.close();
     onRunStart?.();
@@ -349,7 +349,7 @@ export function createSqlConsole({
     query.activeResultTabId = null;
     resultStrip([], null);
     void releaseResultTabs(current.id, replacedTabs);
-    return runner.submit(current, source, explain, session?.explicit ? session : null, controlSql !== null);
+    return runner.submit(current, source, explain, session?.explicit ? session : null, control);
   }
 
   async function releaseResultTabs(previousWorkspaceId, tabs) {
