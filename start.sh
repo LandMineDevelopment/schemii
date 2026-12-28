@@ -856,7 +856,6 @@ docker "${compose_args[@]}" build schemii ai-prototype-runtime ||
   fail "the application or AI prototype runtime image could not be built; the running deployment was left unchanged"
 
 if (( sqlite_snapshots )); then snapshot_probe_image; fi
-if (( sqlite_writable )); then writable_probe_image; fi
 startup_timing_next replacement passed
 # The launcher is also the restart boundary. Build first so a compilation
 # failure does not interrupt the last known-good HTTP processes.

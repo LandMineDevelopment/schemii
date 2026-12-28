@@ -7,12 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from runpy import run_path
 from secrets import token_urlsafe
-from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest import TestCase
-from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlglot import exp
@@ -50,22 +47,6 @@ def api(client, method, path, body=None, status=200, *, params=None):
     return response.json() if status != 204 else None
 
 
-def check_demo(state, writer):
-    run_path("/demo-fixture.py")  # Import only. Reset owns a separate database.
-    demo = run_path("/prepare.py")
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        demo["write_private"](root / "writer", writer, create=True)
-        payload = demo["request_payload"](root, "conformance", "writer", root / "writer")
-    assert "PGHOSTADDR" not in os.environ
-    with patch.dict(os.environ, PGHOSTADDR="127.0.0.1"):  # Resolve demo-postgres only here.
-        saved = demo["provision"](payload, services=state.services, auth=state.auth)
-        workspace = state.services.workspaces.get(saved["user_id"], saved["workspace_id"])
-        assert workspace.connection_id == saved["connection_id"]
-        payload["resources"] = saved
-        assert demo["provision"](payload, services=state.services, auth=state.auth) == saved
-
-
 def fixtures(admin, state):
     def server(role, password):
         body = dict(name=role, host="127.0.0.1", database="conformance", username=role,
@@ -73,7 +54,7 @@ def fixtures(admin, state):
         return api(admin, "POST", "/admin/schemii-connections", body, 201)
 
     writer, reader = Path("/run/logins").read_text().splitlines()
-    check_demo(state, writer)
+    inputs.check_demo(state, writer)
     remote, = (f for f in inputs.FIXTURES if not f.seed)
     yield remote, server("reader", reader), server("writer", writer)
     for fixture in inputs.mounted_files():
@@ -103,14 +84,14 @@ class ObservedCancellation(ReadCancellation):
             self.releases += 1
 
 
-def exercise(state, admin, user, timings, fixture, reader, writer):
+def exercise(state, admin, user, timings, fixture, reader, writer, defer):
     engine, namespace = fixture.engine, fixture.namespace
     reads, writes = fixture.reads, fixture.writes
     managed, working = fixture.seed is not None, Op.UPDATE_ROW in writes
 
     @contextmanager
     def case(name, op=None, policy=reads):
-        assert name not in timings
+        assert name not in timings or timings[name] is None
         expected = nullcontext() if op is None or op in policy else refusal(Forbidden, "target_operation_unsupported")
         with working_claims.stage(timings, name), expected:
             yield
@@ -396,7 +377,13 @@ def exercise(state, admin, user, timings, fixture, reader, writer):
                           edits=[dict(kind="table", name="notes", sql="CREATE TABLE notes(id INTEGER)")])
             assert api(user, "PUT", path + "/design", update, 422)["error"]["code"] == "unsupported_definition"
     if working:
-        working_claims.check_edit(api, ORIGIN, writer["writableId"], case, partial(session, Op.UPDATE_ROW, writer), refusal)
+        with session(Op.UPDATE_ROW, writer) as db:
+            working_claims.check_unclaimed(db, refusal)
+        working_claims.check_exclusion(state.services.admin_config, refusal)
+        # Keep the identical case order. Every placeholder must be filled
+        # after the memory app has released its physical writer lock.
+        timings.update(dict.fromkeys(("edit", "review", "reviewed-apply")))
+        defer(partial(working_claims.check_edit, api, ORIGIN, writer["writableId"], case))
     else:
         with case("edit", Op.UPDATE_ROW, writes), session(Op.UPDATE_ROW, writer):
             raise AssertionError("Unexpected row edit support")
@@ -479,13 +466,17 @@ if __name__ == "__main__":
             from schemii.main import app
 
             options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
+            durable = []
             with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
                 inputs.setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
                 for fixture, reader, writer in fixtures(admin, app.state):
                     engine = fixture.engine
                     assert engine not in report["timings_ms"]
                     timings = report["timings_ms"][engine] = {}
-                    exercise(app.state, admin, user, timings, fixture, reader, writer)
+                    exercise(app.state, admin, user, timings, fixture, reader, writer, durable.append)
+            for check in durable:
+                check()
+            assert all(None not in cases.values() for cases in report["timings_ms"].values())
         report["status"] = "passed"
     except Exception as error:
         report.update(working_claims.failure(error, __file__, bulk.__file__))

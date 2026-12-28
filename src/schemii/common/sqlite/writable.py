@@ -7,7 +7,8 @@ opening one to inspect its schema could recover (and remove) a hot journal.
 
 from __future__ import annotations
 
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -236,10 +237,43 @@ def _manifest(root: Path) -> tuple[os.stat_result, os.stat_result, list[dict], s
     return info, before, entries, pin
 
 
+class StoreBusy(InvalidStorage):
+    """Another launch, operator or service owns a physical directory."""
+
+
+def selection(root: Path) -> tuple[list[dict], str]:
+    _, _, entries, pin = _manifest(root)
+    return entries, pin
+
+
+@contextmanager
+def exclusive(root: Path) -> Iterator[None]:
+    """Claim directories, never a SQLite file whose close could drop native locks."""
+    import fcntl
+
+    with ExitStack() as locks:
+
+        def claim(path: Path) -> None:
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+            locks.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise StoreBusy("writable storage is already in use") from None
+            _require(os.path.samestat(os.fstat(fd), path.lstat()))
+
+        claim(root)
+        entries, _ = selection(root)
+        # Also exclude a folder shared by bind mounts into distinct stores.
+        for entry in entries:
+            claim(root / entry["writable_id"])
+        yield
+
+
 def inventory(
-    root: Path, *, image: bool = False, retiring: str | None = None
+    root: Path, *, image: bool = False, retiring: str | None = None, live: bool = False
 ) -> tuple[list[dict], str]:
-    """Offline only. Verify the host selection or the image's bind and launch pin."""
+    """A live listing checks metadata only. Full header validation requires exclusion."""
     info, before, entries, pin = _manifest(root)
     for entry in entries:
         folder = root / entry["writable_id"]
@@ -248,7 +282,7 @@ def inventory(
             # or incomplete database. Only move the verified whole directory.
             _check_path(folder, info, stat.S_IFDIR | 0o3770)
         else:
-            _verify_entry(folder, info, entry, image=image)
+            _verify_entry(folder, info, entry, image=image, live=live)
     _require(
         os.path.samestat(info, root.lstat())
         and os.path.samestat(before, (root / "manifest.json").lstat())
@@ -257,9 +291,12 @@ def inventory(
 
 
 def enabled() -> bool:
-    return os.getenv("SCHEMII_SQLITE_WRITABLE_ROOT") == str(MOUNT) and bool(
-        os.getenv("SCHEMII_SQLITE_WRITABLE_PIN")
-    )
+    root = os.getenv("SCHEMII_SQLITE_WRITABLE_ROOT")
+    pin = os.getenv("SCHEMII_SQLITE_WRITABLE_PIN")
+    if root is None and pin is None and not os.path.lexists(MOUNT):
+        return False
+    _require(root == str(MOUNT) and pin, "invalid writable mount selection")
+    return True
 
 
 def _live(
@@ -331,7 +368,20 @@ def _probe_folder(folder: Path) -> None:
             )
 
 
-def probe_image() -> str:
+@contextmanager
+def mounted_image() -> Iterator[tuple[str, str]]:
+    """The service owns the verified directories continuously through shutdown."""
+    import sqlite3
+
+    with exclusive(MOUNT):
+        try:
+            verified = _probe_image()
+        except sqlite3.Error:
+            raise InvalidStorage("writable rollback probe failed") from None
+        yield verified
+
+
+def _probe_image() -> tuple[str, str]:
     from .snapshots import probe_sqlite
 
     scratch = os.statvfs("/tmp")
@@ -350,4 +400,4 @@ def probe_image() -> str:
     for entry in entries:
         _probe_folder(MOUNT / entry["writable_id"])
     _require((entries, pin) == inventory(MOUNT, image=True))
-    return version
+    return version, pin

@@ -196,6 +196,7 @@ def check_upgrade(api, origin, writable, key, root, author):
     # Normal startup upgrades the same metadata store, with no surviving profile to match.
     with application(origin, env) as (admin, user, factory):
         actor, profile = setup(api, admin, user, writable, root, author)
+        adapter_fixtures.check_store_contention(origin, key)
         assert profile["id"] != deleted
         Editor(api, user, actor, profile).blocked(legacy=True)
         with factory() as connection, connection.cursor() as cursor:
@@ -248,11 +249,17 @@ def commit_row(editor, factory, writable, *, overlap=False):
     return before, saved, current, original
 
 
-def check_edit(api, origin, writable, case, unclaimed, refusal):
+def check_exclusion(config, refusal):
+    from schemii.common.backends.registry import BackendRegistry
+
+    # Metadata-only helpers can coexist. Another serving runtime cannot.
+    with closing(BackendRegistry.from_config(config)), refusal(WorkingError, "working_busy"):
+        BackendRegistry.from_config(config, serving=True).close()
+
+
+def check_edit(api, origin, writable, case):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
         with case("edit"):
-            with unclaimed() as db:
-                check_unclaimed(db, refusal)
             actor, first = setup(api, admin, user, writable, root, author)
             editor = Editor(api, user, actor, first)
             before, saved, current, _ = commit_row(editor, factory, writable)
@@ -362,6 +369,8 @@ def check_restart(api, origin, env, root, author, actor, first, committed, uncer
         other.blocked()
         assert evidence(factory, pending, "uncertain", writable, latest) == claim
         assert evidence(factory, saved, "committed", writable, current) == original
+        admin.app.state.services.backends.close()
+        editor.replay(saved, "committed")
 
 
 def approved_changes(api, admin, user, actor, case, factory):

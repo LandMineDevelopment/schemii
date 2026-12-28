@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 import os
 from pathlib import Path
+from subprocess import SubprocessError
 from typing import TYPE_CHECKING
 
 from schemii.common.backends import BackendUnavailableError
@@ -67,10 +68,11 @@ def _registration(
         identity_for=policy.identity_for,
         open=partial(_open, files) if files is not None else None,
         files=files,
+        close=files.close if isinstance(files, WorkingFiles) else None,
     )
 
 
-def register(config: AdminConfig) -> tuple[Registration, ...]:
+def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
     # The launcher alone selects these fixed mounts. Saved identity and offline
     # design support survive when either live mode is disabled.
     root = os.getenv("SCHEMII_SQLITE_SNAPSHOT_ROOT")
@@ -80,5 +82,18 @@ def register(config: AdminConfig) -> tuple[Registration, ...]:
             raise SnapshotError("snapshot_unavailable")
         registry = SnapshotRegistry(SNAPSHOT_MOUNT)
     snapshots = SnapshotFiles(registry) if registry is not None else None
-    working = WorkingFiles(registry) if writable.enabled() else None
-    return _registration(SnapshotFiles, snapshots), _registration(WorkingFiles, working)
+    # A metadata helper may inspect saved profiles. It must never take a
+    # physical store away from a serving runtime, including before restart.
+    try:
+        working = WorkingFiles(registry) if serving and writable.enabled() else None
+        registrations = (
+            _registration(SnapshotFiles, snapshots),
+            _registration(WorkingFiles, working),
+        )
+        if working is not None:
+            working.start()
+        return registrations
+    except writable.StoreBusy:
+        raise WorkingError("working_busy") from None
+    except (OSError, ValueError, SubprocessError, RecursionError):
+        raise WorkingError("working_unavailable") from None

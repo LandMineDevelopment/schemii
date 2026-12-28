@@ -18,7 +18,7 @@ from schemii.common.metadata.factory import MetadataRepositories
 from schemii.common.metadata.models import LOCAL_PROTOTYPE_USER_ID
 from schemii.common.metadata.secrets import read_encryption_key, read_secret_file
 from schemii.common.metadata.users import ensure_local_metadata_user
-from schemii.main import create_services
+from schemii.services import create_services
 from schemii.schemii.catalog.service import inspect_workspace_catalog
 from schemii.schemii.console.models import ConsoleSavedQueryCreate
 from schemii.schemii.designs.models import SchemiiDesignContent, SchemiiDesignReplace

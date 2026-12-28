@@ -28,7 +28,7 @@ def dialect(version: int) -> PostgresDialect:
     return PostgresAdapter.dialect
 
 
-def register(config: AdminConfig) -> tuple[Registration, ...]:
+def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
     runtime = PostgresRuntime(config)
 
     @contextmanager

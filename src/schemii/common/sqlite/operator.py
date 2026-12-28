@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -109,34 +110,43 @@ def manage(primary: Path, name: str, action: str, *args: str) -> None:
     active = store / "active"
     info = operator_directory(active).stat()
     require(info.st_gid == GID and info.st_dev == store.stat().st_dev)
-    retiring = args[0] if action == "--writable-retire" else None
-    entries, pin = writable.inventory(active, retiring=retiring)
-    if action == "--mount":
+    if action in ("--select", "--mount"):
+        if action == "--select":
+            entries, pin = writable.selection(active)
+        else:
+            with writable.exclusive(active):
+                entries, pin = writable.inventory(active)
         require(entries, "provision a writable copy before enabling the mount")
         require(str(active).isprintable(), "invalid installation directory")
         print(GID, pin, active, sep="\t")
-    elif action == "--writable-list":
-        for entry in entries:
-            print(
-                entry["writable_id"],
-                entry["created_at"],
-                "writable",
-                entry["label"],
-                sep="\t",
-            )
-    elif adding:
-        source, label = args
-        data = source_copy(Path(source), primary / ".schemii")
-        key = add(active, entries, data, label)
-        print("Published", key)
-    else:
-        if not retiring:
-            raise InvalidStorage("invalid writable management action")
-        remaining = [item for item in entries if item["writable_id"] != retiring]
-        require(len(remaining) < len(entries), "unknown writable ID")
-        retired = operator_directory(store / "retired", create=True, private=True)
-        publish(active, remaining, active / retiring, retired / retiring)
-        print("Retired", retiring)
+        return
+
+    listing = action == "--writable-list"
+    with nullcontext() if listing else writable.exclusive(active):
+        retiring = args[0] if action == "--writable-retire" else None
+        entries, _ = writable.inventory(active, retiring=retiring, live=listing)
+        if listing:
+            for entry in entries:
+                print(
+                    entry["writable_id"],
+                    entry["created_at"],
+                    "writable",
+                    entry["label"],
+                    sep="\t",
+                )
+        elif adding:
+            source, label = args
+            data = source_copy(Path(source), primary / ".schemii")
+            key = add(active, entries, data, label)
+            print("Published", key)
+        else:
+            if not retiring:
+                raise InvalidStorage("invalid writable management action")
+            remaining = [item for item in entries if item["writable_id"] != retiring]
+            require(len(remaining) < len(entries), "unknown writable ID")
+            retired = operator_directory(store / "retired", create=True, private=True)
+            publish(active, remaining, active / retiring, retired / retiring)
+            print("Retired", retiring)
 
 
 if __name__ == "__main__":
