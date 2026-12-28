@@ -1,5 +1,5 @@
-import { createSearchableSelect } from "/assets/common/searchable-select.js";
-import { createAsyncValueSelect } from "/assets/common/async-value-select.js";
+import { createSearchableSelect } from "#common/searchable-select.js";
+import { createAsyncValueSelect } from "#common/async-value-select.js";
 
 const controls = new WeakMap();
 
