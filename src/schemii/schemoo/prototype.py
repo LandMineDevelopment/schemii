@@ -99,6 +99,28 @@ def _parameter_value(value, kind, label, today):
     return value
 
 
+def resolve_parameter(parameter, conditions, supplied, today):
+    """Parse one model input without a query. None means a runtime value is still needed."""
+    key = parameter["id"]
+    value = supplied.get(key)
+    if value is None or value == "" or value == []:
+        value = parameter.get("defaultValue")
+    if value is None or value == [] or isinstance(value, str) and not value.strip():
+        return None
+    kind, label = parameter.get("type", "text"), parameter.get("label", key)
+    operators = [item.get("operator") for item in conditions
+                 if item.get("parameterId") == key and item.get("operator") not in ("is_null", "not_null")]
+    if kind == "source" and not operators:
+        raise ValueError("Choose from source parameters need a source-column binding.")
+    if any(op in ("in", "not_in") for op in operators):
+        if any(op not in ("in", "not_in") for op in operators):
+            raise ValueError(f"{label} cannot bind to both single-value and IN comparisons; use separate parameters.")
+        return [_parameter_value(member, kind, label, today) for member in filter_values(value)]
+    if isinstance(value, list):
+        raise ValueError(f"{label} accepts one value; use IN to select multiple values.")
+    return _parameter_value(value, kind, label, today)
+
+
 def _id(value, label):
     if not isinstance(value, str) or not value or len(value) > 200:
         raise ValueError(f"{label} must be a nonempty identifier of at most 200 characters.")
@@ -515,15 +537,9 @@ def _resolve_scope_participation(
     preserved_required_nodes: set[str] = set()
     existence = list(validated.existence)
     for selected in validated.selected_scopes:
-        scope, alternative, selection, items, enabled = (
-            selected.scope,
-            selected.alternative,
-            selected.selection,
-            selected.conditions,
-            selected.enabled,
-        )
-        if not enabled:
+        if not selected.enabled:
             continue
+        scope, alternative, items = selected.scope, selected.alternative, selected.conditions
         applicable = items if scope["kind"] == "required" else [
             item for item in items if item["table"] in participating
         ]
@@ -531,7 +547,7 @@ def _resolve_scope_participation(
             continue
         scope_id = scope["id"]
         active.append(scope_id)
-        supplied = selection.get("values", {})
+        supplied = selected.selection.get("values", {})
         if not isinstance(supplied, dict):
             raise ValueError("Parameter values must be an object.")
         values, input_ids = {}, set()
@@ -549,10 +565,8 @@ def _resolve_scope_participation(
                 label_column = domain.get("labelColumn", "")
                 if not isinstance(label_column, str) or domain["column"] not in domain_columns or (label_column and label_column not in domain_columns):
                     raise ValueError("The parameter domain references an unknown source column or display label.")
-            value = supplied.get(key)
-            if value is None or value == "" or value == []:
-                value = parameter.get("defaultValue")
-            if value is None or value == [] or isinstance(value, str) and not value.strip():
+            values[key] = resolve_parameter(parameter, items, supplied, validated.today)
+            if values[key] is None:
                 raise ModelValidationError(
                     f"{scope.get('label', scope_id)} requires {parameter.get('label', key)}.",
                     activeScopes=active_scope_ids,
@@ -560,20 +574,6 @@ def _resolve_scope_participation(
                     scopeId=scope_id,
                     parameterId=key,
                 )
-            kind = parameter.get("type", "text")
-            bindings = [item for item in items if item.get("parameterId") == key and item.get("operator") not in ("is_null", "not_null")]
-            multiple = any(item.get("operator") in ("in", "not_in") for item in bindings)
-            label = parameter.get("label", key)
-            if multiple and any(item.get("operator") not in ("in", "not_in") for item in bindings):
-                raise ValueError(f"{label} cannot bind to both single-value and IN comparisons; use separate parameters.")
-            if kind == "source" and not bindings:
-                raise ValueError("Choose from source parameters need a source-column binding.")
-            if multiple:
-                values[key] = [_parameter_value(member, kind, label, validated.today) for member in filter_values(value)]
-            else:
-                if isinstance(value, list):
-                    raise ValueError(f"{label} accepts one value; use IN to select multiple values.")
-                values[key] = _parameter_value(value, kind, label, validated.today)
         resolved = []
         for condition in applicable:
             parameter_id = condition.get("parameterId")

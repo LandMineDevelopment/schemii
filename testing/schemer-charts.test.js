@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { linePath, lineSeries, lineTicks } from '../src/schemii/schemer/web/chart-dimensions.js';
+
+const field = { table: 'orders', column: 'ordered_at' };
+const tile = { dimensions: [field], timeAnalysis: { ...field, granularity: 'month' } };
+const path = (series, index) => linePath(series[index].points, series[index].column, x => x, y => y).trim();
+
+test('absence of May breaks the period line without adding a row or a comparison mark', () => {
+  const rows = [['2026-03-01', 49, 45], ['2026-04-01', 15, 49], ['2026-06-01', 4, null]];
+  const { axis, series } = lineSeries(tile, { rows, columns: [] }, [{ column: 1, drill: 0 }, { column: 2, drill: null }]);
+  assert.equal(path(series, 0), 'M0,49 L1,15 M3,4');
+  assert.equal(path(series, 1), 'M0,45 L1,49');
+  assert.equal(series[0].points.at(-1).row, rows[2]);
+  assert.equal(axis.length, rows.length);
+});
+
+test('calendar gaps use the configured bucket unit and stay sparse even across centuries', () => {
+  for (const [granularity, dates, expected] of [
+    ['day', ['2024-02-28', '2024-02-29', '2024-03-02'], [0, 1, 3]],
+    ['week', ['2026-03-01', '2026-03-08', '2026-03-22'], [0, 1, 3]],
+    ['month', ['2025-12-01', '2026-01-01', '2026-03-01'], [0, 1, 3]],
+    ['year', ['0001-01-01', '9999-01-01'], [0, 9998]],
+  ]) {
+    const grouped = { ...tile, timeAnalysis: { ...field, granularity } };
+    const { axis } = lineSeries(grouped, { rows: dates.map(value => [value, 1]), columns: [] }, [{ column: 1 }]);
+    assert.deepEqual(axis.map(point => point.index), expected);
+  }
+});
+
+test('date-like categories stay categorical when a different dimension is grouped by time', () => {
+  const grouped = { ...tile, dimensions: [{ table: 'orders', column: 'code' }, field] };
+  const rows = [['2026-01-01', '2024-01-01', 2], ['2026-06-01', '2024-01-01', 3]];
+  const { series } = lineSeries(grouped, { rows, columns: [] }, [{ column: 2 }]);
+  assert.equal(path(series, 0), 'M0,2 L1,3');
+});
+
+test('tick labels keep both endpoints and leave enough space for the full date', () => {
+  const axis = Array.from({ length: 13 }, (_, index) => ({ index })).filter(({ index }) => index !== 11);
+  for (const width of [180, 240, 480, 1200]) {
+    const ticks = lineTicks(axis, width);
+    assert.equal(ticks[0], axis[0]);
+    assert.equal(ticks.at(-1), axis.at(-1));
+    for (let i = 1; i < ticks.length; i++) assert.ok((ticks[i].index - ticks[i - 1].index) * width / 12 >= 88);
+  }
+  assert.deepEqual(lineTicks([axis[0]], 240), [axis[0]]);
+});

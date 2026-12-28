@@ -13,12 +13,28 @@ export function dimensionLabel(tile, row, start = 0) {
   }).join(' · ');
 }
 
+// The server has already applied the time zone and week start. Compare the ISO
+// bucket dates in UTC so a daylight-saving change cannot split adjacent days.
+function periodIndex(value, unit) {
+  const date = new Date(value);
+  if (unit === 'year') return date.getUTCFullYear();
+  if (unit === 'month') return date.getUTCFullYear() * 12 + date.getUTCMonth();
+  return Math.floor(date.getTime() / (unit === 'week' ? 604800000 : 86400000));
+}
+
 /** Keep sparse points and original rows: grouping must not expand the preview budget. */
 export function lineSeries(tile, result, measures) {
   const axis = [], positions = new Map(), groups = new Map();
+  const time = tile.timeAnalysis, first = tile.dimensions[0];
+  const calendar = time && first.table === time.table && first.column === time.column;
+  const start = calendar && result.rows.length ? periodIndex(result.rows[0][0], time.granularity) : 0;
   for (const row of result.rows) {
     const key = dimensionKey([row[0]]);
-    if (!positions.has(key)) { positions.set(key, axis.length); axis.push(row[0]); }
+    if (!positions.has(key)) {
+      const index = calendar ? periodIndex(row[0], time.granularity) - start : axis.length;
+      positions.set(key, index);
+      axis.push({ index, value: row[0] });
+    }
     const groupKey = dimensionKey(row.slice(1, tile.dimensions.length));
     if (!groups.has(groupKey)) groups.set(groupKey, { label: tile.dimensions.length > 1 ? dimensionLabel(tile, row, 1) : '', rows: [] });
     groups.get(groupKey).rows.push({ index: positions.get(key), row });
@@ -32,6 +48,18 @@ export function lineSeries(tile, result, measures) {
     });
   }
   return { axis, series };
+}
+
+/** Reserve room for the two endpoints before adding intermediate labels. */
+export function lineTicks(axis, width) {
+  if (axis.length < 2) return axis;
+  const end = axis.at(-1);
+  const spacing = end.index * 88 / Math.max(width, 1);
+  const ticks = [axis[0]];
+  for (const tick of axis) {
+    if (tick.index - ticks.at(-1).index >= spacing && end.index - tick.index >= spacing) ticks.push(tick);
+  }
+  return [...ticks, end];
 }
 
 /** A missing category or NULL value breaks a line instead of inventing continuity. */

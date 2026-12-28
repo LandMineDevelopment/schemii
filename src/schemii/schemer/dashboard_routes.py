@@ -1,11 +1,13 @@
-"""Save private dashboard definitions independently of current slicer values."""
+"""Validate authored dashboard definitions and any saved model inputs."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, Request, Response
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
-from schemii.schemoo.models import ExploreState
+from schemii.schemoo.models import ExploreState, ModelScope, ScopeSelection
+from schemii.schemoo.prototype import resolve_parameter
 from schemii.schemoo.api_errors import api_errors
-from schemii.schemoo.service import QueryPlanner, load_model, model_catalog
+from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from .time_analysis import source_type, validate_time_analysis
 from .viewer import viewer_dashboard
 from .access import available_dashboards, owned_report_services, prepare_dashboard
@@ -34,6 +36,32 @@ def dashboard_errors():
             raise ApiProblem(422, "invalid_dashboard", str(error)) from error
 
 
+def _validate_selections(scopes: dict[str, ModelScope], selections: dict[str, ScopeSelection]) -> None:
+    """Allow incomplete dashboards, but never persist an invalid active override."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    for key, selection in selections.items():
+        scope = scopes.get(key)
+        if scope is None:
+            continue
+        choice = selection.alternativeId
+        option = next((item for item in scope.alternatives if choice is None or item.id == choice), None)
+        if option is None:
+            raise ValueError(f"Unknown alternative for {scope.label or key}.")
+        if scope.requirement == "optional" and not selection.active:
+            continue
+        conditions = [document(item) for item in option.conditions]
+        for parameter in option.inputs:
+            try:
+                resolved = resolve_parameter(document(parameter), conditions, selection.values, today)
+                if resolved is None and selection.values.get(parameter.id) not in (None, "", []):
+                    raise ValueError(f"{parameter.label} cannot be blank.")
+            except ValueError as error:
+                raise ApiProblem(
+                    422, "invalid_dashboard_filter", f"{scope.label or key}: {error}",
+                    details={"scopeId": key, "parameterId": parameter.id},
+                ) from error
+
+
 def validate_dashboard(services, owner, body):
     maximum = min(20, services.admin_config.console.maximum_statements_per_run)
     if len(body.tiles) > maximum:
@@ -55,11 +83,12 @@ def validate_dashboard(services, owner, body):
     if any(selection.active and scope_id not in body.optional_filters
            for scope_id, selection in body.selections.items()):
         raise ValueError("Only exposed optional dashboard filters may be activated")
+    _validate_selections(scopes, body.selections)
     if not body.tiles:
         return
     catalog = model_catalog(services, owner, model)
-    # Saving is independent of runtime slicer values. The real query keeps every
-    # model scope; this validation copy only checks authored fields and filters.
+    # Fields and report filters can be authored before runtime inputs are filled in.
+    # Execution still plans against every model scope.
     definition = model.definition.model_copy(update={"scopes": []})
     planner = QueryPlanner(catalog, definition, model.catalog_fingerprint)
 
@@ -70,6 +99,7 @@ def validate_dashboard(services, owner, body):
         if any(key not in scopes or scopes[key].kind == "required" or scopes[key].requirement == "optional"
                for key in tile.selections):
             raise ValueError("Tile selections may only override required source-conditional model filters")
+        _validate_selections(scopes, tile.selections)
         for fields in (tile.dimensions + tile.measures, tile.detail_fields):
             if fields:
                 planner.plan(ExploreState(root=definition.root, fields=fields,
