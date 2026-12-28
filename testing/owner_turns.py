@@ -306,6 +306,9 @@ def preview(access, profile, session, binding):
     from schemii.common.backends.design import DefinitionEdit
     from schemii.schemii.migrations.working_service import AssistantApproval
 
+    from schemii.common.ai.reviews import inspect_file
+
+    _, readable = inspect_file(access, binding, also=AssistantApproval.operations)
     with (
         access.use_operation(
             ACTOR,
@@ -318,7 +321,7 @@ def preview(access, profile, session, binding):
         target.adapter.session("main") as db,
     ):
         dialect = target.adapter.dialect
-        schema = db.inspect_catalog()
+        schema = readable.schema
         edit = DefinitionEdit(
             kind="table",
             name="parts",
@@ -329,33 +332,34 @@ def preview(access, profile, session, binding):
         assert plan.table == "parts" and plan.rows == 2
 
 
-def exercise_attachment(owners, call, caller, remote, chat):
+def exercise_attachment(owners, call, caller, remote, chat, stage):
     import owner_custody
     import owner_files
 
     nodes = tuple(dict.fromkeys((caller, remote)))
     call(caller, actor)
     owners.call(nodes, owner_custody.setup)
-    try:
-        call(remote, owner_files.publish)
-        stamp, saved = call(remote, owner_custody.start, uuid4())
-        profile, alias = (entry[0] for entry in saved)
-        call(remote, allow, True)
-        old, destination = call(caller, attachment, chat, profile)
-        assert destination == stamp.owner
-        call(remote, allow, False)
-        call(remote, allow, True)
-        call(remote, attachment, chat, profile, old)
-        new, destination = call(caller, attachment, chat, profile)
-        assert destination == stamp.owner
-        call(remote, attachment, chat, profile, new, alias)
+    call(remote, owner_files.publish)
+    stamp, saved = call(remote, owner_custody.start, uuid4())
+    profile, alias = (entry[0] for entry in saved)
+    call(remote, allow, True)
+    old, destination = call(caller, attachment, chat, profile)
+    assert destination == stamp.owner
+    call(remote, allow, False)
+    call(remote, allow, True)
+    call(remote, attachment, chat, profile, old)
+    new, destination = call(caller, attachment, chat, profile)
+    assert destination == stamp.owner
+    call(remote, attachment, chat, profile, new, alias)
+    with stage("routed-rebuild"):
         call(remote, allow, True, True)
         routed, destination = call(caller, attachment, chat, profile, None, None, True)
         assert destination == stamp.owner
         call(remote, attachment, chat, profile, routed, alias, True)
         call(remote, detach)
-    finally:
-        owners.call(nodes, owner_custody.close)
+    # Failed processes are reaped by Owners. A second send to a dead worker
+    # would replace its original redacted failure with a broken pipe.
+    owners.call(nodes, owner_custody.close)
 
 
 def detach(state):
@@ -382,7 +386,7 @@ def exercise_turns(report, stage, owners, members, joined, profile, contract, en
         # Join the unrelated document before potentially killing its owner.
         call(third, finish, held)
     with stage("turn-source"):
-        exercise_attachment(owners, call, first, third, key.chat)
+        exercise_attachment(owners, call, first, third, key.chat, stage)
         report["turn_source"] = {"caller": first, "owner": third, "stale_denied": True}
     with stage("turn-approval"):
         operation = call(second, hold, pending)
