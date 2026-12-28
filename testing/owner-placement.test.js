@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { QueryControl } from '#common/query-control.js';
 import { requestJson } from '#common/http.js';
 import { accountGrantChecks, needsGrantCheck } from '#common/admin-data.js';
 
@@ -34,13 +35,16 @@ test('reserve one whole stream before sending data and never resend after owner 
   const body = { expectedRevision: 2, selections: { orders: { values: { region: 'north' } } } };
   const fetcher = async (url, options) => {
     calls.push([url, options.method, options.body && JSON.parse(options.body)]);
+    if (url.endsWith('/query-controls')) return Response.json({ id: 'ctl_' + '1'.repeat(32) });
     if (url.endsWith('/placements')) return Response.json({ reservation: 'a'.repeat(32) });
     if (url.endsWith('/dispatch')) return Response.json({ error: { code: 'owner_unavailable' } }, {status:503});
     return Response.json({}, { headers: { 'X-Schemii-Placement': '1' } });
   };
   await requestJson('/api/v1/auth/me', { fetcher });
-  await assert.rejects(readResultStream(report, body, () => {}, null, fetcher), /reconnect/);
+  const control = new QueryControl((url, options) => requestJson(url, { ...options, fetcher }));
+  await assert.rejects(readResultStream(report, body, () => {}, null, control, fetcher), /reconnect/);
   assert.deepEqual(calls.slice(1), [
+    ['/api/v1/common/query-controls', 'POST', { path: report, method: 'POST' }],
     ['/api/v1/common/placements', 'POST', { purpose:'dashboard.run',resource:'sales' }],
     [`/api/v1/common/operations/${'a'.repeat(32)}/dispatch`, 'POST',body],
   ]);
@@ -75,7 +79,7 @@ test('reserve one whole stream before sending data and never resend after owner 
 
 test('a retained tile can still request a fresh export after a title-only save', async t => {
   const { DashboardStreams } = await import('../src/schemii/schemer/web/dashboard-streams.js');
-  const tile = { id:'orders', title:'Orders', limit:20 };
+  const tile = { id:'orders.by-day é%', title:'Orders', limit:20 };
   const dashboard = { id:'sales', tiles:[tile], revision:1 };
   const view = { dashboard, body:{expectedRevision:1}, permissions:{edit:true,export:true},
     url:'/api/v1/schemer/dashboards/sales' };
@@ -89,8 +93,16 @@ test('a retained tile can still request a fresh export after a title-only save',
     ? Response.json({error:{code:'owner_unavailable'}},{status:503})
     : Response.json({},{headers:{'X-Schemii-Placement':'1'}}));
   await requestJson('/api/v1/auth/me');
-  await assert.rejects(cache.download(), /reconnect/);
+  const control = new QueryControl(async (_, { body }) => {
+    assert.deepEqual(body, { method:'POST', path:view.url + '/tiles/orders.by-day%20%C3%A9%25/export' });
+    return { id:'ctl_' + '2'.repeat(32) };
+  });
+  await assert.rejects(cache.download(control), /reconnect/);
   assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body),
-    {purpose:'tile.export',resource:'sales',item:'orders'});
+    {purpose:'tile.export',resource:'sales',item:tile.id});
+  streams.view.permissions = { edit:true, export:false };
+  const denied = new QueryControl();
+  await cache.download(denied);
+  assert.equal(denied.booking, undefined);
   streams.stop();
 });

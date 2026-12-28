@@ -1,6 +1,7 @@
 import { requestJson } from "#common/http.js";
 import { matchesCatalog, sourceLabel } from "./model-source.js";
 import { MAX_PLAN_NODES } from "#common/query-plan.js";
+import { queryJson } from "#common/query-control.js";
 import { readExecution } from "#common/query-execution.js";
 import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
 
@@ -95,8 +96,8 @@ export async function executePreview({ model, draft, name }, analyze, options) {
     throw new Error("Save model changes before running. Preview executes the saved server model.");
   }
   const action = analyze === null ? "executions" : "explain";
-  const response = await requestJson(`${modelPath(model.id)}/${action}`, {
-    method: "POST", timeoutMs: TIMEOUT,
+  const response = await queryJson(`${modelPath(model.id)}/${action}`, {
+    method: "POST", signal: options.signal, timeoutMs: TIMEOUT,
     body: { expectedRevision: model.revision, explore: draftExplore(draft), consoleId, ...(analyze === null ? {} : { analyze }) },
   });
   options.onReceipt();
@@ -118,7 +119,7 @@ async function loadDomain({ model, draft, name }, context, signal) {
   const domain = context.domain || context.input?.domain;
   const target = authoring ? "domain-values" : "parameter-values";
   const binding = authoring ? { definition: draftDefinition(context.draft), domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
-  const response = await requestJson(`${modelPath(model.id)}/${target}`, { method: "POST", body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId: newConsoleId() } });
+  const response = await queryJson(`${modelPath(model.id)}/${target}`, { method: "POST", signal, body: { expectedRevision: model.revision, ...binding, search: context.search, consoleId: newConsoleId() } });
   const result = await readExecution(response, { signal });
   if (result.cleanupWarning) throw new Error(result.cleanupWarning);
   const hasLabel = domain?.labelColumn && domain.labelColumn !== domain.column;

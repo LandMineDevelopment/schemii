@@ -367,12 +367,7 @@ export function createSqlConsole({
       downloadArtifact("displayed-result.csv", new Blob([rawResultCsv(tab.page)], { type: "text/csv" }));
       return;
     }
-    const link = element("a", { attrs: {
-      href: api.consoleResultExportUrl(current.id, tab.executionId, tab.summary.id),
-      download: `${tab.label.replace(/[^a-z0-9_-]+/gi, "-") || "result"}.csv`,
-    } });
-    link.click();
-    runner.watchExport(tab);
+    void runner.watchExport(tab, api.consoleResultExportUrl(current.id, tab.executionId, tab.summary.id));
   }
 
   function syncWorkspace(current) {

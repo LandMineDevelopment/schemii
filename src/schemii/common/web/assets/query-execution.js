@@ -1,3 +1,4 @@
+import { queryJson, receiptState, stopText } from "./query-control.js";
 import { requestJson } from "./http.js";
 
 // One outstanding status read per execution. Check short runs promptly, then
@@ -79,12 +80,12 @@ export async function readExecution(response, { maximumRows = 100, timeoutMs = 9
     result = execution.results[0];
     if (!result) throw new Error("No result was returned.");
     const url = `${base}/results/${result.id}`;
-    let page = await requestJson(url, { timeoutMs, signal: controller.signal });
+    let page = await queryJson(url, { timeoutMs, signal: controller.signal });
     const { columns, version } = page;
     const rows = page.rows.slice(0, maximumRows);
     let truncated = page.truncated || page.rows.length > maximumRows;
     while (page.nextCursor && page.rows.length && rows.length < maximumRows) {
-      page = await requestJson(`${url}?cursor=${encodeURIComponent(page.nextCursor)}`, { timeoutMs, signal: controller.signal });
+      page = await queryJson(`${url}?cursor=${encodeURIComponent(page.nextCursor)}`, { timeoutMs, signal: controller.signal });
       if (version !== page.version || columns.length !== page.columns.length
           || columns.some((column, i) => column.name !== page.columns[i].name)) {
         truncated = true;
@@ -99,10 +100,13 @@ export async function readExecution(response, { maximumRows = 100, timeoutMs = 9
     return output;
   } catch (error) {
     cancel();
-    await cancellation;
+    const receipt = await cancellation;
     if (cancellationFailed) throw new Error("The query request stopped, but server cancellation could not be confirmed. Check live queries before running it again.");
     if (timedOut) throw new Error(`Preview exceeded ${(timeoutMs / 60000).toFixed(1)} minutes; cancellation requested. Narrow the query.`);
-    if (signal?.aborted) throw new Error("Query cancelled.");
+    if (signal?.aborted) {
+      const message = error.stopped ? error.message : stopText(receiptState(receipt));
+      throw Object.assign(new Error(message), { stopped: true });
+    }
     throw error;
   } finally {
     finished = true;

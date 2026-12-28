@@ -1,3 +1,4 @@
+import { QueryControl, stopText } from '#common/query-control.js';
 import { resultCount, createResultGrid, updateStreamStatus } from './scroll-results.js';
 import { element } from '#common/dom.js';
 import { createIconButton, downloadContent } from '#common/ui.js';
@@ -72,6 +73,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const chartActions = element('div', { className: 'actions' });
   const detailActions = element('div', { className: 'actions' });
   let currentSelection, exportRequest;
+  const downloads = new Map();
   let detailCache, unsubscribeDrill, mainFrame, detailFrame;
   function scheduleMain() {
     mainFrame ??= requestAnimationFrame(() => { mainFrame = null; renderMain(); });
@@ -86,6 +88,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   }
   function closeDetails() {
     exportRequest?.abort();
+    downloads.get(detailFooter)?.abort();
     unsubscribeDrill?.(); unsubscribeDrill = null;
     cancelAnimationFrame(detailFrame); detailFrame = null;
     hideDrill(detailCache);
@@ -160,12 +163,28 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
       title: 'Runs a fresh query. Results may differ from this preview.' });
     download.disabled = !stream.download;
     download.onclick = async () => {
-      exportRequest?.abort();
-      const controller = exportRequest = new AbortController();
-      download.disabled = true;
-      try { await stream.download?.(controller.signal); }
-      catch (error) { if (!controller.signal.aborted) status.textContent = error.message; }
-      finally { download.disabled = !stream.download || stream.disposed; }
+      if (downloads.has(host)) {
+        download.disabled = true;
+        status.textContent = 'Stopping download…';
+        downloads.get(host).abort();
+        return;
+      }
+      const controller = new AbortController(), control = new QueryControl();
+      downloads.set(host, controller);
+      const label = download.textContent, title = download.title;
+      download.textContent = 'Stop download';
+      download.title = 'Stop this download only';
+      try {
+        const state = await stream.download(control, controller.signal, text => { status.textContent = text; });
+        status.textContent = state === 'completed' && !control.stopping
+          ? 'Transfer finished. Check browser downloads.' : stopText(state);
+      } catch (error) { status.textContent = error.message; }
+      finally {
+        downloads.delete(host);
+        download.textContent = label;
+        download.title = title;
+        download.disabled = !stream.download || stream.disposed;
+      }
     };
     host.append(download);
     const scope = selection ? 'the selection' : 'the full query';
@@ -231,6 +250,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const unsubscribe = cache.subscribe(scheduleMain);
   dialog.onclose = () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    for (const controller of downloads.values()) controller.abort();
     unsubscribe(); cancelAnimationFrame(mainFrame); closeDetails(); dialog.remove();
   };
   document.body.append(dialog); pane('chart'); dialog.showModal(); renderMain(); void cache.loadMore();

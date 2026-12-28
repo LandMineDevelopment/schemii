@@ -3,6 +3,7 @@ import { createDataGrid } from "#common/data-grid.js";
 import { createQueryPlanView, parseQueryPlan } from "#common/query-plan.js";
 import { confirmAction } from "#common/confirmation.js";
 import { formatElapsed } from "#common/elapsed-time.js";
+import { stopText } from "#common/query-control.js";
 import { executePreview } from "./model-api.js";
 
 const $ = id => document.getElementById(id);
@@ -76,7 +77,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools, 
       const result = await executePreview(context, analyze, {
         signal: controller.signal, onActivity: progress, onReceipt: () => clearInterval(timer),
       });
-      if (controller.signal.aborted) throw new Error("Query cancelled.");
+      if (controller.signal.aborted) throw Object.assign(new Error(stopText("completed")), { stopped: true });
       if (analyze === null) showRows(result);
       else {
         const record = { plan: parseQueryPlan(result, result.plan.engine), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
@@ -88,7 +89,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools, 
     } catch (error) {
       comparisonPlan = null;
       showError(error.message);
-      status.textContent = `${controller.signal.aborted && error.message === "Query cancelled." ? "Cancelled" : "Query failed"} · ${formatElapsed(Date.now() - started)}`;
+      status.textContent = `${error.stopped ? error.message : "Query failed"} · ${formatElapsed(Date.now() - started)}`;
       results.replaceChildren(element("p", { className: "empty", text: error.message }));
     } finally {
       clearInterval(timer);
@@ -103,7 +104,7 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools, 
   }
 
   enable(false);
-  stop.onclick = () => { controller?.abort(); status.textContent = "Stopping…"; };
+  stop.onclick = () => { stop.disabled = true; controller?.abort(); status.textContent = "Stopping…"; };
   $("run").onclick = () => void run();
   $("explain").onclick = () => void run(false);
   $("analyze").onclick = async () => {

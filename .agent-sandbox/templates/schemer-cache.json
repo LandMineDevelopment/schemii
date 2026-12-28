@@ -6,6 +6,7 @@
     "src/schemii/common/web/assets/http.js",
     "src/schemii/common/web/assets/login-return.js",
     "src/schemii/common/web/assets/placement.js",
+    "src/schemii/common/web/assets/query-control.js",
     "src/schemii/schemer/web/dashboard-refresh.js",
     "src/schemii/schemer/web/dashboard-state.js",
     "src/schemii/schemer/web/dashboard-streams.js",

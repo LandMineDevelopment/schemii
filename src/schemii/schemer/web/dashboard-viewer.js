@@ -4,6 +4,7 @@ import { createTileGrid } from './tile-grid.js';
 import { lostAccess, retryDelay } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
+import { queryJson } from '#common/query-control.js';
 import { readExecution } from '#common/query-execution.js';
 import { disposeSelects } from '#model/select.js';
 import { renderParameterValues } from '#model/filter-controls.js';
@@ -74,7 +75,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   }
   async function reportRead(url, options) {
     if (Date.now() < retryAt) throw Object.assign(new Error('Reports are busy. Try again shortly.'), { busy: true, held: true });
-    try { return await requestJson(url, options); }
+    const read = /\/(?:domain-values|parameter-values)$/.test(url) ? queryJson : requestJson;
+    try { return await read(url, options); }
     catch (error) {
       if (!options.signal?.aborted && error.status === 503 && error.code === 'report_capacity_exceeded') {
         error.busy = true;
