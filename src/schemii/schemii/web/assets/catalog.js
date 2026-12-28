@@ -1,5 +1,5 @@
 import { element, emptyPanel, normalizedSearch, replace } from "#common/dom.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 import { desiredViewColumnSummary } from "./view-analysis.js";
 import { catalogViews } from "./workspace-state.js";
 import { actionButton, metadataGrid, valueText } from "./catalog-fields.js";

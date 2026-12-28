@@ -1,7 +1,7 @@
 import { element } from "#common/dom.js";
 import { requestJson } from "#common/http.js";
 import { confirmAction } from "#common/confirmation.js";
-import { createIconButton, createIconElement } from "./ui.js";
+import { createIconButton, createIconElement } from "#common/ui.js";
 import { formatElapsed } from "#common/elapsed-time.js";
 
 const isOpen = session => ["intrans", "inerror"].includes(session.transactionStatus) || (session.status === "running" && Boolean(session.transactionStartedAt));

@@ -1,5 +1,5 @@
 import { element, errorPanel, replace } from "#common/dom.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 import { deleteDesignObject } from "./design-objects.js";
 import { allViews } from "./catalog.js";
 

@@ -1,5 +1,5 @@
 import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
-import { createStatePanel } from "./ui.js";
+import { createStatePanel } from "#common/ui.js";
 
 export function routineSignature(contract) {
   return `${contract.name}(${contract.identityArguments})`;

@@ -1,4 +1,4 @@
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 
 export function bindWorkingAssistant({
   attachment, notice, input, panel, open, available, workspaceId, setNotice, signal,

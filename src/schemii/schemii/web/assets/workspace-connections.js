@@ -1,6 +1,6 @@
 import { ApiError, requestJson } from "#common/http.js";
 import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
-import { closeDetailsMenus } from "./ui.js";
+import { closeDetailsMenus } from "#common/ui.js";
 import { connectionCard } from "./connection-card.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { renderDependencyTreeBranch } from "./workspace-impact.js";

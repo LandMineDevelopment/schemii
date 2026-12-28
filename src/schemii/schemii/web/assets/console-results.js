@@ -1,7 +1,7 @@
 import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
 import { createWindowedDataGrid } from "#common/data-grid.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 import { cursorUnavailable } from "./console-paging.js";
 
 export function statePanel(mark, title, message, { error = false } = {}) {

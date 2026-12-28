@@ -1,6 +1,6 @@
 import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
 import { createSearchableSelect } from "#common/searchable-select.js";
-import { closeDetailsMenus, createIconButton, createIconElement } from "./ui.js";
+import { closeDetailsMenus, createIconButton, createIconElement } from "#common/ui.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { sourceLabels } from "./workspace-state.js";
 

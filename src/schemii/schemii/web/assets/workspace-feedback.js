@@ -1,5 +1,5 @@
 import { ApiError } from "#common/http.js";
-import { createDialogFocusController } from "./ui.js";
+import { createDialogFocusController } from "#common/ui.js";
 import { bindUnavailableControls } from "./unavailable.js";
 import { byId } from "./workspace-elements.js";
 

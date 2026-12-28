@@ -1,7 +1,7 @@
 import { element, replace } from "#common/dom.js";
 import { clearDraftErrorOnEdit, draftError } from "./draft-validation.js";
 import { installSortableList, reorderedValues } from "/assets/common/sortable.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 import {
   alignRelationshipColumnTypes, createDesignRelationship,
   relationshipDraftFromColumns, relationshipDraftFromExisting,

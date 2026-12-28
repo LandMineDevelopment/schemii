@@ -1,5 +1,5 @@
 import { element } from "#common/dom.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 
 /** The main console and inspector use this setting for future result pages. */
 export function createResultPreferences(api) {

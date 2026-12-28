@@ -1,5 +1,5 @@
 import { element, replace } from "#common/dom.js";
-import { createIconElement } from "./ui.js";
+import { createIconElement } from "#common/ui.js";
 import { catalogTableId } from "./workspace-state.js";
 
 const objectIcons = new Map([

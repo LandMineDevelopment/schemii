@@ -149,6 +149,24 @@ This is an interaction prototype, not a published semantic engine:
 For a catalog change, open an owned model in a [manual QA lane](../../../testing/README.md),
 refresh its source and preview a known result. Use only `./start.sh` to refresh the app.
 
+## Model modules for Schemer
+
+Schemer imports the following six Schemoo modules through `#model/`. The
+browser resolves this prefix to `/schemoo-assets/` and Node resolves it to
+[the same files](web/) through the repository’s package imports map.
+
+| Module | Use in reports |
+| --- | --- |
+| [model-columns.js](web/model-columns.js) | Resolve fields, labels, calendar and numeric types, and aggregate choices. |
+| [model-state.js](web/model-state.js) | Read the fields exposed by a model. |
+| [filter-controls.js](web/filter-controls.js) | Render report filters and parameter inputs. |
+| [editor-validation.js](web/editor-validation.js) | Show and clear validation feedback. |
+| [select.js](web/select.js) | Create model pickers and dispose of them when the host changes. |
+| [repetition.js](web/repetition.js) | Explain when joins can repeat values. |
+
+Keep model editing, preview sessions and graph ownership in Schemoo.
+Import shared interface controls directly from `#common/ui.js`.
+
 ## Model assistant
 
 The chat toolbar button opens the model assistant. It uses the same sidecar,

@@ -18,7 +18,7 @@ import { createObjectBrowsers } from "./workspace-objects.js";
 import { createChangeTransitionManager } from "#common/change-transition.js";
 import { createTransientCueManager } from "/assets/common/transient-cue.js";
 import { createWorkspacePicker } from "./workspace-picker.js";
-import { DockPane, initializeUi } from "./ui.js";
+import { DockPane, initializeUi } from "#common/ui.js";
 import { takeLinkedSqlDraft, workspaceStorage } from "./workspace-navigation.js";
 import { createRelationPreview } from "./relation-preview.js";
 import { createRelationDataSource } from "./relation-data-source.js";
