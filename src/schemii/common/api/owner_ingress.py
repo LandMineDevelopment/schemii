@@ -34,6 +34,9 @@ _CONTROL = "/_schemii/resolve"
 _ACTION = re.compile(r"/api/v1/common/operations/([a-f0-9]{32})/(reserve|dispatch(?:/upload)?)")
 
 
+Peers = frozenset[str] | Callable[[], Awaitable[frozenset[str]]]
+
+
 class Placement(Protocol):
     def __call__(
         self, cursor: Any, actor: str, operation: UUID, *, locked: bool, session: WriteSession
@@ -45,7 +48,7 @@ class Ingress:
 
     def __init__(
         self,
-        peers: frozenset[str],
+        peers: Peers,
         routes: Routes,
         place: Placement,
         dispatch: Callable[[Request, Dispatch], Awaitable[Response]],
@@ -54,10 +57,17 @@ class Ingress:
     ):
         if not peers or concurrency <= 0:
             raise ValueError("Expected trusted peers and positive routing capacity")
-        self.peers = frozenset(str(ip_address(peer)) for peer in peers)
+        self.peers = peers if callable(peers) else frozenset(str(ip_address(peer)) for peer in peers)
         self.routes, self.place, self.dispatch = routes, place, dispatch
         self.control = anyio.CapacityLimiter(concurrency)
         self.slots = asyncio.BoundedSemaphore(concurrency)
+
+    async def addresses(self) -> frozenset[str]:
+        return await self.peers() if callable(self.peers) else self.peers
+
+    async def verify_peer(self, request: Request) -> None:
+        if not request.client or request.client.host not in await self.addresses():
+            raise ApiProblem(403, "route_denied", "Handoff denied.")
 
     def _route(
         self, session: WriteSession, action: str, key: UUID
@@ -86,9 +96,7 @@ class Ingress:
     async def admit(self, request: Request, action: str, raw_key: str) -> Response:
         headers = request.headers
         if (
-            not request.client
-            or request.client.host not in self.peers
-            or headers.getlist("x-schemii-hop") != [action]
+            headers.getlist("x-schemii-hop") != [action]
             or headers.getlist("x-schemii-owner")
             or (action != "resolve" and headers.getlist("x-schemii-reservation"))
             or request.method != "POST"
@@ -97,6 +105,7 @@ class Ingress:
             or not same_origin(headers)
         ):
             raise ApiProblem(403, "route_denied", "Handoff denied.")
+        await self.verify_peer(request)
         token = request.cookies.get(COOKIE)
         if not token:
             raise SessionEndedError

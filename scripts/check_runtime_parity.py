@@ -109,7 +109,14 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         f"keepalive_timeout {budget['keepalive_timeout']};",
         f"keepalive_requests {budget['keepalive_requests']};",
         "limit_conn_zone $server_port zone=reports:64k;",
-        f"limit_conn reports {reports};",
+        "resolver 127.0.0.11 valid=2s ipv6=off;",
+        "resolver_timeout 2s;",
+        '"~^/api/v1/common/operations/(?<handoff>[a-f0-9]{32})/dispatch(?:/upload)?$" $handoff;',
+        '"~^/api/v1/common/operations/[a-f0-9]{32}/dispatch(?:/upload)?$" dispatch;',
+        'location ~ "^/api/v1/common/operations/[a-f0-9]{32}/dispatch(?:/upload)?$" {',
+        "location ~ /upload$ {",
+        "limit_conn_status 429;",
+        "error_page 429 = @report_busy;",
         'map "https://$http_host" $public_authority {',
         "include /tmp/authorities.conf;",
         'if ($public_authority = "") { return 400; }',
@@ -123,7 +130,6 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         "proxy_hide_header X-Schemii-Owner;",
         "proxy_pass_request_body off;",
         "proxy_pass_request_headers off;",
-        "proxy_pass http://$owner_backend;",
         '"~^[a-f0-9]{32}$" "schemii-route-$owner_route:8000";',
         "proxy_set_header X-Forwarded-Host $public_authority;",
         "proxy_set_header X-Forwarded-Proto $scheme;",
@@ -133,6 +139,12 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         "proxy_request_buffering off;",
     ):
         require(lines.count(directive) == 1, f"ingress directive drift: {directive}")
+    for directive in (
+        f"limit_conn reports {reports};",
+        "client_max_body_size 0;",
+        "proxy_pass http://$owner_backend;",
+    ):
+        require(lines.count(directive) == 2, f"direct and routed ingress drift: {directive}")
 
 
 def check(root: Path = ROOT) -> dict:
