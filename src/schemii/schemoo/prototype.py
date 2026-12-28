@@ -395,15 +395,13 @@ def _path_nodes(
         key=lambda node: model.nodes[node]["label"].casefold(),
     )
     if unreachable:
-        wanted = set(nodes) - {root}
         candidates = []
         for order, candidate in enumerate(model.nodes):
+            if candidate in model.derived:
+                continue
             routes = _traverse_model(model, candidate)
-            if wanted and wanted.issubset(routes):
-                score = sum(
-                    0 if node == candidate else _path_length(routes, node, candidate)
-                    for node in wanted
-                )
+            if nodes.issubset(routes):
+                score = sum(_path_length(routes, node, candidate) for node in nodes)
                 candidates.append((score, order, candidate))
         suggestion = min(candidates, default=None)
         labels = [model.nodes[node]["label"] for node in unreachable]
@@ -415,7 +413,8 @@ def _path_nodes(
         root_label = model.nodes[root]["label"]
         raise ModelValidationError(
             f'Starting object "{root_label}" cannot reach {target}. '
-            "Choose a connected starting object or enable the intended relationships.",
+            + ("Choose a connected starting object or enable the intended relationships."
+               if suggestion else "Connect the sources or remove a disconnected output or filter."),
             **details,
         )
     result = {root}
@@ -607,7 +606,8 @@ def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
     """Plan relation participation, active scopes, and stable aliases."""
     model, root = validated.prepared.model, validated.root
     parents = validated.prepared.paths_from(root)
-    participating = {root, *(model.validate(field) for field in validated.participation_fields)}
+    # _path_nodes adds the starting object. Require it after a switch only if a field or filter uses it.
+    participating = {model.validate(field) for field in validated.participation_fields}
     participating.update(validated.report_condition_nodes)
     participating.update(item["table"] for item in validated.row_filters)
     for selected in validated.selected_scopes:
@@ -630,7 +630,6 @@ def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
         parents,
         root,
         {
-            root,
             *scope_participation.preserved_required_nodes,
             *(field["table"] for field in validated.fields),
             *(item["table"] for item in validated.row_filters),

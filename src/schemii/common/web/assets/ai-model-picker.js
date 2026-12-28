@@ -3,8 +3,8 @@ import { createSearchableSelect } from "./searchable-select.js";
 /** Keep model persistence on the original select; refresh its popup on each opening. */
 export function enhanceModelPicker(select, { refresh, label = select.getAttribute("aria-label") || "AI model" }) {
   const picker = createSearchableSelect({
-    label, displayLabel: true, placeholder: "Choose a model", required: select.required,
-    noResultsText: "No matching models. Clear the search or check provider settings.",
+    label, displayLabel: true, placeholder: "Choose an AI model", required: select.required,
+    noResultsText: "No matching AI models. Clear the search or check provider settings.",
     onOpen: async () => {
       try { await refresh(); }
       catch (error) { throw new Error(`${error.message || "Could not check available models."} Showing the last available model list.`); }
@@ -31,7 +31,7 @@ export function enhanceModelPicker(select, { refresh, label = select.getAttribut
       previous = options;
     }
     if (picker.getValue() !== select.value) picker.setValue(select.value);
-    picker.input.title = picker.input.value || "Choose a model";
+    picker.input.title = picker.input.value || "Choose an AI model";
     if (picker.input.disabled !== select.disabled) picker.setDisabled(select.disabled);
   }
   const observer = new MutationObserver(sync);

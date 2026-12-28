@@ -33,7 +33,7 @@
   width: 100%;
   height: 59px;
   grid-template-columns: 21px minmax(0, 1fr) auto;
-  grid-template-rows: 20px 16px;
+  grid-template-rows: 20px 14px 17px;
   align-items: center;
   align-content: center;
   gap: 2px 9px;
@@ -45,6 +45,12 @@
   cursor: grab;
   touch-action: none;
 }
+.sc-node-header:has(.sc-node-detail[hidden]) { grid-template-rows: 34px 0 17px; }
+.sc-field-key { grid-row: 3; grid-column: 1 / -1; display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+.sc-field-key span:last-child { color: var(--preview-path); }
+.sc-canvas:has(.sc-connection-status:not(:empty)) .sc-field-key { visibility: hidden; }
+.sc-overview .sc-node, .sc-overview .sc-node-header { cursor: zoom-in; }
+.sc-overview .sc-node-fields { pointer-events: none; }
 .sc-node-header:hover { background: var(--panel-3); }
 .sc-node-header:active { cursor: grabbing; }
 .sc-root .sc-node-header, .sc-selected .sc-node-header { background: var(--model-bg); }
@@ -96,11 +102,13 @@
 .sc-edge.sc-disabled .sc-edge-line { stroke-dasharray: 7 5; opacity: .65; }
 .sc-edge.sc-used { color: var(--preview-path); }
 .sc-edge.sc-used circle { fill: currentColor; }
+.sc-miniature .sc-cycle .sc-edge-line { vector-effect: non-scaling-stroke; stroke-width: 1px; }
+.sc-miniature .sc-cycle .sc-edge-label { font-size: 16px; }
 .sc-edge.sc-cycle, .sc-edge.sc-source-changed { color: var(--danger); }
 .sc-edge:is(.sc-selected, :hover, :focus-visible) .sc-edge-line { stroke-width: 4; }
 .sc-edge:focus-visible { outline: none; }
 .sc-edge:focus-visible .sc-edge-line { stroke: var(--accent-bright); stroke-dasharray: 8 3; }
-.sc-edge-label { fill: currentColor; font: 11px var(--font-mono); text-anchor: middle; paint-order: stroke; stroke: var(--canvas); stroke-width: 4px; }
+.sc-edge-label { fill: currentColor; font: 600 14px var(--font-mono); text-anchor: middle; paint-order: stroke; stroke: var(--canvas); stroke-width: 4px; }
 .sc-derived-edge { color: var(--blue); }
 .sc-derived-edge .sc-edge-line { stroke-dasharray: 3 4; }
 .sc-connection-tools { position: absolute; z-index: 4; bottom: 12px; left: 14px; right: 14px; display: flex; pointer-events: none; }

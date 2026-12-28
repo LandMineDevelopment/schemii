@@ -1,5 +1,6 @@
 import { populateScopedReasoningOptions, reasoningForSelection } from "./ai-reasoning.js";
 import { bindAssistantPanel } from "./ai-panel.js";
+import { creationPrompts, loadModelSources } from "./model-creation.js";
 import { assistantDownloadLink } from "./ai-download.js";
 import { requestJson } from "./http.js";
 import { element } from "./dom.js";
@@ -56,7 +57,7 @@ export function createProductAssistant({
   const disclosure = el("p", "", "model-ai-disclosure");
   const messages = element("div", { className: "model-ai-messages", attrs: { role: "log", "aria-label": "Conversation", "aria-live": "polite" } });
   const scroll = element("div", { className: "model-ai-scroll" }, [messages]);
-  const input = element("textarea", { attrs: { rows: 3, placeholder: `Ask about this ${subjectLabel} or describe a change…`, "aria-label": `Message to ${title.toLowerCase()}` } });
+  const input = element("textarea", { attrs: { rows: 3, "aria-label": `Message to ${title.toLowerCase()}` } });
   const send = createIconButton({ icon: "later", label: "Send", className: "primary" });
   send.type = "submit";
   const cancel = button("Stop", () => void act("cancel", { pendingId: chat?.pending?.id }), "stop");
@@ -87,7 +88,7 @@ export function createProductAssistant({
   const retry = button("Refresh", () => void loadCurrentContext());
   const form = element("form", { className: "model-ai-composer" }, [input, element("div", {}, [el("small", "Enter to send · Shift + Enter for a new line"), cancel, send])]);
   const dismiss = createIconButton({ icon: "close", label: "Close assistant" });
-  panel.append(element("header", { className: "model-ai-head" }, [element("div", {}, [el("small", `${productLabel.toUpperCase()} / AI`), el("h2", title)]), status, history, fresh, settingsButton, dismiss]), element("div", { className: "model-ai-context" }, [sourceField, element("label", {}, [el("span", "Model"), modelSelect]), element("label", {}, [el("span", "Reasoning"), reasoningSelect]), permissions, disclosure]), notice, scroll, form);
+  panel.append(element("header", { className: "model-ai-head" }, [element("div", {}, [el("small", `${productLabel.toUpperCase()} / AI`), el("h2", title)]), status, history, fresh, settingsButton, dismiss]), element("div", { className: "model-ai-context" }, [sourceField, element("label", {}, [el("span", "AI model"), modelSelect]), element("label", {}, [el("span", "Reasoning"), reasoningSelect]), permissions, disclosure]), notice, scroll, form);
   document.body.append(panel);
   enhanceModelPicker(modelSelect, { refresh: () => refreshProviders({ refresh: true }) });
   const settingsDialog = dialog("Assistant settings"), historyDialog = dialog("Conversation history");
@@ -111,15 +112,6 @@ export function createProductAssistant({
   function ownsContext(ticket, id) { return generation === ticket && subject() === id; }
   function needsSource() { return allowEmptySubject && !subject(); }
   function sourceReady() { return !needsSource() || Boolean(sourceSelect.value); }
-  async function loadSources(current) {
-    if (!needsSource()) return;
-    const { connections } = await requestJson("/api/v1/connections?product=schemoo");
-    if (!current()) return;
-    const previous = sourceSelect.value;
-    sourceSelect.replaceChildren(element("option", { text: "Choose connection", attrs: { value: "" } }),
-      ...connections.map(item => element("option", { text: `${item.name} · ${item.database}`, attrs: { value: item.id } })));
-    sourceSelect.value = connections.some(item => item.id === previous) ? previous : !draftTarget && connections.length === 1 ? connections[0].id : "";
-  }
   sourceSelect.onchange = controls;
   function populateModels() {
     const selectedProvider = chat?.providerId || settings?.providerId;
@@ -158,6 +150,12 @@ export function createProductAssistant({
     const state = { working: "Working", waiting_approval: "Review batch", failed: "Needs attention" }[chat?.status];
     setAssistantStatus(status, busy ? "Loading" : loadFailed ? "Unavailable" : state || modelProblem()?.status || "Ready");
     sourceField.hidden = !needsSource();
+    const problem = modelProblem();
+    input.disabled = needsSource() && (loadFailed || !!problem);
+    input.placeholder = !needsSource() ? `Ask about this ${subjectLabel} or describe a change…`
+      : loadFailed || problem?.retry ? "Assistant unavailable"
+      : problem ? (available.length ? "Choose an AI model to start" : "Set up an AI provider to start")
+      : "Describe the semantic model you want to create…";
     sourceSelect.disabled = busy || Boolean(chat);
     updateSend();
     send.hidden = running;
@@ -297,7 +295,7 @@ export function createProductAssistant({
     if (chat?.error && !activityRun?.error) content.push(element("section", { className: "model-ai-failure", attrs: { role: "alert" } }, [el("strong", "The assistant could not finish"), el("p", typeof chat.error === "string" ? chat.error : chat.error.message)]));
     if (!content.length) {
       const empty = assistantEmpty({
-        title: emptyTitle, description: emptyDescription, prompts: examplePrompts,
+        ...(needsSource() ? creationPrompts : { title: emptyTitle, description: emptyDescription, prompts: examplePrompts }),
         onPrompt: prompt => { input.value = prompt; draftRevision++; input.focus(); updateSend(); },
         issue: loadFailed ? { title: "Couldn’t load the assistant", description: "Check your connection and try again.", retry: true } : modelProblem(),
         onSettings: showSettings, onRetry: () => loadCurrentContext(),
@@ -483,7 +481,7 @@ export function createProductAssistant({
     // Keep successful setup reads for history recovery after a missing chat.
     const [prefs, status, snapshot, sources] = await Promise.allSettled([
       requestJson(`${api}/settings`), requestJson(aiStatusPath(productLabel.toLowerCase(), id)),
-      readChat(), loadSources(current),
+      readChat(), needsSource() ? loadModelSources(sourceSelect, current, () => draftTarget) : null,
     ].map(pending => readResource(pending, current)));
     if (!current()) return;
     settings = prefs.value; runtime = status.value;

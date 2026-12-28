@@ -5,6 +5,8 @@ import { confirmModelDeletion } from "./model-deletion.js";
 export { confirmModelDeletion } from "./model-deletion.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
+import { offerAssistant } from "#common/model-creation.js";
+import { matchesCatalog, sourceLabel } from "./model-source.js";
 import { modelFromCatalog } from "./model-draft.js";
 
 const API = "/api/v1/schemoo";
@@ -17,8 +19,9 @@ function modelSource({ profile, database, available, actions, namespace }) {
 
 function sourceChoices(connections) {
   const counts = new Map();
-  const choices = connections.map(({ profile, database, namespace }) => {
-    const label = [profile.name, database, namespace || profile.username].join(" · ");
+  const choices = connections.map(connection => {
+    const { profile } = connection;
+    const label = sourceLabel(connection, connection);
     counts.set(label, (counts.get(label) || 0) + 1);
     return [profile.id, label];
   });
@@ -62,7 +65,7 @@ export async function openModelLibrary(onOpen, options = {}) {
     loading.remove();
     const status = element("p", { className: "hint", attrs: { role: "status" } });
     let selection = 0;
-    const choose = async (model, created = false) => {
+    const choose = async (model, created = false, inspected) => {
       if (signal.aborted || !dialog.open) return;
       let ticket = selection;
       try {
@@ -72,7 +75,7 @@ export async function openModelLibrary(onOpen, options = {}) {
         alert.textContent = "";
         status.textContent = `Opening ${model.name}…`;
         const description = connections.find(item => item.profile.id === model.connectionId) ?? null;
-        const opened = await onOpen(model.id, { source: model, created: created ? model : null, signal, description });
+        const opened = await onOpen(model.id, { source: model, created: created ? model : null, inspected, signal, description });
         if (signal.aborted || !dialog.open || ticket !== selection) return;
         if (opened !== false) dialog.close();
         else status.textContent = "";
@@ -93,7 +96,7 @@ export async function openModelLibrary(onOpen, options = {}) {
 
     // A committed write belongs to the library even if another selection
     // wins the open. Retain only its summary for later, fresh opens.
-    function showSaved(model, ticket) {
+    function showSaved(model, ticket, inspected) {
       if (signal.aborted || !dialog.open) return;
       const { definition, layout, explore, ...summary } = model;
       if (!models.length) {
@@ -104,11 +107,12 @@ export async function openModelLibrary(onOpen, options = {}) {
       list.prepend(modelRow(summary));
       if (ticket !== selection) return;
       list.scrollTop = 0;
-      return choose(model, true);
+      return choose(model, true, inspected);
     }
 
     function modelRow(model) {
-      const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${model.database}.${model.namespace} · revision ${model.revision}` })]);
+      const source = connections.find(item => item.profile.id === model.connectionId && item.database === model.database);
+      const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${sourceLabel(source, model)} · revision ${model.revision}` })]);
       const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete danger" });
       remove.title = `Delete model ${model.name}`;
       const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
@@ -170,18 +174,15 @@ export async function openModelLibrary(onOpen, options = {}) {
       return row;
     }
 
-    if (!models.length && onAssistant) {
-      const assistant = element("button", { type: "button", className: "ui-button primary", text: "Create with model assistant" });
-      assistant.onclick = () => { dialog.close(); onAssistant(); };
-      saved.append(element("p", { className: "hint", text: "Describe the model you want and let the assistant create it." }), assistant);
-    }
     if (models.length) {
       for (const model of models) list.append(modelRow(model));
       saved.append(heading, list);
     } else saved.append(heading, element("p", { className: "hint", text: "No saved models yet. Creating a model leaves the source database unchanged." }));
     if (!connections.length) { content.append(element("p", { text: "No sources available for modeling. Add a connection in Schemii or ask for access." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
+    if (!models.length && onAssistant) void offerAssistant(saved, () => { dialog.close(); onAssistant(); }, signal);
     const form = element("form", { className: "model-create-form" });
     const name = element("input", { attrs: { "aria-label": "Model name", maxlength: "128", required: "", placeholder: "Organization model" } });
+    name.oninput = () => name.setCustomValidity("");
     let source, namespace = "", namespaceRequest;
     const namespaceHost = element("div");
     const create = element("button", { type: "submit", className: "ui-button primary", text: "Create model" }); create.disabled = true;
@@ -213,20 +214,26 @@ export async function openModelLibrary(onOpen, options = {}) {
     });
     form.append(element("h3", { text: "Create a model" }), element("label", { className: "stack" }, ["Model name", name]), element("label", { className: "stack" }, ["Connection", connection]), namespaceHost, create);
     form.onsubmit = async event => {
-      event.preventDefault(); if (form.inert || !source || !namespace || !name.value.trim()) return;
+      event.preventDefault();
+      if (form.inert || !source || !namespace) return;
+      if (!name.value.trim()) {
+        name.setCustomValidity("Enter a model name with at least one non-space character.");
+        name.reportValidity();
+        return;
+      }
       const connectionId = source.profile.id;
       const ticket = selection;
       form.inert = true; status.textContent = "Inspecting source and creating model…";
       try {
         const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000, signal });
         if (signal.aborted || !dialog.open || selection !== ticket) return;
-        if (catalog.database !== source.database || catalog.connectionRevision !== source.profile.revision)
+        if (!matchesCatalog(source, catalog))
           throw new Error("This connection changed. Refresh models and choose the source again.");
         if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
         const model = await requestJson(`${API}/models`, { method: "POST", body: modelFromCatalog(name.value.trim(), connectionId, namespace, catalog), timeoutMs: 30000 });
         name.value = "";
         if (ticket === selection) status.textContent = "";
-        await showSaved(model, ticket);
+        await showSaved(model, ticket, catalog);
       } catch (error) { if (ticket === selection) status.textContent = error.message; }
       finally { form.inert = false; }
     };

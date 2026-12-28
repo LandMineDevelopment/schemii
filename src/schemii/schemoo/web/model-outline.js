@@ -112,5 +112,11 @@ export function createModelOutline({ onLocate, onInspect, onToggle }) {
     }
   }
 
-  return { render, renderRelationships, update, updateCounts, inspectNode };
+  function clear() {
+    sources.clear();
+    rows.clear();
+    connections.clear();
+  }
+
+  return { render, renderRelationships, update, updateCounts, inspectNode, clear };
 }

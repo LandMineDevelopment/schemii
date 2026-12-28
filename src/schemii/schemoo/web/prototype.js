@@ -1,3 +1,5 @@
+import { sourceAdditionText } from "./model-source.js";
+import { setModelName, setEditorAvailable, resetEditor, explainTools } from "./model-header.js";
 import { validateLogicalRelationship } from "./logical-relationships.js";
 import { columnPairs, mappingLabel } from "./relationships.js";
 import { requestJson } from "#common/http.js";
@@ -30,14 +32,6 @@ import { createModelAssistant } from "#common/model-assistant.js";
 
 const $ = id => document.getElementById(id), API = "/api/v1/schemoo";
 
-function setModelName(value) {
-  const input = $("model-name");
-  if (input.value !== value) input.value = value;
-  input.title = value;
-  $("model-name-display").textContent = value;
-  if (value) $("model-name-heading").setAttribute("aria-label", value);
-  else $("model-name-heading").removeAttribute("aria-label");
-}
 let catalog, draft, canvas, plan, diagnostics = {}, selected, storageKey, timer, version = 0, busy = false;
 let model, saving = false, dirty = false, conflicted = false, catalogTicket = 0;
 let initialLayout, updateOutputs, validationRequest, opening;
@@ -110,13 +104,6 @@ function sourceIssueNotice(issue) {
     notice.append(accept);
   }
   return notice;
-}
-function sourceAdditionText() {
-  const parts=[];
-  if(sourceAdditions.tables.length)parts.push(`${sourceAdditions.tables.length} new table${sourceAdditions.tables.length===1?"":"s"}`);
-  if(sourceAdditions.columns.length)parts.push(`${sourceAdditions.columns.length} new column${sourceAdditions.columns.length===1?"":"s"}`);
-  if(sourceAdditions.relationships.length)parts.push(`${sourceAdditions.relationships.length} new connection${sourceAdditions.relationships.length===1?"":"s"} (disabled)`);
-  return parts.join(" · ");
 }
 function currentSourceIssues(){return diagnostics.issues || diagnostics.sourceIssues || [];}
 function renderObjectSourceIssues(){
@@ -602,7 +589,7 @@ async function compile(ticket) {
     $("warnings").replaceChildren(...warnings);
   }
   const count = diagnostics.cycleEdges?.length || 0;
-  const additions=sourceAdditionText(),sourceIssues=currentSourceIssues();
+  const additions=sourceAdditionText(sourceAdditions),sourceIssues=currentSourceIssues();
   $("show-explore").classList.toggle("has-warning", !plan);
   $("graph-status").textContent = sourceIssues.length ? `${sourceIssues.length} source change${sourceIssues.length===1?"":"s"} need${sourceIssues.length===1?"s":""} review` : count ? `${count} connections belong to cycles · resolve before running` : additions || (plan ? `${draft.nodes.length} objects · cycle-free model` : "Check Explore for preview requirements");
   $("graph-status").classList.toggle("has-cycles", count > 0 || sourceIssues.length > 0);
@@ -624,22 +611,7 @@ $("relationship-count").parentElement.after(helpButton("cycles"));
 $("root").before(helpHeading("Starting object", "root"));
 $("field-count").parentElement.after(helpButton("fields"));
 document.querySelector("#query-dock .dock-header .tabs").after(helpButton("preview"));
-const tooltips = {
-  example: "Load the acyclic staffing example with organization and time filters. Save afterward to keep this model.",
-  reset: "Replace this editable model with warehouse foreign keys, including cycles. Does not change the database. Save afterward to keep it.",
-  "show-model": "Edit model: starting table and connections.",
-  "show-explore": "Configure preview: independent output fields, measures, column order, parameters, and report filters.",
-  "show-query": "Inspect the generated SQL and the last preview's rows.",
-  "sql-tab": "SQL compiled from the selected fields, model rules, and report filters.",
-  "results-tab": "Rows from your last read-only preview. Changed selections require another run.",
-  run: "Run a read-only preview of up to 100 rows. Required active parameters must have values and the model must be cycle-free.",
-  fit: "Zoom and center to show all model objects.",
-};
-for (const [id, text] of Object.entries(tooltips)) {
-  // Focusing the newly opened pane on touch must not leave a hover tip over it.
-  if (id.endsWith("-tab") && matchMedia("(hover: none)").matches) $(id).setAttribute("aria-description", text);
-  else $(id).dataset.uiTooltip = text;
-}
+explainTools();
 installProductNavigation(document.getElementById("product-navigation"), { activeProduct: "schemoo" });
 const assistantButton = createIconButton({ icon: "assistant", label: "Open model assistant" });
 assistantButton.id = "ai-assistant-button";
@@ -691,11 +663,24 @@ $("close-table-inspector").onclick = () => {
 };
 $("fit").onclick=()=>canvas?.fit(); $("zoom-in").onclick=()=>canvas?.zoomBy(1.2); $("zoom-out").onclick=()=>canvas?.zoomBy(1/1.2);
 
-function replaceDraft(factory) { if (!catalog || busy || saving) return; if (!confirm("Replace the editable model? Save afterward to keep it. The warehouse will not be changed.")) return; try {draft=factory(catalog);columnInspector.reset();ensureAliasConnections(draft,catalog);selected=null;diagnostics={};refreshForms();changed();panel("model");requestAnimationFrame(()=>canvas.fit());}catch(error){showError(error.message);} }
+function replaceDraft(factory) {
+  if (!catalog || busy || saving) return;
+  if (!confirm("Replace the editable model? Save afterward to keep it. The warehouse will not be changed.")) return;
+  try {
+    draft = factory(catalog);
+    columnInspector.reset();
+    ensureAliasConnections(draft, catalog);
+    selected = null; diagnostics = {};
+    refreshForms();
+    changed();
+    panel("model");
+    $("model-pane").scrollTop = 0;
+    $("inspector-title").focus({ preventScroll: true });
+    requestAnimationFrame(() => canvas?.fit());
+  } catch (error) { showError(error.message); }
+}
 $("reset").onclick=()=>replaceDraft(importedDraft); $("example").onclick=()=>replaceDraft(staffingDraft);
-// Set the initial mobile layout before loading, so a user's toolbar choice
-// made during catalog loading is not overwritten when the request completes.
-if (inspectorOverlay.matches) $("inspector").hidden=true;
+resetEditor();
 inspectorOverlay.addEventListener("change", syncCanvasAccess);
 syncInspectorTools();
 function confirmModelOpen() {
@@ -705,7 +690,7 @@ function confirmModelOpen() {
 async function loadModel(id) {
   return confirmModelOpen() && loadConfirmedModel(id);
 }
-async function loadConfirmedModel(id, { source = model, created, signal, description } = {}) {
+async function loadConfirmedModel(id, { source = model, created, inspected, signal, description } = {}) {
   const ticket = ++catalogTicket;
   opening?.abort();
   opening = new AbortController();
@@ -713,12 +698,11 @@ async function loadConfirmedModel(id, { source = model, created, signal, descrip
   const request = signal ? AbortSignal.any([signal, opening.signal]) : opening.signal;
   cancelValidation();
   showError();
-  $("save-model").disabled = $("delete-model").disabled = $("model-name").disabled = true;
-  $("workbench").inert = true;
+  setEditorAvailable(false);
   query.enable(false);
   let nextModel, nextCatalog;
   try {
-    ({ model: nextModel, catalog: nextCatalog } = await fetchModel(id, { source, created, signal: request, description }));
+    ({ model: nextModel, catalog: nextCatalog } = await fetchModel(id, { source, created, inspected, signal: request, description }));
     request.throwIfAborted();
   } catch (error) {
     if (ticket !== catalogTicket) return false;
@@ -726,23 +710,23 @@ async function loadConfirmedModel(id, { source = model, created, signal, descrip
     opening.abort();
     opening = null;
     refreshModelLibraryActions();
-    $("workbench").inert = !model;
-    $("delete-model").disabled = $("model-name").disabled = !model;
+    setEditorAvailable(Boolean(model));
     if (model) changed({ immediate: true });
     else $("graph-status").textContent = "Open models to choose another model.";
     if (cancelled) return false;
     throw error;
   }
   opening = null;
+  if (!model && !inspectorOverlay.matches) panel("model");
   model=nextModel; catalog=nextCatalog; draft=joinModel(model); initialLayout=undefined; selected=null; plan=null; diagnostics={}; conflicted=false;
   sourceAdditions=reconcileSourceCatalog(draft,catalog);
   columnInspector.reset();
   disposeSelects($("table-inspector"));
   $("alias-tools").replaceChildren();
   $("selection-inspector").replaceChildren();
-  $("model-name").disabled=false; setModelName(model.name);
-  $("reload-model").disabled=false; $("delete-model").disabled=false;
-  $("target").textContent=`${catalog.database}.${catalog.namespace}`; $("limitations").textContent=catalog.notice;
+  setModelName(model.name);
+  $("target").textContent = catalog.sourceName;
+  $("limitations").textContent = catalog.notice;
   storageKey=catalog.workspaceId ? `schemoo-prototype-v2:${catalog.workspaceId}` : null;
   let saved; try { saved=storageKey && JSON.parse(localStorage.getItem(storageKey)); } catch { /* Optional prototype import, never silently replace. */ }
   $("import-browser").hidden=!saved?.draft?.nodes?.length;
@@ -761,10 +745,10 @@ async function loadConfirmedModel(id, { source = model, created, signal, descrip
   refreshForms();
   initialLayout = draftLayout(draft);
   changed({ immediate: true });
-  $("workbench").inert = false;
+  setEditorAvailable(true);
   void previewLibrary.load(model.id);
   void assistant.modelChanged();
-  if (model.catalogFingerprint !== catalog.fingerprint && !sourceAdditionText()) showError("The source schema changed. Your model is preserved. Review the labeled source changes before saving. Reload never replaces your model with a fresh import.");
+  if (model.catalogFingerprint !== catalog.fingerprint && !sourceAdditionText(sourceAdditions)) showError("The source schema changed. Your model is preserved. Review the labeled source changes before saving. Reload never replaces your model with a fresh import.");
   return true;
 }
 
@@ -825,19 +809,27 @@ function openLibrary() {
   });
 }
 function clearDeletedModel() {
-  dirty=false; model=null; plan=null; query.reset(); canvas?.destroy(); canvas=null; draft=null; cancelValidation();
+  cancelValidation();
+  canvas.destroy();
+  dirty = conflicted = false;
+  catalog = model = draft = plan = canvas = selected = updateOutputs = null;
+  selectedFilterId = null;
+  inspectorTab = "model";
+  outline.clear();
   columnInspector.reset();
   disposeSelects($("model-shell"));
   void previewLibrary.load(null);
-  $("sql").textContent = "Select fields to build a query.";
-  setModelName(""); $("model-name").disabled=true; $("save-model").disabled=true; $("reload-model").disabled=true; $("delete-model").disabled=true; $("run").disabled=true; $("workbench").inert=true;
-  $("target").textContent="Choose a saved model or create one"; $("draft-status").textContent="Model deleted";
+  resetEditor();
+  query.reset();
+  query.maximize(false);
+  showError();
+  $("open-models").focus();
   const url=new URL(location.href);url.searchParams.delete("model");history.replaceState(null,"",url);
   void assistant.modelChanged();
 }
 $("open-models").onclick=()=>{if(!busy&&!saving)openLibrary();};
 $("close-model-library").onclick=()=>$("model-library").close();
-$("reload-model").onclick=async()=>{try{await loadModel(model.id);}catch(error){showError(error.message);$("workbench").inert=false;}};
+$("reload-model").onclick=async()=>{try{await loadModel(model.id);}catch(error){showError(error.message);}};
 $("delete-model").onclick=async()=>{
   if(!model||busy||saving||previewLibrary.isPending())return;
   if(await confirmModelDeletion(model)) { clearDeletedModel(); await openLibrary(); }
