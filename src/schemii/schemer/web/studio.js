@@ -12,7 +12,7 @@ import { createProductAssistant } from '#common/model-assistant.js';
 import { readExecution } from '#common/query-execution.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
 import { renderParameterValues } from '#model/filter-controls.js';
-import { newTile, dashboardUpdate } from './dashboard-state.js';
+import { newTile, dashboardUpdate, modelRevisionPatch } from './dashboard-state.js';
 import { clearEditorValidation } from '#model/editor-validation.js';
 import { appliedFilterSummary, createSlicerDraft, filterIssues, renderFilterSummary, showFilterIssues } from './filter-summary.js';
 import { openTileEditor } from './tile-editor.js';
@@ -239,19 +239,20 @@ function renderModelUpdate() {
   if (!stale) return;
   $('model-update-message').textContent = `This dashboard uses ${model.name} v${dashboard.modelRevision}; v${model.revision} is available. Updating validates every tile and slicer before saving.`;
   $('review-dashboard-model').href = `/schemoo?model=${encodeURIComponent(model.id)}`;
-  $('update-dashboard-model').textContent = `Update to v${model.revision}`;
+  $('update-dashboard-model').textContent = `Update to v${model.revision}${slicersDirty ? ' and apply filters' : ''}`;
 }
 function renderSlicers() {
   disposeSelects($('slicers'));
   slicerDraft = createSlicerDraft(model, dashboard);
   renderParameterValues($('slicers'), { draft: slicerDraft, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain: loadDomainOptions, onChange: () => {
     slicerEditVersion += 1;
-    const status = $('slicer-status'), pending = 'Filters changed. Apply to update every tile.';
+    const status = $('slicer-status'), pending = modelNeedsUpdate() ? 'Update the model to apply these filters.' : 'Filters changed. Apply to update every tile.';
     if (status.textContent !== pending) { clearEditorValidation($('slicers'), status); status.textContent = pending; }
     if (slicersDirty) return;
     slicersDirty = true; stopRuns(); renderTiles();
     if (retryAt) message('');
     $('apply-slicers').classList.add('primary');
+    renderModelUpdate();
     renderFilterDisclosure();
   } });
   renderAppliedFilters();
@@ -261,7 +262,7 @@ function renderAppliedFilters() {
   const issues = filterIssues(slicerDraft);
   $('slicer-status').textContent = issues.map(issue => issue.message).join(' ');
   if (issues.length) filtersExpanded = true;
-  $('apply-slicers').hidden = !slicerDraft.scopes.length;
+  $('apply-slicers').hidden = !slicerDraft.scopes.length || modelNeedsUpdate();
   renderFilterDisclosure();
 }
 function renderFilterDisclosure() {
@@ -382,27 +383,26 @@ function refreshDashboard() {
   if (dashboard && !saving && checkLeave() && Date.now() >= retryAt) return openDashboard(dashboard.id, true);
 }
 async function updateDashboardModel() {
-  const origin = dashboard;
-  if (!origin || saving) return;
+  const origin = dashboard, source = model, version = slicerEditVersion;
+  if (!origin || saving || !modelNeedsUpdate() || !permissions.edit) return;
+  const selections = structuredClone(slicerDraft.selections);
   setSaving(true); message('Validating this dashboard against the current model…');
   try {
     const context = await reportRead(contextUrl(origin.id), { signal: session.signal });
     if (dashboard !== origin) return;
     if (!context.permissions.edit) { revoke({ status: 403 }); return; }
-    if (context.dashboard.revision !== origin.revision) throw new Error('This dashboard changed. Refresh before updating.');
-    const source = model = context.model;
-    catalog = context.catalog; permissions = context.permissions;
-    if (source.revision !== origin.modelRevision) {
-      await stopRuns();
-      const eligible = new Set(source.definition.scopes.filter(scope => scope.requirement === 'optional').map(scope => scope.id));
-      const optionalFilters = (origin.optionalFilters || []).filter(id => eligible.has(id));
-      const allowedSelections = new Set([...optionalFilters, ...source.definition.scopes.filter(scope => scope.kind === 'required' && scope.requirement !== 'optional').map(scope => scope.id)]);
-      const selections = Object.fromEntries(Object.entries(origin.selections).filter(([id]) => allowedSelections.has(id)));
-      const saved = await requestJson(`${API}/${origin.id}`, { method: 'PUT', body: dashboardUpdate(origin, { modelRevision: source.revision, optionalFilters, selections }) });
-      if (dashboard?.id !== origin.id) return;
-      dashboard = saved; library = library.map(item => item.id === saved.id ? summaryOf(saved) : item);
+    const patch = modelRevisionPatch(origin, source, context, selections);
+    stopRuns();
+    const saved = await persistDashboard(origin, source, patch);
+    if (dashboard !== saved) return;
+    model = context.model; catalog = context.catalog; permissions = context.permissions;
+    slicersDirty = version !== slicerEditVersion;
+    labels.clear(); renderHeading(); renderModelUpdate();
+    if (slicersDirty) {
+      $('apply-slicers').hidden = false; renderFilterDisclosure(); renderTiles();
+      return message('Model updated. Apply your newer filter changes when ready.');
     }
-    slicersDirty = false; labels.clear(); renderLibrary(); renderHeading(); renderModelUpdate(); renderSlicers(); renderTiles();
+    renderSlicers(); renderTiles();
     message('Dashboard updated to the current model.'); await runAll();
   } catch (error) {
     if (dashboard?.id === origin.id) {

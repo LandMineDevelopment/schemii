@@ -35,3 +35,16 @@ test('only active, bound inputs need a value and every integer in a list is chec
   selection.alternativeId = 'fixed';
   assert.deepEqual(filterIssues(draft), []);
 });
+
+test('an explicit model update uses the corrected draft only for the displayed revision', async () => {
+  const { modelRevisionPatch, dashboardUpdate } = await import('../src/schemii/schemer/web/dashboard-state.js');
+  const model = { id: 'orders', revision: 2, definition: { scopes: [first] } };
+  const dashboard = { id: 'orders', revision: 4, modelRevision: 1, selections: { first: { values: { min: 'bad' } } } };
+  const draft = createSlicerDraft(model, dashboard);
+  draft.selections.first.values.min = '556';
+  const patch = context => modelRevisionPatch(dashboard, model, context, draft.selections);
+  const body = dashboardUpdate(dashboard, patch({ dashboard, model }));
+  assert.deepEqual([body.expectedRevision, body.modelRevision, body.selections.first.values.min], [4, 2, '556']);
+  assert.equal(dashboard.selections.first.values.min, 'bad');
+  assert.throws(() => patch({ dashboard, model: { ...model, revision: 3 } }), /Refresh/);
+});
