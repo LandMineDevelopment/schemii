@@ -1,3 +1,5 @@
+import { browserIdentifier, tabName } from "./console-tabs.js";
+import { copyDirection } from "./sql-statements.js";
 import { element } from "#common/dom.js";
 import { ApiError, requestJson } from "#common/http.js";
 import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
@@ -8,6 +10,17 @@ export function sessionSettled(session) {
 
 export function canStartCopy(session) {
   return sessionSettled(session) && session.transactionStatus !== "inerror";
+}
+
+export function copyUploadTab(query, receipt) {
+  return {
+    id: browserIdentifier("rtab"), kind: "copy",
+    label: tabName(query.resultTabs, "COPY upload", null, true),
+    meta: receipt.command || "Uploaded",
+    message: receipt.transactionStatus === "intrans"
+      ? "The upload completed in an open transaction. Review it before committing or rolling back."
+      : "Check the transaction bar for the current session status.",
+  };
 }
 
 async function checked(response) {
@@ -48,26 +61,32 @@ export async function streamCopyDownload(response, writable, { base, signal, onB
 }
 
 /** COPY uses the current raw session and preserves the editor's exact SQL. */
-export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "manual", onStatus = () => {}, onError = () => {}, onActivity = () => {} }) {
+export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "manual", onStatus = () => {}, onError = () => {}, onUpload = () => {}, onActivity = () => {} }) {
   const base = `/api/v1/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(sessionId)}`;
-  const previousFocus = document.activeElement;
+  const direction = copyDirection(sql);
   const dialog = element("dialog", { className: "ui-dialog console-copy-dialog", attrs: { "aria-label": "COPY data" } });
-  dialog.style.maxWidth = "min(46rem, calc(100vw - 2rem))";
   const details = element("pre", { text: sql });
-  details.style.cssText = "white-space:pre-wrap;overflow:auto;max-height:35vh";
   const file = element("input", { type: "file", attrs: { "aria-label": "COPY input file" } });
-  const upload = element("button", { type: "button", className: "ui-button", text: "Upload file · FROM STDIN" });
-  const download = element("button", { type: "button", className: "ui-button", text: "Download · TO STDOUT" });
+  const upload = element("button", { type: "button", className: "ui-button primary", text: "Upload file · FROM STDIN" });
+  const download = element("button", { type: "button", className: "ui-button primary", text: "Download · TO STDOUT" });
+  const fileLabel = element("label", { text: "Input file for COPY FROM STDIN", hidden: direction !== "upload" }, [file]);
+  upload.hidden = direction !== "upload";
+  download.hidden = direction !== "download";
   const stop = element("button", { type: "button", className: "ui-button", text: "Stop", hidden: true });
   const close = element("button", { type: "button", className: "ui-button", text: "Close" });
-  const status = element("p", { attrs: { role: "status", "aria-live": "polite" } });
+  const status = element("p", { attrs: { role: "status", "aria-live": "polite", tabindex: "-1" } });
   const browserLink = element("a", { text: "Open browser download", hidden: true, attrs: { download: "copy-data" } });
   const elapsed = element("span", { attrs: { "aria-label": "COPY elapsed time" } });
   const error = element("p", { attrs: { role: "alert" } });
+  if (!direction) error.textContent = "Select one COPY statement with FROM STDIN or TO STDOUT in the editor.";
+  const missingFile = "Choose a file before uploading.";
+  file.addEventListener("change", () => {
+    if (file.files?.length && error.textContent === missingFile) error.textContent = "";
+  });
   dialog.append(element("header", { className: "ui-dialog__head" }, [element("h2", { text: "COPY data" })]),
     element("div", { className: "ui-dialog__body" }, [
       element("p", { text: "Runs this SQL in your current database session. SQL options determine the file format. Your transaction stays under your control." }),
-      details, element("label", { text: "Input file for COPY FROM STDIN" }, [file]), status, browserLink, elapsed, error,
+      details, fileLabel, status, element("div", { className: "console-copy-progress" }, [browserLink, elapsed]), error,
     ]), element("footer", { className: "ui-dialog__actions" }, [upload, download, stop, close]));
   let busy = false, controller = null, stopping = null, transferred = 0, poll = null, polling = null;
   let canTransfer = true, resolveClosed;
@@ -76,8 +95,10 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
   const timer = createElapsedTimer({ onTick: value => { elapsed.textContent = `${formatElapsed(value)}${transferred ? ` · ${transferred.toLocaleString()} bytes` : ""}`; } });
   function setBusy(value) {
     busy = value;
-    file.disabled = upload.disabled = download.disabled = value || !canTransfer;
+    file.disabled = upload.disabled = value || !canTransfer || upload.hidden;
+    download.disabled = value || !canTransfer || download.hidden;
     close.disabled = value; stop.hidden = !value; stop.disabled = false;
+    (value ? stop : close).focus();
   }
   async function refresh() {
     const state = await requestJson(base);
@@ -86,8 +107,8 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     return state;
   }
   async function perform(kind) {
-    if (busy || !canTransfer) return;
-    if (kind === "upload" && !file.files?.[0]) { error.textContent = "Choose the file to upload first."; file.focus(); return; }
+    if (busy || !canTransfer || kind !== direction) return;
+    if (kind === "upload" && !file.files?.[0]) { error.textContent = missingFile; file.focus(); return; }
     let writable = null, receipt = null;
     // The picker must be invoked during the button's user activation, before HTTP work.
     if (kind === "download" && typeof globalThis.showSaveFilePicker === "function") {
@@ -95,6 +116,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       catch (failure) { if (failure.name !== "AbortError") error.textContent = failure.message; return; }
     }
     direct = Boolean(writable); stopError = null;
+    delete status.dataset.interrupted;
     setBusy(true); transferred = 0; error.textContent = ""; browserLink.hidden = true;
     status.textContent = kind === "upload" ? "Uploading COPY data…" : "Downloading COPY data…";
     controller = new AbortController(); timer.start();
@@ -112,6 +134,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
         receipt = await response.json();
         transferred = file.files[0].size;
         status.textContent = "COPY upload completed.";
+        onUpload(receipt);
       } else if (writable) {
         const response = await fetch(`${base}/copy/download`, {
           method: "POST", headers: { "Content-Type": "application/json", "X-Schemii-Copy-Receipt": "required" }, body: JSON.stringify({ sql, commitMode }),
@@ -128,6 +151,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     } catch (failure) {
       if (writable) await writable.abort().catch(() => {});
       if (controller.signal.aborted && (failure.name === "AbortError" || failure.code === "request_cancelled")) {
+        status.dataset.interrupted = "";
         status.textContent = "COPY transfer interrupted.";
       } else {
         status.textContent = "";
@@ -135,6 +159,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
         onError(failure);
       }
     } finally {
+      if (document.activeElement === stop) status.focus();
       clearInterval(poll); poll = null; timer.stop(); controller = null; browserLink.hidden = true; stop.hidden = true;
       // A progress sample may predate completion. Always finish on a fresh
       // session view before enabling another transfer.
@@ -180,7 +205,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
   stop.onclick = async () => {
     const transfer = controller;
     if (!transfer || stopping) return;
-    stop.disabled = true; status.textContent = "Stopping COPY…";
+    status.textContent = "Stopping COPY…"; status.focus(); stop.disabled = true;
     // Interrupt the local write before the server can end the stream. Keep
     // the server request independent so it can still stop a blocked read.
     if (direct) transfer.abort();
@@ -197,7 +222,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
   upload.onclick = () => perform("upload"); download.onclick = () => perform("download");
   close.onclick = () => dialog.close();
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
-  dialog.addEventListener("close", () => { clearInterval(poll); timer.stop(); dialog.remove(); previousFocus?.focus(); resolveClosed(); });
+  dialog.addEventListener("close", () => { clearInterval(poll); timer.stop(); dialog.remove(); resolveClosed(); });
   document.body.append(dialog); dialog.showModal();
   return closed;
 }

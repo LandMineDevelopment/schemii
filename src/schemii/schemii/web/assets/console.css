@@ -394,3 +394,16 @@
 .console-copy-dialog input[type="file"] { display: block; max-width: 100%; margin-top: 8px; }
 .console-copy-dialog .ui-dialog__actions { flex-wrap: wrap; }
 .console-transactions-dialog .ui-dialog__actions { position: sticky; bottom: 0; background: #10151c; }
+
+.console-transactions-dialog .ui-dialog__actions > div { display: flex; gap: 8px; }
+.console-transactions-dialog .ui-button svg { width: 16px; height: 16px; margin-right: 4px; }
+.console-transactions-dialog [role="alert"]:empty, .console-copy-dialog p:empty { display: none; }
+.console-copy-progress { display: flex; gap: 6px 16px; align-items: baseline; flex-wrap: wrap; margin-top: 12px; }
+.console-copy-dialog :is([role="alert"], [data-interrupted]) {
+  padding: 8px 10px;
+  border-left: 3px solid currentColor;
+  color: var(--danger);
+  background: var(--danger-bg);
+  overflow-wrap: anywhere;
+}
+.console-copy-dialog [data-interrupted] { color: var(--warning); background: rgba(var(--warning-rgb), .08); }
