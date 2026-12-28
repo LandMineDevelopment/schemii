@@ -9,7 +9,7 @@ const date = field('ordered_at'), status = field('status');
 const measures = [{ ...field('id'), aggregate: 'count' }];
 const count = 'count(Orders.id)';
 const distinct = 'count_distinct(Orders.customer_id)';
-const timeAnalysis = { ...date, granularity: 'month', comparison: 'previous_period' };
+const timeAnalysis = { ...date, granularity: 'month', timezone: 'America/Puerto_Rico', comparison: 'previous_period' };
 const tiles = [
   { id: 'monthly', title: 'Monthly', kind: 'line', dimensions: [date], measures, timeAnalysis },
   { id: 'grouped', title: 'By year', kind: 'bar', dimensions: [status, date],
@@ -93,6 +93,7 @@ await offlineReport(response, async page => {
   await viewer.locator('circle[role=button]').last().click();
   await expect(viewer.locator('.drill-body table')).toBeVisible();
   assert.equal(drills[0].dimensions[0].value, '2026-06-01');
+  await expect(viewer.locator('.filter-chips span')).toHaveText('ordered_at · month starting 2026-06-01 (America/Puerto_Rico)');
   await close();
 
   await page.setViewportSize({ width: 390, height: 844 });

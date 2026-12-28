@@ -4,6 +4,14 @@ import { createIconButton, downloadContent } from '#common/ui.js';
 import { renderVisualization } from './visualizations.js';
 import { csvContent } from './report-state.js';
 const startTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
+function selectionLabel({ table, column, value }, time) {
+  if (value === null) return `${column} is NULL`;
+  if (time && table === time.table && column === time.column) {
+    return `${column} · ${time.granularity} starting ${value} (${time.timezone || 'UTC'})`;
+  }
+  return `${column} = ${JSON.stringify(value)}`;
+}
+
 function showStatus(host, tile, data, note = '') {
   const state = data.error ? (data.rows.length ? 'Interrupted · partial result' : 'Query failed')
     : data.limitReached ? 'Preview limit reached' : data.loading ? 'Loading…' : '';
@@ -116,7 +124,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     unsubscribeDrill = detailCache.subscribe(scheduleDetails);
     chips.hidden = !selected.dimensions.length;
     chips.replaceChildren('Filtered to', ...selected.dimensions.map(d =>
-      element('span', { text: d.value === null ? `${d.column} is NULL` : `${d.column} = ${JSON.stringify(d.value)}` })));
+      element('span', { text: selectionLabel(d, tile.timeAnalysis) })));
     detailPane.hidden = false; pane('details'); detailTitle.focus();
     if (detailCache.hasMore) void detailCache.loadMore();
     else renderDetails();
