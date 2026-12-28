@@ -321,7 +321,8 @@ def preview(access, profile, session, binding):
         target.adapter.session("main") as db,
     ):
         dialect = target.adapter.dialect
-        schema = readable.schema
+        schema = db.inspect_catalog()
+        assert schema.fingerprint == readable.schema.fingerprint
         edit = DefinitionEdit(
             kind="table",
             name="parts",
