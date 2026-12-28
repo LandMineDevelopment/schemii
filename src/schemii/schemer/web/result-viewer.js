@@ -4,6 +4,14 @@ import { createIconButton, downloadContent } from '#common/ui.js';
 import { renderVisualization } from './visualizations.js';
 import { csvContent } from './report-state.js';
 const startTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
+function selectionLabel({ table, column, value }, time) {
+  if (value === null) return `${column} is NULL`;
+  if (time && table === time.table && column === time.column) {
+    return `${column} · ${time.granularity} starting ${value} (${time.timezone || 'UTC'})`;
+  }
+  return `${column} = ${JSON.stringify(value)}`;
+}
+
 function showStatus(host, tile, data, note = '') {
   const state = data.error ? (data.rows.length ? 'Interrupted · partial result' : 'Query failed')
     : data.limitReached ? 'Preview limit reached' : data.loading ? 'Loading…' : '';
@@ -50,8 +58,12 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const chartBody = element('div', { className: 'expanded-chart-body', attrs: { role: 'region', 'aria-label': `${tile.title} results` } });
   const detailPane = element('section', { className: 'drill-pane', hidden: true });
   const detailBody = element('div', { className: 'drill-body' });
-  const chartTitle = element('button', { type: 'button', className: 'pane-title', text: tile.title });
-  const detailTitle = element('button', { type: 'button', className: 'pane-title', text: 'Model detail rows' });
+  const chartTitle = element('button', { type: 'button', className: 'pane-title' }, [
+    tile.title, element('span', { text: tile.kind === 'aggregate' ? 'Show report' : 'Show chart' }),
+  ]);
+  const detailTitle = element('button', { type: 'button', className: 'pane-title' }, [
+    'Model detail rows', element('span', { text: 'Show details' }),
+  ]);
   const chartFooter = element('footer', { className: 'viewer-footer' });
   const detailFooter = element('footer', { className: 'viewer-footer' });
   const chips = element('div', { className: 'filter-chips' });
@@ -67,7 +79,11 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   function scheduleDetails() {
     detailFrame ??= requestAnimationFrame(() => { detailFrame = null; renderDetails(); });
   }
-  function pane(which) { dialog.classList.toggle('show-details', which === 'details'); chartTitle.setAttribute('aria-expanded', which === 'chart'); detailTitle.setAttribute('aria-expanded', which === 'details'); }
+  function pane(which) {
+    dialog.classList.toggle('show-details', which === 'details');
+    chartTitle.setAttribute('aria-expanded', which === 'chart');
+    detailTitle.setAttribute('aria-expanded', which === 'details');
+  }
   function closeDetails() {
     exportRequest?.abort();
     unsubscribeDrill?.(); unsubscribeDrill = null;
@@ -106,7 +122,9 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     currentSelection = selected;
     detailCache = createDrillCache(selected, refresh);
     unsubscribeDrill = detailCache.subscribe(scheduleDetails);
-    chips.replaceChildren(...selected.dimensions.map(d => element('span', { text: `${d.column}: ${d.value === null ? 'NULL' : d.value}` })));
+    chips.hidden = !selected.dimensions.length;
+    chips.replaceChildren('Filtered to', ...selected.dimensions.map(d =>
+      element('span', { text: selectionLabel(d, tile.timeAnalysis) })));
     detailPane.hidden = false; pane('details'); detailTitle.focus();
     if (detailCache.hasMore) void detailCache.loadMore();
     else renderDetails();
@@ -114,6 +132,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   function footer(host, stream) {
     host.hidden = !canExport;
     if (!canExport) return;
+    const selection = host === detailFooter;
     const withCsv = !!verifyExport && stream.rows.length > 0;
     if (host.childElementCount && host.dataset.csv === String(withCsv)) return;
     host.dataset.csv = String(withCsv);
@@ -121,7 +140,9 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const status = element('span', { className: 'hint', attrs: { role: 'status' } });
     host.append(status);
     if (withCsv) {
-      const csv = icon('download', 'Export cached rows as CSV', async () => {
+      const csv = element('button', { type: 'button', className: 'ui-button', text: 'Cached CSV',
+        title: selection ? 'Export cached records for this selection as CSV' : 'Export cached rows as CSV' });
+      csv.onclick = async () => {
         exportRequest?.abort();
         const controller = exportRequest = new AbortController();
         csv.disabled = true;
@@ -131,12 +152,16 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
           }
         } catch (error) { status.textContent = error.message; }
         finally { csv.disabled = false; }
-      });
+      };
       host.append(csv);
     }
-    const download = element('button', { type: 'button', className: 'ui-button', text: 'Download full results', attrs: { title: 'Runs the full query against a fresh snapshot. Results may differ from this preview.' } });
+    const download = element('button', { type: 'button', className: 'ui-button',
+      text: selection ? 'Download selected records' : 'Download full results',
+      title: 'Runs a fresh query. Results may differ from this preview.' });
     download.onclick = () => stream.download?.(); download.disabled = !stream.download; host.append(download);
-    host.append(element('small', { className: 'export-snapshot-note', text: 'Full download uses a fresh snapshot.' }));
+    const scope = selection ? 'the selection' : 'the full query';
+    host.append(element('small', { className: 'export-snapshot-note',
+      text: (withCsv ? 'Cached CSV uses the preview. ' : '') + `Download reruns ${scope}.` }));
   }
   function renderMain() {
     if (!dialog.open) return;
@@ -173,10 +198,12 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     showStatus(detailStatus, { kind: 'detail' }, data, warning ? 'Related or repeated rows may differ from the measure count' : '');
     footer(detailFooter, detailCache);
   }
-  if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan) openSql(cache.plan, `${tile.title} · SQL`); }));
+  if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan?.sql) openSql(cache.plan, `${tile.title} · executed SQL`); }));
   chartActions.append( icon('refresh', 'Refresh tile', () => { dialog.close(); onRefresh(); }), icon('close', 'Close expanded tile', () => dialog.close()));
-  if (canViewSql) detailActions.append(icon('sql', 'Show detail SQL', () => { if (detailCache?.plan) openSql(detailCache.plan, 'Detail rows · SQL'); }));
-  detailActions.append( icon('close', 'Close detail rows', () => returnToChart(true)));
+  if (canViewSql) detailActions.append(icon('sql', 'Show detail SQL', () => { if (detailCache?.plan?.sql) openSql(detailCache.plan, 'Detail rows · executed SQL'); }));
+  const closeRows = element('button', { type: 'button', className: 'ui-button', text: 'Close details' });
+  closeRows.onclick = () => returnToChart(true);
+  detailActions.append(closeRows);
   chartPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [chartTitle, chartStatus]), chartActions]), chartBody, chartFooter);
   detailPane.append(element('header', { className: 'expanded-pane-header' }, [element('div', {}, [detailTitle, chips, detailStatus]), detailActions]), detailBody, detailFooter);
   dialog.append(chartPane, detailPane);

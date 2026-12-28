@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { linePath, lineSeries, lineTicks } from '../src/schemii/schemer/web/chart-dimensions.js';
+import { linePath, lineSeries, lineTicks, measureTicks } from '../src/schemii/schemer/web/chart-dimensions.js';
+
+test('count ticks keep whole units on both axes without rounding percentages or continuous measures', () => {
+  const tile = { measures: [{ aggregate: 'count' }, { aggregate: 'count_distinct' }] };
+  assert.deepEqual(measureTicks(tile, 'values', 0, 50), [0, 10, 20, 30, 40, 50]);
+  assert.deepEqual(measureTicks(tile, 'values', 0, 1), [0, 1]);
+  assert.deepEqual(measureTicks(tile, 'values', 0, 5, 2), [0, 5]);
+  assert.deepEqual(measureTicks(tile, 'running', 0, 6, 2), [0, 3, 6]);
+  assert.deepEqual(measureTicks(tile, 'change', -2, 1), [-2, -1, 0, 1]);
+  assert.deepEqual(measureTicks(tile, 'percent', 0, 1), [0, .25, .5, .75, 1]);
+  tile.measures.push({ aggregate: 'avg' });
+  assert.deepEqual(measureTicks(tile, 'values', 0, 5, 2), [0, 2.5, 5]);
+});
 
 const field = { table: 'orders', column: 'ordered_at' };
 const tile = { dimensions: [field], timeAnalysis: { ...field, granularity: 'month' } };

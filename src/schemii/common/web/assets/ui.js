@@ -4,6 +4,10 @@ const ICON_PATHS = Object.freeze({
   schemii: '<rect x="2" y="3" width="7" height="9" rx="1"/><rect x="11" y="8" width="7" height="9" rx="1"/><path d="M2 6h7m2 5h7m-5-3V5H9m-2 7v3h4"/>',
   schemoo: '<path d="m8 5-3 7m7-7 3 7m-8 3h6"/><circle cx="10" cy="4" r="2.5"/><circle cx="4.5" cy="15" r="2.5"/><circle cx="15.5" cy="15" r="2.5"/>',
   schemer: '<rect x="2" y="3" width="16" height="14" rx="1.5"/><path d="M2 7h16M6 14v-2m4 2V9.5m4 4.5v-3"/>',
+  "bar-chart": '<path d="M3 2v15h14M6 5h8M6 9h11M6 13h5"/>',
+  "line-chart": '<path d="M3 2v15h14M6 12l4-5 3 3 4-6"/>',
+  "donut-chart": '<circle cx="10" cy="10" r="7.5"/><circle cx="10" cy="10" r="3.5"/><path d="M10 2.5v4M13.5 10h4"/>',
+  kpi: '<path d="M3 15a8 8 0 1 1 14 0M10 12l4-5M6 15h8"/>',
   account: '<circle cx="10" cy="6" r="3.3"/><path d="M3.5 17c0-3.2 2.6-5 6.5-5s6.5 1.8 6.5 5"/>',
   administration: '<path d="M10 2 3.5 4.5V9q0 5.5 6.5 9 6.5-3.5 6.5-9V4.5Z"/><path d="m7.2 9.5 2 2 3.8-4"/>',
   "sign-out": '<path d="M9 3H3v14h6m-1-7h10m-4-4 4 4-4 4"/>',
@@ -72,15 +76,11 @@ export const ICONS = Object.freeze(Object.fromEntries(
   Object.entries(ICON_PATHS).map(([name, paths]) => [name, `<svg viewBox="0 0 20 20" aria-hidden="true">${paths}</svg>`]),
 ));
 
-function iconMarkup(name) {
+export function createIconElement(name, documentRef = document) {
   const markup = ICONS[name];
   if (!markup) throw new TypeError(`Unknown icon: ${name}`);
-  return markup;
-}
-
-export function createIconElement(name, documentRef = document) {
   const template = documentRef.createElement("template");
-  template.innerHTML = iconMarkup(name);
+  template.innerHTML = markup;
   return template.content.firstElementChild;
 }
 

@@ -142,7 +142,17 @@ export function createResultGrid(result, decorate = () => {}) {
     viewport.style.scrollPaddingTop = viewport.querySelector('thead').offsetHeight + 'px';
     cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
-  viewport.addEventListener('scroll', () => draw(), { passive: true }); viewport.updateResult(result); return viewport;
+  viewport.addEventListener('scroll', () => draw(), { passive: true });
+  viewport.updateResult(result);
+  const hint = element('div', { className: 'grid-overflow', text: 'Scroll sideways to see the full row ↔', hidden: true });
+  const resize = new ResizeObserver(() => {
+    if (!viewport.isConnected) { resize.disconnect(); return; }
+    hint.hidden = viewport.scrollWidth <= viewport.clientWidth;
+  });
+  // Sorting or scrolling the virtual window can resize the table independently.
+  resize.observe(viewport);
+  resize.observe(table);
+  return element('div', { className: 'result-table' }, [hint, viewport]);
 }
 export function updateStreamStatus(host, result, compact = false) {
   const viewport = host.querySelector('.data-grid-viewport') || host;

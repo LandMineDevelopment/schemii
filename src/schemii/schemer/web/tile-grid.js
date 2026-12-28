@@ -6,7 +6,7 @@ import { updateStreamStatus, resultCount } from './scroll-results.js';
 
 const startTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 const kinds = new Map(TILE_TYPES);
-const icons = { bar: 'schemer', line: 'analyze', detail: 'rows', aggregate: 'tables', kpi: 'run', donut: 'views' };
+const icons = { bar: 'bar-chart', line: 'line-chart', detail: 'rows', aggregate: 'tables', kpi: 'kpi', donut: 'donut-chart' };
 
 function tileHeader(entry, actions) {
   const { tile, editable } = entry;
