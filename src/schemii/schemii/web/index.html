@@ -76,7 +76,7 @@
         <div class="workspace-tools">
           <button type="button" class="ui-icon-button" id="previous-tools" data-ui-icon="collapse" aria-controls="tool-rail" aria-label="Scroll tools left" hidden></button>
           <aside class="tool-rail" id="tool-rail" data-workspace="tables" data-ui-tooltip-placement="bottom" aria-label="Tables tools">
-            <button data-label="New table" class="primary" id="create-table-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="tables" title="Create table" aria-label="Create table" disabled></button>
+            <button data-label="New table" class="primary" id="create-table-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="add" title="Create table" aria-label="Create table" disabled></button>
             <button data-label="Relationship" id="create-relationship-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="relationship" title="Create relationship" aria-label="Create relationship" aria-pressed="false" disabled></button>
             <button data-label="Key" id="create-key-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="key" title="Create key" aria-label="Create primary or unique key" aria-pressed="false" disabled></button>
             <button data-label="Index" id="create-index-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="index" title="Create index" aria-label="Create index" aria-pressed="false" disabled></button>
@@ -324,9 +324,9 @@
         <header class="ui-dialog__head"><div><small>PostgreSQL</small><h2 id="connections-title">Connections</h2><p>Connection profiles are saved by this server. Passwords are encrypted and never returned to the browser.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close connections"></button></header>
         <div class="dialog-toolbar"><span id="connections-count">Loading connections</span><button class="ui-icon-button compact" id="reload-connections-button" type="button" data-ui-icon="refresh" aria-label="Reload connections"></button><button class="ui-button compact primary" id="add-connection-button" type="button">New connection</button></div>
         <div class="manager-list" id="connections-list" aria-live="polite"></div>
+        <div id="connections-status" role="status"></div>
       </div>
     </dialog>
-
     <dialog class="ui-dialog editor-dialog" id="connection-editor-dialog" aria-labelledby="connection-editor-title">
       <form class="ui-dialog__shell" id="connection-form">
         <header class="ui-dialog__head"><div><small>PostgreSQL target</small><h2 id="connection-editor-title">Connection</h2><p id="connection-editor-copy">Save a reusable PostgreSQL target on this server.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close connection editor"></button></header>
@@ -373,7 +373,7 @@
           <g fill="var(--accent)" stroke="none"><circle cx="60" cy="34" r="3"/><circle cx="97" cy="52" r="3"/></g>
         </svg>
         <h2>Open a workspace</h2>
-        <p>Pick up a saved design, start with a blank canvas or bring in a PostgreSQL schema.</p>
+        <p>Open a saved design, start from scratch or import a PostgreSQL schema. For managed files, choose File diagrams in Workspaces when available.</p>
         <div class="ui-action-group wrap">
           <button class="ui-button primary" type="button" data-open>Browse workspaces</button>
           <button class="ui-button" type="button" data-connect>Manage connections</button>
@@ -422,7 +422,7 @@
                 <div id="workspace-namespace-picker"><span>Schema</span></div>
               </div>
               <p id="workspace-import-hint"></p>
-              <button class="ui-button" id="workspace-manage-connections" type="button" aria-haspopup="dialog">Manage connections</button>
+              <button class="ui-button primary" id="workspace-manage-connections" type="button" aria-haspopup="dialog">Manage connections</button>
             </fieldset>
             <div id="workspace-form-status" role="status"></div>
             <button class="ui-button primary" id="create-workspace-button" type="submit">Create design</button>

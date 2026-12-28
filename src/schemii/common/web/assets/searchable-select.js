@@ -73,6 +73,7 @@ export function createSearchableSelect({
   label = "Select an option",
   placeholder = "Search options",
   required = false,
+  preserveInvalidInput = false,
   dataset = {},
   noResultsText = "No matching options",
   displayLabel = false,
@@ -131,7 +132,7 @@ export function createSearchableSelect({
 
   const setValidity = () => {
     const exact = matchingInput();
-    input.setCustomValidity(exact ? "" : `Choose ${label.toLocaleLowerCase()} from the list.`);
+    input.setCustomValidity(exact ? "" : `Choose a listed value for ${label}.`);
     return exact;
   };
 
@@ -264,15 +265,13 @@ export function createSearchableSelect({
   };
 
   const onViewportChange = event => { if (event.target !== list) position(); };
-  const onOutsidePointer = event => {
-    if (root.contains(event.target) || list.contains(event.target)) return;
+  function finishInput() {
     const exact = matchingInput();
     if (exact && !exact.disabled && !refreshPromise) commit(exact);
-    else {
-      input.value = displayValue();
-      input.setCustomValidity("");
-      close();
-    }
+    else close({ restore: !preserveInvalidInput });
+  }
+  const onOutsidePointer = event => {
+    if (!root.contains(event.target) && !list.contains(event.target)) finishInput();
   };
 
   function close({ restore = false } = {}) {
@@ -358,9 +357,7 @@ export function createSearchableSelect({
       return;
     }
     event.stopImmediatePropagation();
-    const exact = matchingInput();
-    if (exact && !exact.disabled && !refreshPromise) commit(exact);
-    else close({ restore: true });
+    finishInput();
   });
   input.addEventListener("keydown", event => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -388,9 +385,7 @@ export function createSearchableSelect({
         list.querySelector("[data-retry]")?.focus();
         return;
       }
-      const exact = matchingInput();
-      if (exact && !exact.disabled && !refreshPromise) commit(exact);
-      else close({ restore: true });
+      finishInput();
     }
   });
   input.addEventListener("invalid", () => show());
@@ -401,7 +396,7 @@ export function createSearchableSelect({
     }
   });
   toggle.addEventListener("click", () => {
-    if (open) close({ restore: true });
+    if (open) close({ restore: !preserveInvalidInput });
     else {
       input.focus();
       if (!open) show({ showAll: true });
@@ -414,11 +409,11 @@ export function createSearchableSelect({
     input,
     close,
     reposition: position,
-    getValue: () => committed,
+    getValue: () => preserveInvalidInput && input.value !== displayValue() ? "" : committed,
     setDisabled(disabled) {
       input.disabled = Boolean(disabled);
       toggle.disabled = Boolean(disabled);
-      if (disabled) close({ restore: true });
+      if (disabled) close({ restore: !preserveInvalidInput });
     },
     destroy() {
       if (destroyed) return;
@@ -428,9 +423,11 @@ export function createSearchableSelect({
     },
     setOptions(nextOptions) {
       available = normalizeSearchableSelectOptions(nextOptions);
-      const exact = matchingSearchableSelectOption(available, committed);
+      // For editable drafts revalidate the visible text, even if an old
+      // selection disappeared while the list was being refreshed.
+      const exact = preserveInvalidInput ? matchingInput() : matchingSearchableSelectOption(available, committed);
       committed = exact?.value ?? "";
-      if (!open || !searching) input.value = displayValue();
+      if ((!open || !searching) && (!preserveInvalidInput || exact)) input.value = displayValue();
       setValidity();
       if (!available.length && !onOpen && !searching) close();
       else if (open && !refreshPromise) show({ showAll: !searching, activeValue: filtered[activeIndex]?.value });

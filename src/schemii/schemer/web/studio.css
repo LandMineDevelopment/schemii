@@ -61,6 +61,7 @@ button:disabled { cursor: default; }
   border-left: 3px solid var(--warning); border-radius: var(--radius-sm); overflow-wrap: anywhere;
 }
 #library-notice { font-size: 13px; }
+#library-notice:not(:has(button)) { border-color: var(--accent); color: var(--muted); }
 #library-notice button, #notice :is(button,a) { margin-left: 12px; }
 .model-update strong, .busy-note, .filter-summary-pending, #slicer-status { color: var(--warning); }
 .model-update p { margin-top: 4px; color: var(--muted); }
@@ -289,6 +290,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .dashboard-library { position: static; height: auto; padding: 6px 12px; flex-direction: row; align-items: center; gap: 10px; border: 0; border-bottom: 1px solid var(--line); }
   .dashboard-library > header { gap: 6px; padding: 0; }
   .dashboard-library .model-link { display: none; }
+  .dashboard-library:has(#library-notice:not(:empty)) { flex-wrap: wrap; }
+  #library-notice:not(:empty) { order: 1; flex: 1 0 100%; margin: 0; padding-block: 8px; }
   #dashboard-list { display: flex; gap: 6px; min-width: 0; }
   .dashboard-link { flex: none; align-items: center; width: auto; max-width: 100%; margin: 0; padding: 7px 10px; }
   .dashboard-link > span { min-width: 0; }

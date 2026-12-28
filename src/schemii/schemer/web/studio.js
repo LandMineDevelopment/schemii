@@ -27,6 +27,7 @@ const selectionBody = (source = dashboard) => ({
   selections: permissions.edit ? source.selections : viewerRequestSelections(model.definition.scopes, source.selections),
 });
 function renderAccess() {
+  $('quick-start-button').dataset.quickStartAudience = author && modelAuthor ? 'author' : 'viewer';
   for (const id of ['create-dashboard', 'welcome-create']) $(id).hidden = !author || !modelAuthor;
   for (const id of ['rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'add-tile', 'manage-dashboard-filters', 'update-dashboard-model', 'review-dashboard-model']) $(id).hidden = !permissions.edit;
   document.querySelector('.model-link').hidden = !modelAuthor;
@@ -122,9 +123,9 @@ async function reportRead(url, options) {
     throw error;
   }
 }
-function retryMessage(text, retry, host = $('notice')) {
+function retryMessage(text, retry, host = $('notice'), label = 'Retry') {
   host.textContent = text;
-  const button = element('button', { type: 'button', className: 'ui-button compact report-retry', text: 'Retry' });
+  const button = element('button', { type: 'button', className: 'ui-button compact report-retry', text: label });
   button.disabled = Date.now() < retryAt;
   button.onclick = () => {
     if (button.parentNode !== host || document.hidden || Date.now() < retryAt) return;
@@ -733,18 +734,17 @@ window.addEventListener('beforeunload', event => { if (slicersDirty) { event.pre
 initializeUi(); installProductNavigation($('product-navigation'), { activeProduct: 'schemer' });
 async function readLibrary(selectFirst = false) {
   libraryRequest?.abort();
-  const controller = libraryRequest = new AbortController();
-  const host = $('library-notice');
-  host.replaceChildren();
+  const controller = libraryRequest = new AbortController(), host = $('library-notice');
+  host.textContent = 'Loading dashboards…';
   try {
     const result = await reportRead(API + '?summary=true', { signal: controller.signal });
     if (controller.signal.aborted || session.signal.aborted) return;
+    host.replaceChildren();
     library = result.dashboards.filter(item => item.id !== controller.revokedId);
     renderLibrary();
-    if (selectFirst && !dashboard && !contextRequest && !deferredOpen) {
-      if (library.length) void openDashboard(library[0].id);
-      else $('empty-dashboard').hidden = false;
-    }
+    if (!selectFirst || dashboard || contextRequest || deferredOpen) return result;
+    if (library.length) void openDashboard(library[0].id);
+    else $('empty-dashboard').hidden = false;
     return result;
   } catch (error) {
     if (controller.signal.aborted || session.signal.aborted) return;
@@ -764,7 +764,7 @@ async function initialize() {
   } catch (error) {
     if (session.signal.aborted) return;
     if (lostAccess(error)) revoke(error);
-    else message(error.message);
+    else retryMessage(error.message, () => location.reload(), $('notice'), 'Reload page');
   }
 }
 void initialize();

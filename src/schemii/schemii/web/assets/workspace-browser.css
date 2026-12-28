@@ -61,6 +61,9 @@
 .manager-card strong { overflow-wrap: anywhere; color: var(--text); font: 650 13px var(--font-mono); }
 .manager-card p { margin: 0; overflow: hidden; color: var(--muted); font: 12px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .manager-card small { color: var(--muted); font-size: 12px; }
+#connections-status:not(:empty) { padding: 12px 16px; border-top: 1px solid var(--line); color: var(--green); font-size: var(--ui-type-body); }
+#connections-list > .empty-panel { max-width: none; }
+.connection-result:empty { display: none; }
 .connection-test { margin-top: 2px; padding-top: 6px; border-top: 1px solid #252d38; color: #8ca0b2 !important; white-space: normal !important; }
 .connection-impact-dialog { width: min(700px, calc(100vw - 24px)); }
 .connection-impact-dialog > .ui-dialog__shell { max-height: min(720px, calc(100dvh - 24px)); grid-template-rows: auto minmax(0, 1fr) auto; }
@@ -215,7 +218,7 @@
   .type-filters { order: 3; width: 100%; }
   .type-filters button { flex: 1; }
   .dialog-toolbar button, .manager-actions button { min-height: 40px; }
-  .manager-card { grid-template-columns: 1fr; }
+  .manager-card { grid-template-columns: minmax(0, 1fr); }
   .manager-actions { justify-content: flex-start; }
   .catalog-object summary { grid-template-columns: minmax(0, 1fr) 14px; gap: 4px 8px; }
   .catalog-object summary::after { grid-area: 1 / 2 / 3; }

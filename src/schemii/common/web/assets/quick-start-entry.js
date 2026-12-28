@@ -19,6 +19,17 @@ function createLauncher(product, trigger) {
   dialog.setAttribute("aria-labelledby", "quick-start-title");
   document.body.append(dialog);
   let playback;
+  let assets;
+  let currentGuide;
+  function start() {
+    const [{ createQuickStart }, { guide, viewerGuide }] = assets;
+    const selected = viewerGuide && trigger.dataset.quickStartAudience !== "author" ? viewerGuide : guide;
+    if (currentGuide !== selected) {
+      currentGuide = selected;
+      playback = createQuickStart(dialog, product, selected);
+    }
+    playback.start();
+  }
   let loading = false;
   let attempt = 0;
 
@@ -40,7 +51,6 @@ function createLauncher(product, trigger) {
     const styles = [stylesheet("quick-start"), stylesheet(`quick-start-${product}`)];
     // Browsers remember failed module fetches for the life of the document.
     const suffix = attempt ? `?retry=${attempt}` : "";
-    let assets;
     try {
       assets = await Promise.all([
         import(`./quick-start.js${suffix}`),
@@ -57,9 +67,7 @@ function createLauncher(product, trigger) {
     } finally {
       loading = false;
     }
-    const [{ createQuickStart }, { guide }] = assets;
-    playback = createQuickStart(dialog, product, guide);
-    if (dialog.open) playback.start();
+    if (dialog.open) start();
   }
 
   dialog.addEventListener("close", () => {
@@ -69,9 +77,9 @@ function createLauncher(product, trigger) {
   });
   return () => {
     if (dialog.open) return;
-    if (!playback && !loading) load();
+    if (!assets && !loading) load();
     dialog.showModal();
-    playback?.start();
+    if (assets) start();
   };
 }
 

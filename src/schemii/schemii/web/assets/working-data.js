@@ -3,7 +3,8 @@ import { createIconElement } from "#common/ui.js";
 import { discoverConnections, workingApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { sourceLabels } from "./workspace-state.js";
-import { cellNode, renderSnapshotPage, validInteger } from "./snapshot-results.js";
+import { editableField, readOnlyField, workingRowError } from "./working-fields.js";
+import { renderSnapshotPage, validInteger } from "./snapshot-results.js";
 
 const pageSize = 50;
 const access = copy => !copy.canBrowse ? "Save outcomes only" : copy.allowRowUpdates ? "Edit existing rows" : "Read only";
@@ -37,47 +38,6 @@ function receipts(copy) {
     } catch { /* Ignore damaged entries; never send their contents to the server. */ }
   }
   return pending;
-}
-
-function readOnlyField(column, cell, editing = false) {
-  const label = element("div", {}, [element("strong", { text: column })]);
-  if (editing) label.append(element("small", { text: "Read only" }));
-  return element("div", { className: "working-field" }, [label, cellNode(cell, "div")]);
-}
-
-function editableField(column, original, { kind, nullable }, update) {
-  const text = kind === "text";
-  const input = element(text ? "textarea" : "input", { attrs: {
-    "aria-label": column, autocomplete: "off", autocapitalize: "off", spellcheck: false,
-    placeholder: text ? "Empty text" : "Whole number", rows: text ? 2 : null,
-  } });
-  input.value = original.value ?? "";
-  const initial = input.value; // Textareas normalize line endings. Leave untouched columns out of the patch.
-  const nil = element("input", { type: "checkbox", attrs: { "aria-label": `Set ${column} to NULL` } });
-  nil.checked = input.disabled = original.storageClass === "null";
-  const changed = element("span", { text: "Changed", hidden: true });
-  const label = element("div", { className: "working-label" }, [
-    element("strong", { text: column }), element("small", { text: kind }), changed,
-  ]);
-  if (nullable) label.append(element("label", {}, [nil, "NULL"]));
-  const field = element("div", { className: "working-field" }, [label, input]);
-  const notice = text && original.value?.includes("\r") &&
-    element("p", { text: "Editing this text converts line endings to LF.", hidden: true });
-  if (notice) field.append(notice);
-  function sync() {
-    input.disabled = nil.checked;
-    const dirty = nil.checked ? original.storageClass !== "null" : original.value === null || input.value !== initial;
-    const invalid = !nil.checked && !text && !validInteger(input.value);
-    input.setCustomValidity(invalid ? "Enter a whole number from −9223372036854775808 to 9223372036854775807." : "");
-    const value = nil.checked ? { storageClass: "null", value: null } : { storageClass: kind, value: input.value };
-    field.classList.toggle("changed", dirty);
-    changed.hidden = !dirty;
-    if (notice) notice.hidden = !dirty || nil.checked;
-    update(column, dirty ? value : null);
-  }
-  input.addEventListener("input", sync);
-  nil.addEventListener("change", sync);
-  return field;
 }
 
 export function bindWorkingData({ openDialog, askConfirmation }) {
@@ -262,6 +222,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
   }
 
   function update(column, value) {
+    if (status.dataset.outcome === "validation") message("");
     if (value) changes.set(column, value);
     else changes.delete(column);
     get("count").textContent = changes.size ? `${changes.size} changed` : "";
@@ -291,6 +252,12 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     if (saving || get("content").hidden || !original || !changes.size || fields.disabled || save.disabled || save.hidden) return;
     const invalid = fields.querySelector(":invalid");
     if (invalid) return invalid.reportValidity();
+    const sizeError = workingRowError(original, changes);
+    if (sizeError) {
+      message(sizeError);
+      status.dataset.outcome = "validation";
+      return;
+    }
     let operationId;
     try {
       operationId = crypto.randomUUID();
@@ -338,7 +305,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     if (outcome === "stale" && copy.allowRowUpdates) status.append(action("Reload row", () => leave(() => edit(locator))));
     const receipt = element("code", { text: operationId });
     if (committed) status.append(element("details", {}, [element("summary", { text: "Operation ID" }), receipt]));
-    else status.append("Operation ID", receipt);
+    else status.append(element("span", { text: "Operation ID" }), receipt);
     status.dataset.outcome = outcome;
     if (committed) {
       changes.clear();

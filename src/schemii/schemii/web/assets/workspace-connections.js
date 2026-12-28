@@ -1,6 +1,7 @@
 import { ApiError, requestJson } from "#common/http.js";
 import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
-import { closeDetailsMenus, createIconButton } from "./ui.js";
+import { closeDetailsMenus } from "./ui.js";
+import { connectionCard } from "./connection-card.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { renderDependencyTreeBranch } from "./workspace-impact.js";
 
@@ -26,11 +27,13 @@ export function createConnectionManager({
     connectionDeletionGeneration: 0,
     connectionDeletionLoading: false,
   };
+  const profileControls = new Map();
   const connectionRequests = createLatestRequestController();
   const bindings = new AbortController();
   const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: bindings.signal });
 
   async function loadConnections() {
+    elements.connectionsStatus.textContent = "";
     const request = connectionRequests.begin();
     local.connectionsLoading = true;
     local.connectionsError = null;
@@ -77,7 +80,13 @@ export function createConnectionManager({
     openDialog(elements.connectionsDialog);
   }
 
+  function confirmChange(message) {
+    if (elements.connectionsDialog.open) elements.connectionsStatus.textContent = message;
+    else showToast(message);
+  }
+
   function renderConnections() {
+    profileControls.clear();
     replace(elements.connectionsList);
     if (local.connectionsLoading) {
       elements.connectionsCount.textContent = "Loading connections";
@@ -91,50 +100,16 @@ export function createConnectionManager({
     }
     elements.connectionsCount.textContent = `${state.connections.length} ${state.connections.length === 1 ? "connection" : "connections"}`;
     if (!state.connections.length) {
-      const action = element("button", { className: "ui-button compact", type: "button", text: "Create connection" });
-      action.addEventListener("click", () => openConnectionEditor());
-      elements.connectionsList.append(emptyPanel("PG", "No connections", "The active server returned an empty connection list.", action));
+      elements.connectionsList.append(emptyPanel("PG", "No connections", "Choose New connection to save a PostgreSQL profile."));
       return;
     }
     for (const connection of state.connections) {
-      const managed = connection.ownership === "schemii";
-      const card = element("article", { className: "manager-card" });
-      const copy = element("div");
-      copy.append(
-        element("strong", { text: connection.name }),
-        element("p", { text: `${connection.username}@${connection.host}:${connection.port}/${connection.database}` }),
-        element("small", { text: `${connection.sslMode} · ${managed ? "shared by your organization" : `credential ${connection.credentialStored ? "stored" : "not stored"}`} · revision ${connection.revision}` }),
-      );
-      const testState = local.connectionTests.get(connection.id);
-      if (testState?.loading) copy.append(element("p", { className: "connection-test", text: "Testing this PostgreSQL connection…" }));
-      else if (testState?.result) copy.append(element("p", { className: "connection-test", text: `Connected to ${testState.result.database} · PostgreSQL ${testState.result.serverVersion}` }));
-      else if (testState?.error) copy.append(errorPanel(testState.error));
-      const actions = element("div", { className: "manager-actions ui-action-group end wrap" });
-      const test = createIconButton({
-        icon: "check",
-        label: `Test ${connection.name}`,
-        tooltip: "Test connection",
-        className: "compact",
+      const controls = connectionCard(connection, {
+        onTest: testConnection, onEdit: openConnectionEditor, onDelete: loadConnectionDeletionImpact,
       });
-      test.addEventListener("click", () => testConnection(connection));
-      const edit = createIconButton({
-        icon: "edit",
-        label: `Edit ${connection.name}`,
-        tooltip: "Edit connection",
-        className: "compact",
-      });
-      edit.addEventListener("click", () => openConnectionEditor(connection));
-      const remove = createIconButton({
-        icon: "delete",
-        label: `Delete ${connection.name}`,
-        tooltip: "Delete connection",
-        className: "compact danger",
-      });
-      remove.addEventListener("click", () => confirmDeleteConnection(connection));
-      if (connection.canTest) actions.append(test);
-      if (!managed) actions.append(edit, remove);
-      card.append(copy, actions);
-      elements.connectionsList.append(card);
+      profileControls.set(connection.id, controls);
+      controls.renderTest(local.connectionTests.get(connection.id));
+      elements.connectionsList.append(controls.card);
     }
   }
 
@@ -219,9 +194,17 @@ export function createConnectionManager({
         saved = await api.updateConnection(editorSnapshot.id, body);
       }
       local.connectionTests.delete(saved.id);
-      if (editorGeneration === local.connectionEditorGeneration && elements.connectionEditorDialog.open) elements.connectionEditorDialog.close();
+      const closing = editorGeneration === local.connectionEditorGeneration && elements.connectionEditorDialog.open;
+      if (closing) {
+        elements.connectionEditorDialog.close();
+        if (editing) elements.reloadConnectionsButton.focus();
+      }
       await loadConnections();
-      showToast(editing ? "Connection updated by the active server." : "Connection created by the active server.");
+      if (closing && elements.connectionsDialog.open &&
+          [document.body, elements.reloadConnectionsButton].includes(document.activeElement)) {
+        (profileControls.get(saved.id)?.edit ?? elements.reloadConnectionsButton).focus();
+      }
+      confirmChange(editing ? "Connection updated." : "Connection created.");
     } catch (error) {
       if (editorGeneration === local.connectionEditorGeneration) {
         replace(elements.connectionFormStatus, errorPanel(error));
@@ -252,16 +235,17 @@ export function createConnectionManager({
   }
 
   async function testConnection(connection) {
+    if (local.connectionTests.get(connection.id)?.loading) return;
     const testedRevision = connection.revision;
     local.connectionTests.set(connection.id, { loading: true });
-    renderConnections();
+    profileControls.get(connection.id)?.renderTest(local.connectionTests.get(connection.id));
     try {
       const result = await api.testConnection(connection.id);
       if (connectionById(connection.id)?.revision === testedRevision) local.connectionTests.set(connection.id, { result });
     } catch (error) {
       if (connectionById(connection.id)?.revision === testedRevision) local.connectionTests.set(connection.id, { error });
     }
-    renderConnections();
+    profileControls.get(connection.id)?.renderTest(local.connectionTests.get(connection.id));
   }
 
   function renderConnectionDeletionImpact() {
@@ -359,10 +343,6 @@ export function createConnectionManager({
     }
   }
 
-  function confirmDeleteConnection(connection) {
-    void loadConnectionDeletionImpact(connection);
-  }
-
   async function openConnectionDependency(dependency) {
     if (dependency.kind === "semantic_model") {
       window.location.assign(`/schemoo?model=${encodeURIComponent(dependency.resourceId)}`);
@@ -444,8 +424,11 @@ export function createConnectionManager({
       local.connectionTests.delete(connection.id);
       renderConnections();
       renderWorkspaceConnectionOptions({});
-      if (generation === local.connectionDeletionGeneration) elements.connectionImpactDialog.close();
-      showToast("Connection profile deleted. PostgreSQL was not changed.");
+      if (generation === local.connectionDeletionGeneration) {
+        elements.connectionImpactDialog.close();
+        elements.addConnectionButton.focus();
+      }
+      confirmChange("Connection profile deleted. PostgreSQL was not changed.");
     } catch (error) {
       if (generation === local.connectionDeletionGeneration) local.connectionDeletionError = error;
     } finally {
@@ -456,6 +439,7 @@ export function createConnectionManager({
     }
   }
 
+  listen(elements.connectionsDialog, "close", () => { elements.connectionsStatus.textContent = ""; });
   listen(elements.connectionImpactDialog, "close", () => {
     local.connectionDeletionGeneration += 1;
     local.connectionDeletionTarget = null;
@@ -494,6 +478,7 @@ export function createConnectionManager({
       local.connectionDeletionGeneration++;
       elements.connectionPassword.value = "";
       local.connectionTests.clear();
+      profileControls.clear();
     },
   };
 }
