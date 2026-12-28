@@ -25,7 +25,7 @@ export function openSql(plan, title = 'Executed SQL') {
   const status = element('p', { className: 'hint', attrs: { role: 'status' } });
   const copy = icon('copy', 'Copy SQL', async () => {
     try { await navigator.clipboard.writeText(plan.sql); status.textContent = 'SQL copied.'; }
-    catch { status.textContent = 'Copy was unavailable. Select the SQL below to copy it.'; }
+    catch { status.textContent = 'Copy was unavailable. Select the SQL above to copy it.'; }
   });
   const code = element('pre', { attrs: { tabindex: 0 } }, [element('code', { text: plan.sql })]);
   dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: title }), element('div', { className: 'actions' }, [copy, icon('close', 'Close SQL', () => dialog.close())])]),

@@ -2820,8 +2820,9 @@ function bindEvents() {
     setViewFilterState(button.dataset.viewFilter);
     renderViews();
   }));
-  elements.newSqlDraftButton.addEventListener("click", () => {
-    if (sqlConsole.clearDraft()) {
+  elements.newSqlDraftButton.addEventListener("click", async () => {
+    if (!elements.sqlDraft.value) return showToast("The SQL draft is already empty.");
+    if (await sqlConsole.clearDraft()) {
       changeCues.show([{
         objectId: "sql-draft",
         scope: "sql",
@@ -2829,8 +2830,7 @@ function bindEvents() {
         tone: "blue",
       }]);
       showToast("Unsaved SQL draft cleared.");
-    } else {
-      showToast("The SQL draft is already empty.");
+      elements.sqlDraft.focus();
     }
   });
   elements.newQueryTool.addEventListener("click", sqlConsole.addQuery);

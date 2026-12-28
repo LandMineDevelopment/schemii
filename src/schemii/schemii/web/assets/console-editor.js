@@ -1,3 +1,4 @@
+import { createIconElement } from "./ui.js";
 import { element } from "#common/dom.js";
 
 // A cosmetic layer only. Native text editing, selection, and the statement
@@ -64,5 +65,56 @@ export function createEditorGuide(root, draft, results, onPaneRequest) {
       else high = middle;
     }
     position.textContent = `Ln ${line + 1}, Col ${cursor - lines[line] + 1}`;
+  };
+}
+
+export function consoleProgress(activity) {
+  const done = activity.completedStatementIndexes?.length ?? activity.completedStatements;
+  const rows = activity.fetchedRows;
+  return [
+    Number.isInteger(done) ? `${done} statement${done === 1 ? "" : "s"} completed` : null,
+    rows == null ? null : `${rows} row${rows === 1 ? "" : "s"} ${activity.phase === "exporting" ? "exported" : "fetched"}`,
+  ];
+}
+
+/** Keep focus through Run → Stop → Run only when it was on the departing
+ * control. During submission no execution ID exists to cancel yet. */
+export function createRunControls(run, runAll, stop, hints) {
+  let returnTo = run;
+  function disable(button, disabled, pending) {
+    button.disabled = disabled && !pending;
+    if (disabled && pending) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  }
+  return ({ active, busy, cancelling, check, runDisabled, allDisabled, selection }) => {
+    if (hints) hints.hidden = busy || active || check;
+    const label = check ? "Check session" : selection ? "Run selection" : "Run current statement";
+    const icon = check ? "refresh" : "run";
+    if (run.dataset.uiIcon !== icon && (check || run.dataset.uiIcon === "refresh")) {
+      run.dataset.uiIcon = icon;
+      run.dataset.label = check ? "Check session" : "Run";
+      run.replaceChildren(createIconElement(icon));
+    }
+    const focused = document.activeElement;
+    const fromRun = focused === run || (runAll && focused === runAll);
+    if (active && fromRun) returnTo = focused;
+    if (check) returnTo = run;
+    const next = !active && focused === stop ? returnTo : focused;
+    const waiting = busy && !active;
+    run.hidden = active;
+    run.setAttribute("aria-label", label);
+    run.dataset.uiTooltip = label;
+    disable(run, runDisabled, waiting && next === run);
+    if (runAll) {
+      runAll.hidden = active || check;
+      disable(runAll, allDisabled, waiting && next === runAll);
+    }
+    stop.hidden = !active;
+    disable(stop, cancelling, focused === stop);
+    if (active && fromRun) stop.focus();
+    if (!active && focused === stop) {
+      if (!next.disabled && !next.hidden) next.focus();
+      returnTo = run;
+    }
   };
 }

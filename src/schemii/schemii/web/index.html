@@ -86,11 +86,11 @@
 
             <button data-label="New query" id="new-query-tool" type="button" data-tool-layers="sql" data-ui-icon="new-query" title="New query" aria-label="New query"></button>
             <button id="saved-queries-tool" data-label="History" aria-controls="sql-query-drawer" type="button" data-tool-layers="sql" data-ui-icon="history" title="Saved queries and history" aria-label="Open saved queries and history" aria-expanded="false"></button>
-            <button id="save-query-tool" type="button" data-tool-layers="sql" data-ui-icon="save" title="Save current query" aria-label="Save current query"></button>
+            <button id="save-query-tool" data-label="Save query" type="button" data-tool-layers="sql" data-ui-icon="save" title="Save current query" aria-label="Save current query"></button>
             <button id="write-mode-tool" type="button" data-tool-layers="sql" data-ui-icon="write" title="Use write mode" aria-label="Use write mode" aria-pressed="false" disabled></button>
-            <button data-label="Run" class="primary" id="run-sql-button" aria-keyshortcuts="Control+Enter Meta+Enter" type="button" data-tool-layers="sql" data-ui-icon="run" title="Run current statement" aria-label="Run current statement" disabled></button>
-            <button data-label="Run all" id="run-all-sql-button" aria-keyshortcuts="Control+Shift+Enter Meta+Shift+Enter" type="button" data-tool-layers="sql" data-ui-icon="run-all" title="Run all statements" aria-label="Run all statements" disabled></button>
-            <button class="stop" id="cancel-sql-button" data-label="Stop" type="button" data-tool-layers="sql" data-ui-icon="stop" title="Stop query" aria-label="Stop query" disabled hidden></button>
+            <button data-label="Run" class="primary" id="run-sql-button" data-ui-tooltip-placement="top" aria-keyshortcuts="Control+Enter Meta+Enter" type="button" data-tool-layers="sql" data-ui-icon="run" title="Run current statement" aria-label="Run current statement" disabled></button>
+            <button data-label="Run all" id="run-all-sql-button" data-ui-tooltip-placement="top" aria-keyshortcuts="Control+Shift+Enter Meta+Shift+Enter" type="button" data-tool-layers="sql" data-ui-icon="run-all" title="Run all statements" aria-label="Run all statements" disabled></button>
+            <button class="stop" id="cancel-sql-button" data-ui-tooltip-placement="top" data-label="Stop" type="button" data-tool-layers="sql" data-ui-icon="stop" title="Stop query" aria-label="Stop query" disabled hidden></button>
             <button id="bulk-jobs-tool" data-label="Bulk jobs" type="button" data-tool-layers="sql" data-ui-icon="routines" title="Switch to Write to manage bulk jobs" aria-label="Bulk jobs" disabled></button>
             <span class="rail-divider" data-tool-layers="tables views" data-tool-active aria-hidden="true"></span>
             <button id="undo-design-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="undo" title="Undo design change" aria-label="Undo design change" disabled></button>
@@ -294,7 +294,7 @@
                 <footer>
                   <span id="sql-position"></span>
                   <span id="sql-editor-status">Select text or place the cursor in a statement.</span>
-                  <span class="sql-keys"><kbd>Ctrl ↵</kbd> Run <kbd>Ctrl Shift ↵</kbd> Run all <kbd>F6</kbd> Switch pane</span>
+                  <span class="sql-keys"><span class="sql-run-keys"><kbd>Ctrl ↵</kbd> Run <kbd>Ctrl Shift ↵</kbd> Run all</span> <kbd>F6</kbd> Switch pane</span>
                 </footer>
               </div>
             </section>

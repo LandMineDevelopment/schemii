@@ -101,8 +101,8 @@ export function createTabStrip(root, { result = false, select, close, rename }) 
       entries.get(target)?.button.focus();
     });
     edit.addEventListener("click", () => beginRename(tab, item));
-    remove.addEventListener("click", () => {
-      close(tab);
+    remove.addEventListener("click", async () => {
+      if (await close(tab) === false) return;
       entries.get(tabs.find(entry => entry.id === selectedId))?.button.focus();
     });
     item.append(button, edit);
@@ -149,4 +149,19 @@ export function createTabStrip(root, { result = false, select, close, rename }) 
     }
   }
   return render;
+}
+
+export function failureTab(tabs, { status, errorStatementIndex, errorMessage }, info) {
+  const cancelled = status === "cancelled";
+  const uncertain = status === "uncertain" || status === "partial_committed";
+  const location = Number.isInteger(errorStatementIndex) ? `Statement ${errorStatementIndex + 1}` : "Query";
+  return {
+    id: browserIdentifier("rtab"), kind: "error", info, cancelled,
+    label: tabName(tabs, location, null, true),
+    meta: cancelled ? "Cancelled" : uncertain ? "Review outcome" : status === "not_started" ? "Could not start" : "Failed",
+    mark: uncertain ? "CHECK TRANSACTION" : location.toUpperCase(),
+    title: uncertain ? "Verify the outcome before retrying" : cancelled ? "Execution cancelled"
+      : errorMessage || "The query did not produce a retained result.",
+    message: cancelled || uncertain ? errorMessage || "" : "",
+  };
 }
