@@ -599,6 +599,10 @@ function objectDescriptors(catalog, getViewAnalysis) {
       for (const trigger of table.triggers) objects.push({ designId: trigger.designId, kind: "trigger", name: trigger.name, meta: trigger.definition, target: "table", table: table.name });
     }
   }
+  for (const key of catalog.relationships) objects.push({
+    designId: key.designId, kind: "foreign key", name: key.name, target: "table", table: key.sourceTable,
+    meta: `${key.sourceNamespace}.${key.sourceTable} (${key.sourceColumns.join(", ")}) → ${key.targetNamespace}.${key.targetTable} (${key.targetColumns.join(", ")})`,
+  });
   for (const view of allViews(catalog)) objects.push({
     designId: view.designId,
     kind: view.catalogKind,
@@ -674,13 +678,9 @@ export function renderObjects(container, catalog, query = "", onOpen, {
     const metadata = metadataGrid([["Type", object.kind], ["Identity", object.name], ["Catalog detail", object.meta]]);
     body.append(metadata);
     if (object.target === "table") {
-      const action = element("button", { className: "ui-button compact", type: "button", text: "Show table inspector" });
-      action.addEventListener("click", () => onOpen(object));
-      body.append(action);
+      body.append(actionButton("Show table inspector", () => onOpen(object)));
     } else if (object.target === "view") {
-      const action = element("button", { className: "ui-button compact", type: "button", text: "Open view definition" });
-      action.addEventListener("click", () => onOpen(object));
-      body.append(action);
+      body.append(actionButton("Open view definition", () => onOpen(object)));
       if (catalog.source === "design") {
         let retryAction = null;
         const update = next => {
@@ -701,9 +701,7 @@ export function renderObjects(container, catalog, query = "", onOpen, {
         update(analysisState);
       }
     } else if (object.target === "routine") {
-      const action = element("button", { className: "ui-button compact", type: "button", text: "Open routines browser" });
-      action.addEventListener("click", () => onOpen(object));
-      body.append(action);
+      body.append(actionButton("Open routines browser", () => onOpen(object)));
     } else if (object.target === "trigger") {
       const action = createIconButton({ icon: "edit", label: `Edit ${object.name}`, tooltip: "Edit trigger source", className: "compact" });
       action.addEventListener("click", () => onOpen(object));

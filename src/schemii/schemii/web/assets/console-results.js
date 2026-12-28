@@ -2,16 +2,16 @@ import { createQueryPlanView } from "#common/query-plan.js";
 import { element, replace } from "#common/dom.js";
 import { appendDataGridRows, createDataGrid } from "#common/data-grid.js";
 import { createIconButton } from "./ui.js";
+import { cursorUnavailable } from "./console-paging.js";
 
 export function statePanel(mark, title, message, { error = false } = {}) {
   return element("div", { className: `sql-results-state${error ? " error" : ""}` }, [
-    element("span", { text: mark }), element("strong", { text: title }), element("p", { text: message }),
+    mark ? element("span", { text: mark }) : null, element("strong", { text: title }), element("p", { text: message }),
   ]);
 }
 
 function resultUnavailable(error) {
-  return [404, 410].includes(error.status)
-    || ["console_result_gone", "console_result_replay_required", "console_execution_not_found"].includes(error.code);
+  return cursorUnavailable(error) || [404, 410].includes(error.status) || error.code === "console_execution_not_found";
 }
 
 function progressText({ page, summary, loadingMore }) {
@@ -72,7 +72,8 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     updateDownload();
     if (tab.resultSet.cancellation) {
       const count = tab.page.rows.length;
-      progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · Cancelled. Run again to export.`;
+      const reason = tab.resultSet.cancellation.code === "console_result_released" ? "Stop released the remaining rows" : "Cancelled";
+      progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · ${reason}. Run again to export.`;
     } else if (tab.pagingError) {
       const message = resultUnavailable(tab.pagingError)
         ? "Page expired or unavailable. Run the query again." : "Could not load more rows.";
@@ -104,7 +105,9 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     const { summary, page, pageError } = tab;
     const card = element("article", { className: "sql-result-card", attrs: { "aria-label": `Statement ${summary.statementIndex + 1} · ${summary.command}` } });
     if (tab.resultSet.cancellation && !page) {
-      card.append(statePanel("CANCELLED", "Execution cancelled", "Run again to load results."));
+      const released = tab.resultSet.cancellation.code === "console_result_released";
+      card.append(statePanel(null, released ? "Stop released the results" : "Query cancelled",
+        released ? "The query finished before you stopped it. Run it again to see the rows." : "Run again to load results."));
     } else if (pageError) {
       const message = resultUnavailable(pageError) ? "This result is unavailable. Run the query again." : pageError.message;
       const failure = statePanel("FETCH ERROR", "Could not fetch result page", message, { error: true });

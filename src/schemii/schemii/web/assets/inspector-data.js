@@ -1,7 +1,7 @@
 import { createSqlConsole } from "./sql-console.js";
-import { renderRelationRows, pagedRowsStatus } from "./relation-browser.js";
+import { renderRelationRows, renderRowsStatus } from "./relation-browser.js";
 import { appendDataGridPage, installAutoPageLoader } from "#common/data-grid.js";
-import { createIconElement } from "/assets/common/ui.js";
+import { createIconElement, decorateIconControl } from "/assets/common/ui.js";
 
 /**
  * Owns table-scoped rows/SQL state, request generations, pane transitions and
@@ -55,16 +55,19 @@ export function createInspectorDataController({
     elements.inspectorRowsTitle.textContent = showingResults
       ? "Query results"
       : `${getContext().table?.name || "Table"} rows`;
-    elements.inspectorRowsStatus.textContent = showingResults
-      ? "Read-only result"
-      : pagedRowsStatus(page, {
-        loading: state.inspectorRowsLoading,
-        pagingError: state.inspectorRowsPagingError,
-      });
+    elements.showInspectorRows.querySelector("small").textContent = showingResults ? "Read-only SQL" : "Live snapshot";
+    elements.inspectorRowsStatus.parentElement.hidden = showingResults;
+    if (!showingResults) renderRowsStatus(elements.inspectorRowsStatus, page, {
+      loading: state.inspectorRowsLoading,
+      error: state.inspectorRowsPagingError || state.inspectorRowsError,
+      onRetry: () => loadInspectorRows({ cursor: state.inspectorRowsPagingError ? page.nextCursor : null }),
+    });
     elements.refreshInspectorRows.disabled = state.inspectorRowsLoading;
     elements.openFullRowPreview.disabled = !showingResults && (state.inspectorRowsLoading || !state.inspectorRelation);
-    elements.openFullRowPreview.setAttribute("aria-label", showingResults ? "Return to table rows" : "Open full row preview");
-    elements.openFullRowPreview.dataset.uiTooltip = showingResults ? "Return to table rows" : "Open full row preview";
+    decorateIconControl(elements.openFullRowPreview, {
+      icon: showingResults ? "earlier" : "zoom-in",
+      label: showingResults ? "Return to table rows" : "Open full row preview",
+    });
     elements.refreshInspectorRows.setAttribute("aria-label", showingResults ? "Run query again" : "Refresh table rows");
     elements.refreshInspectorRows.dataset.uiTooltip = showingResults ? "Run query again" : "Refresh table rows";
   }
@@ -280,10 +283,8 @@ export function createInspectorDataController({
       } else state.inspectorRows = page;
     } catch (error) {
       if (generation === state.inspectorRowsGeneration && key === state.inspectorDataKey) {
-        if (paging) {
-          state.inspectorRowsPagingError = error;
-          notifyError(error);
-        } else state.inspectorRowsError = error;
+        if (paging) state.inspectorRowsPagingError = error;
+        else state.inspectorRowsError = error;
       }
     } finally {
       if (generation === state.inspectorRowsGeneration && key === state.inspectorDataKey) {

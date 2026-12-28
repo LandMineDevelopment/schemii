@@ -13,11 +13,11 @@ from .models import (
 
 
 def query_relations(
-    content: SchemiiDesignContent, *, exclude: str | None = None,
+    content: SchemiiDesignContent, *, namespace: str = "desired", exclude: str | None = None,
 ) -> list[dict[str, object]]:
     relations: list[dict[str, object]] = [
         {
-            "namespace": "desired",
+            "namespace": namespace,
             "name": table.name,
             "kind": "table",
             "columns": [
@@ -29,7 +29,7 @@ def query_relations(
     ]
     relations.extend(
         {
-            "namespace": "desired",
+            "namespace": namespace,
             "name": view.name,
             "kind": view.kind,
             "columns": [],
@@ -43,6 +43,7 @@ def query_relations(
 def analyze_design_view(
     content: SchemiiDesignContent,
     request: DesignViewAnalysisRequest,
+    *, namespace: str = "desired",
 ) -> DesignViewAnalysis:
     """Analyze a draft against the current design without persisting derived data."""
 
@@ -50,8 +51,8 @@ def analyze_design_view(
     query = dialect.analyze_definition(
         "query",
         request.definition,
-        namespace="desired",
-        relations=query_relations(content, exclude=request.view_id),
+        namespace=namespace,
+        relations=query_relations(content, namespace=namespace, exclude=request.view_id),
     )
     if not isinstance(query, QueryAnalysis):
         raise TypeError("Expected query analysis")
@@ -63,13 +64,13 @@ def analyze_design_view(
         try:
             references = dialect.referenced_relations(
                 view.definition,
-                current_namespace="desired",
+                current_namespace=namespace,
             )
         except QueryDefinitionError:
             continue
-        if ("desired", request.name) in references:
+        if (namespace, request.name) in references:
             consumers.append({"id": view.id, "name": view.name, "kind": view.kind})
-    if any(source["name"] == request.name for source in analysis["sources"]):
+    if (namespace, request.name) in {(source.namespace, source.name) for source in query.sources}:
         analysis["warnings"] = sorted({*analysis["warnings"], "recursive_reference"})
         analysis["status"] = "partial"
     analysis["consumers"] = consumers

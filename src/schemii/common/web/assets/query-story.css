@@ -92,7 +92,7 @@
 .query-step-direct { grid-column: 1 / -1; margin: 0; padding: 8px; border: 1px dashed #303b47; border-radius: 6px; color: var(--muted); font-size: var(--ui-type-helper); }
 .query-result { border-color: #4e456b; background: #100f18; }
 .query-result-head > span { display: grid; width: 28px; height: 28px; place-items: center; border: 1px solid #51477d; border-radius: 50%; color: #b6a5ed; background: #1c192b; font: 750 var(--ui-type-control) var(--font-mono); }
-.query-result-head > code { color: #a495d6; }
+.query-result-head > code { color: #b6a5ed; white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
 .query-step-outputs { display: grid; min-width: 0; grid-template-columns: 1fr; gap: 5px; padding: 8px; }
 .query-step-output { --query-accent: #8974c3; display: grid; min-width: 0; min-height: 54px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 7px; padding: 7px; overflow: hidden; border: 1px solid #353d49; border-left: 3px solid var(--query-accent); border-radius: 6px; color: #c9d1da; text-align: left; background: #0c1218; }
 button.query-step-output { width: 100%; cursor: pointer; }
@@ -141,10 +141,9 @@ button.query-step-output:hover { background: #131a23; }
 
 /* The map is also shown inside the view editor and split panes. */
 @container query-story (max-width: 680px) {
-  .query-story-head { align-items: flex-start; padding: 11px; }
-  .query-story-actions { flex-direction: column; align-items: flex-end; }
-  .query-story-head .ui-action-group { flex-direction: column; }
-  .query-story-head .ui-action-group .ui-button { min-width: 82px; }
+  .query-story-head { flex-wrap: wrap; gap: 8px; padding: 11px; }
+  .query-story-actions { flex: 1 0 100%; flex-wrap: wrap; }
+  .query-story-head .ui-action-group { margin-left: auto; }
   .query-timeline { padding: 7px; }
   .query-timeline-head { align-items: flex-start; }
   .query-timeline-head > span { padding-top: 2px; }
@@ -171,7 +170,7 @@ button.query-step-output:hover { background: #131a23; }
 }
 
 @container query-story (max-width: 420px) {
-  .query-timeline-head, .query-story-head { flex-wrap: wrap; }
+  .query-timeline-head { flex-wrap: wrap; }
   .query-step-column-select-line { grid-template-columns: minmax(0, 1fr) 14px minmax(0, .8fr); }
   .query-step-column-select-line > .query-step-column-type { grid-column: 1 / -1; justify-self: start; max-width: 100%; }
   .query-step-logic > header { grid-template-columns: minmax(0, 1fr) auto; }

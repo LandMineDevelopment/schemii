@@ -1,8 +1,14 @@
 import { installAutoPageLoader } from "#common/data-grid.js";
 import { parseQueryPlan } from "#common/query-plan.js";
 
-export function isPageCancelled(error) {
-  return error?.code === "postgres_console_cancelled";
+export function cursorUnavailable(error) {
+  return error.code === "console_result_gone" || error.code === "console_result_replay_required";
+}
+
+export function pageErrorPhase(error) {
+  if (error.code === "postgres_console_cancelled") return "cancelled";
+  if (error.code === "console_result_released") return "released";
+  return "failed";
 }
 
 /** A cursor advances once. Keep the page and recovery error with the originating tab. */
@@ -12,12 +18,18 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     return Boolean(!tab?.plan && tab?.page?.nextCursor && !tab.resultSet.cancellation && !tab.pagingError && !tab.loadingMore && available() && results.clientHeight > 0);
   }
 
-  function pageFailed(tab, error) {
-    if (isPageCancelled(error)) {
+  async function pageFailed(tab, error) {
+    // A late Stop can release a completed read. Keep available pages and only
+    // attribute a missing cursor to Stop after this execution's acknowledgement.
+    if (cursorUnavailable(error) && await tab.info?.stopped) {
+      error = { code: "console_result_released", message: "The query finished before Stop released its results." };
+    }
+    if (pageErrorPhase(error) !== "failed") {
       tab.resultSet.cancellation = error;
       const visible = activeTab();
       if (visible !== tab && visible?.resultSet === tab.resultSet) display(visible);
     } else if (isCurrent(tab) && activeTab() === tab) onError(error);
+    return error;
   }
 
   async function first(tab) {
@@ -42,8 +54,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
         tab.meta = tab.explainRequest.analyze ? "Measured execution plan" : "Estimated execution plan";
       }
     } catch (error) {
-      tab.pageError = error;
-      pageFailed(tab, error);
+      tab.pageError = await pageFailed(tab, error);
     } finally {
       tab.loadingFirst = false;
     }
@@ -67,8 +78,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
       tab.page = { ...next, columns: next.columns?.length ? next.columns : page.columns, rows: page.rows };
       if (wasEmpty && page.rows.length && activeTab() === tab) display(tab);
     } catch (error) {
-      tab.pagingError = error;
-      pageFailed(tab, error);
+      tab.pagingError = await pageFailed(tab, error);
     } finally {
       tab.loadingMore = false;
       if (isCurrent(tab) && activeTab() === tab) {
