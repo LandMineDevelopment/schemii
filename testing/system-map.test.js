@@ -5,6 +5,12 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium, expect } from "@playwright/test";
 
+import { buildSystemMapModel } from "../src/schemii/schemii/web/assets/system-graph.js";
+import { entriesForLens } from "../src/schemii/schemii/web/assets/system-entries.js";
+import { buildSelectedJourneyOverview } from "../src/schemii/schemii/web/assets/journey-overview.js";
+import { buildJourneyStageSteps } from "../src/schemii/schemii/web/assets/journey-steps.js";
+import { filterSteps } from "../src/schemii/schemii/web/assets/journey-flow.js";
+
 const statusPath = "/api/v1/auth/status";
 const dashboardPath = "/api/v1/schemer/dashboards/{dashboard_id}/context";
 const source = [
@@ -61,6 +67,30 @@ function fixture() {
   const index = { schemaVersion: 1, generation: "application-startup", snapshotId: "a".repeat(64), documents };
   return { index, journey };
 }
+
+test("an internal match keeps its ancestors and skips the absent database stage", () => {
+  const { index: { documents }, journey } = fixture();
+  const { system, routes, database, openapi } = documents;
+  const [root] = journey.nodes;
+  const parent = { key: `${root.key}>0.010:validate`, objectId: "validate", parentKey: root.key, stage: "internals" };
+  const child = { key: `${parent.key}>0.010.001:lookup`, objectId: "lookup", parentKey: parent.key, stage: "internals" };
+  journey.nodes.push(parent, child);
+  system.routes[0].journey = journey;
+  system.objects.push({ id: "validate", name: "validate" }, { id: "lookup", name: "lookup" });
+  system.callables[0].calls.push({ sequence: 10, objectId: "validate" });
+  system.callables.push({ objectId: "validate", calls: [{ sequence: 1, objectId: "lookup" }], truncated: { calls: true } });
+
+  const model = buildSystemMapModel(system, routes, database, openapi);
+  const [entry] = entriesForLens(model, "e2e");
+  const overview = buildSelectedJourneyOverview(model, entry, "e2e");
+  assert.equal(overview.flow.truncated, true);
+  assert.deepEqual(buildJourneyStageSteps(model, entry, overview, "database"), []);
+  const steps = buildJourneyStageSteps(model, entry, overview, "internals");
+  const { visible, matches } = filterSteps(steps, "lookup");
+  assert.deepEqual(visible.map(step => step.key), [parent.key, child.key]);
+  assert.deepEqual([...matches], [steps[1]]);
+  assert.equal(visible.at(-1).nextStage, "response");
+});
 
 test("browse the map, inspect a single snapshot and recover from unavailable or stale reads", async t => {
   const browser = await chromium.launch();

@@ -2,7 +2,8 @@ import { element } from "#common/dom.js";
 import { requestJson } from "#common/http.js";
 import { renderStatePanel, setControlLoading } from "#common/ui.js";
 import { normalizeInspectedObject } from "./inspection-map.js";
-import { buildSystemMapModel, entriesForLens, normalizeJourney } from "./system-graph.js";
+import { buildSystemMapModel, normalizeJourney } from "./system-graph.js";
+import { entriesForLens } from "./system-entries.js";
 
 const indexPath = "/_developer/map";
 

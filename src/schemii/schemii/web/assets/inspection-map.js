@@ -127,3 +127,16 @@ export function inspectionRoutes(document) {
   }
   return { available: true, routes, objects };
 }
+
+export const JOURNEY_STAGE_IDS = Object.freeze(["api", "internals", "database", "response"]);
+
+export function humanizeIdentifier(value) {
+  return text(value, "Source step")
+    .replace(/^_+/, "")
+    .replaceAll("_", " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^./, character => character.toUpperCase());
+}

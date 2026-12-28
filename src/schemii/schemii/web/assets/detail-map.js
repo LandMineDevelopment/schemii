@@ -2,7 +2,7 @@ import { element } from "#common/dom.js";
 import { contractJsonShape } from "./api-map.js";
 import { array, text } from "./inspection-map.js";
 import { codeBlock, pythonSourceExcerpt } from "./source-inspection.js";
-import { signatureFlow, uniqueObjects } from "./system-graph.js";
+import { signatureFlow, uniqueObjects } from "./journey-evidence.js";
 
 function tooltipOverflow(node, value) {
   if (!value) return node;

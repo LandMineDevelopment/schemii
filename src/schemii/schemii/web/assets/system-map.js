@@ -8,10 +8,10 @@ import {
 import { renderDataFlow } from "./detail-map.js";
 import { sourceLocation } from "./inspection-map.js";
 import { codeBlock, sourceDefinitionContent } from "./source-inspection.js";
-import {
-  buildEntryCatalog, buildJourneyStageSteps, buildSelectedJourneyOverview,
-  buildVisibleFlow, filterSteps, mapLocation, routeFeatureGroups, sourceNarrativeStep,
-} from "./system-graph.js";
+import { buildEntryCatalog, mapLocation, routeFeatureGroups } from "./system-entries.js";
+import { buildVisibleFlow, filterSteps } from "./journey-flow.js";
+import { buildSelectedJourneyOverview } from "./journey-overview.js";
+import { buildJourneyStageSteps, sourceNarrativeStep } from "./journey-steps.js";
 
 const byId = id => document.getElementById(id);
 const dialog = byId("entry-dialog");
