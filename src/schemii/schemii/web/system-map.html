@@ -18,8 +18,8 @@
           <span class="ui-brand-copy"><strong>Schemii</strong><small>System map</small></span>
         </a>
         <nav class="lenses ui-segmented" aria-label="Browse" id="lenses"></nav>
+        <output id="inspection-status" aria-live="polite">Loading snapshot…</output>
         <nav class="system-actions" aria-label="System map actions">
-          <output id="inspection-status" aria-live="polite">Loading snapshot…</output>
           <button class="ui-icon-button" id="refresh-system" type="button" data-ui-icon="refresh" aria-label="Refresh system map"></button>
           <details class="ui-menu">
             <summary class="ui-icon-button" data-ui-icon="more" aria-label="System map resources"></summary>
@@ -28,8 +28,8 @@
               <a href="/docs">Swagger</a>
               <a href="/redoc">ReDoc</a>
               <a href="/openapi.json">OpenAPI JSON</a>
-              <a href="/_developer/inspection">Unified inspection JSON</a>
-              <a href="/_developer/system">System inspection JSON</a>
+              <a href="/_developer/inspection" download="schemii-inspection.json" data-ui-icon-leading="download">Download unified inspection JSON</a>
+              <a href="/_developer/system" download="schemii-system.json" data-ui-icon-leading="download">Download system inspection JSON</a>
               <a href="/_developer/routes">Route inspection JSON</a>
               <a href="/_developer/database">Database inspection JSON</a>
             </div>
@@ -37,29 +37,30 @@
           <div id="product-navigation"></div>
         </nav>
       </header>
-      <section class="browse-bar" aria-label="Flow controls">
-        <select id="browse-select" aria-label="Browse" disabled>
-          <option value="e2e">Request journeys</option>
-          <option value="api">API routes</option>
-          <option value="internals">Internal components</option>
-          <option value="database">Database operations</option>
-        </select>
-        <button class="ui-button" id="entry-picker-trigger" type="button" aria-haspopup="dialog" aria-controls="entry-dialog" disabled>
-          <span id="entry-picker-value">Find entry</span>
-        </button>
-      </section>
       <main id="system-workspace">
         <a class="skip-entries ui-button" href="#flow-title">Skip to selected entry</a>
-        <aside class="entry-rail" aria-label="Available entry points">
+        <section class="browse-bar" aria-label="Flow controls">
           <header class="rail-title">
             <h2 id="rail-title">Entries</h2>
             <output id="entry-count" aria-live="polite"></output>
           </header>
+          <select id="browse-select" aria-label="Browse" disabled>
+            <option value="e2e">Request journeys</option>
+            <option value="api">API routes</option>
+            <option value="internals">Internal components</option>
+            <option value="database">Database operations</option>
+          </select>
+          <button class="ui-button" id="entry-picker-trigger" type="button" data-ui-icon-leading="fit" title="Open the entry picker" aria-haspopup="dialog" aria-controls="entry-dialog" disabled>
+            <span id="entry-picker-value">Find entry</span>
+          </button>
+        </section>
+        <aside class="entry-rail" aria-label="Available entry points">
           <label class="entry-search ui-search">
             <span class="sr-only">Search entries</span>
             <input id="rail-entry-search" type="search" autocomplete="off" placeholder="Search entries" disabled />
           </label>
           <div id="entry-browser">
+            <p id="inventory-note" hidden></p>
             <select id="entry-group" aria-label="Filter entries by group" hidden></select>
             <div id="entry-list"></div>
           </div>
@@ -72,6 +73,7 @@
             <p>Reading the source snapshot and API contracts.</p>
           </div>
           <div id="journey" hidden>
+            <p id="selection-note" role="status" hidden>Previous selection · outside the current results</p>
             <header class="flow-heading">
               <div class="flow-identity">
                 <div id="flow-eyebrow" class="ui-eyebrow"></div>
@@ -113,7 +115,10 @@
               </div>
               <aside id="source-inspector" aria-labelledby="source-inspector-title" hidden>
                 <header>
-                  <h2 id="source-inspector-title" tabindex="-1"></h2>
+                  <div>
+                    <h2 id="source-inspector-title" tabindex="-1"></h2>
+                    <code id="inspector-entry"></code>
+                  </div>
                   <button class="ui-icon-button" id="close-source-inspector" type="button" data-ui-icon="close" aria-label="Close source inspector"></button>
                 </header>
                 <div id="source-inspector-body"></div>

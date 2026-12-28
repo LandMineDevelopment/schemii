@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from schemii.common.backends.registry import BackendRegistry
-from schemii.common.route_contexts import public_route_contexts
+from schemii.common.route_contexts import MAX_INSPECTED_OPERATIONS, public_route_contexts
 from schemii.common.source_inspection import (
     SourceAnalysis,
     SourceInspectionLimits,
@@ -31,11 +31,7 @@ from schemii.common.source_inspection import (
 
 
 DEVELOPER_SYSTEM_PATH = "/_developer/system"
-_MAX_ROUTES = 256
-# With SQLite design editing, the configured PostgreSQL + Pi graph uses
-# 1,459 callables, 2,038 objects and 2,778,354 source characters.
 _MAX_CALLABLES = 1504
-# The packaged application adds runtime objects beyond the configured fixture.
 MAX_OBJECTS = 2048
 _MAX_CALL_DEPTH = 10
 _MAX_CALLS_PER_CALLABLE = 128
@@ -954,7 +950,7 @@ def build_developer_system_document(
     routes: list[dict[str, Any]] = []
     routes_truncated = False
     for route in public_route_contexts(application):
-        if len(routes) >= _MAX_ROUTES:
+        if len(routes) >= MAX_INSPECTED_OPERATIONS:
             routes_truncated = True
             break
         endpoint = inspect.unwrap(route.endpoint)
@@ -962,6 +958,7 @@ def build_developer_system_document(
             continue
         endpoint_id = registry.register(endpoint, kind="handler")
         if endpoint_id is None:
+            routes_truncated = True
             continue
         dependencies: list[dict[str, Any]] = []
         dependency_queue = list(route.dependant.dependencies)
@@ -1003,6 +1000,9 @@ def build_developer_system_document(
         )
         methods = sorted(method.lower() for method in route.methods)
         for method in methods:
+            if len(routes) >= MAX_INSPECTED_OPERATIONS:
+                routes_truncated = True
+                break
             routes.append(
                 {
                     "id": f"{method}:{route.path}",
@@ -1176,7 +1176,7 @@ def build_developer_system_document(
             "callGraph": "recursive-route-and-runtime-calls",
             "controlFlow": "static-source-regions",
             "runtimeValues": "types-only",
-            "routeLimit": _MAX_ROUTES,
+            "routeLimit": MAX_INSPECTED_OPERATIONS,
             "callableLimit": _MAX_CALLABLES,
             "callDepthLimit": _MAX_CALL_DEPTH,
             "callLimitPerCallable": _MAX_CALLS_PER_CALLABLE,

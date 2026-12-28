@@ -96,7 +96,7 @@ function renderDataInputs(signature, argumentsPassed = [], {
   return section;
 }
 
-function transformationCode(node) {
+function transformationCode(node, withSource) {
   if (node?.query) {
     return codeBlock({
       text: node.query.sql,
@@ -106,30 +106,28 @@ function transformationCode(node) {
     });
   }
   if (!node?.call) return null;
-  const excerpt = pythonSourceExcerpt(
-    node.callerObject,
-    node.call.line,
-    0,
-    node.call.endLine || node.call.line,
-  );
-  if (excerpt) {
+  const expression = () => codeBlock({
+    text: node.call.expression,
+    label: node.call.line ? `Call site · line ${node.call.line}` : "Call expression",
+  });
+  if (!node.callerObject || !node.call.line) return expression();
+  return withSource(node.callerObject, caller => {
+    const excerpt = pythonSourceExcerpt(caller, node.call.line, 0, node.call.endLine || node.call.line);
+    if (!excerpt) return expression();
+    const { startLine, endLine } = excerpt;
+    const range = startLine === endLine ? startLine : `${startLine}–${endLine}`;
     return codeBlock({
       text: excerpt.text,
-      tokens: excerpt.tokens,
-      label: `${node.callerObject.location.path}:${excerpt.startLine}–${excerpt.endLine}`,
+      label: `${caller.location.path}:${range}`,
+      lines: excerpt.lines,
     });
-  }
-  return codeBlock({
-    text: node.call.expression,
-    tokens: [["plain", node.call.expression]],
-    label: node.call.line ? `Call site · line ${node.call.line}` : "Call expression",
   });
 }
 
-function renderTransformation(node, { text: textContent = "", label = "Derived signature" } = {}) {
+function renderTransformation(node, withSource, { text: textContent = "", label = "Derived signature" } = {}) {
   const section = element("section", { className: "data-flow-section data-flow-transformation" });
   section.append(element("h3", { text: "Transformation" }));
-  const snippet = transformationCode(node);
+  const snippet = transformationCode(node, withSource);
   if (snippet) section.append(snippet);
   else section.append(codeBlock({
     text: textContent || "∅ → Any",
@@ -171,12 +169,12 @@ export function renderDataFlow({
   transformationNode = null,
   transformationText = "",
   transformationLabel = "Derived signature",
-} = {}) {
+}, withSource) {
   const wrapper = element("div", { className: "data-flow" });
   wrapper.append(
     renderDataInputs(signature, argumentsPassed, { contract: inputContract, objects: inputObjects }),
     element("div", { className: "data-flow-direction", text: "↓" }),
-    renderTransformation(transformationNode, {
+    renderTransformation(transformationNode, withSource, {
       text: transformationText || signatureFlow(signature),
       label: transformationLabel,
     }),
