@@ -158,3 +158,7 @@ Use `./start.sh --test-adapters --owners 3 --upgrades` for the disposable
 metadata barrier. It rejects newer migration history before withdrawal. A
 verified stop retires unfinished query controls on that process as unconfirmed.
 Check native outcomes and reconcile permits and store ownership separately.
+
+Use `./start.sh --name resize-check --port auto --rehearse 4 1 2 --resize`
+to verify withdrawal, replacement and capacity changes in an isolated HTTPS
+deployment. The launcher owns the temporary data and removes it on exit.
