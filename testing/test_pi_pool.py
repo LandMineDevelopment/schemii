@@ -3,12 +3,42 @@
 from io import BytesIO
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
 from schemii.common.ai.pi_pool import PROTOCOL, PiClient, RuntimePool
 from schemii.common.api.errors import ApiProblem
+
+
+class ListenerRegistrationTests(unittest.TestCase):
+    def test_failed_preflight_releases_only_a_fresh_name(self):
+        script = """
+            source dev/instances.sh
+            instance_root() { :; }
+            instance_check_new_project() { :; }
+            instance_allocate() { :; }
+            project_images() { :; }
+            fail() { exit 1; }
+            instance_name=pi-test
+            instance_resolve start --test-ai-prototype
+            touch "$isolated_state"/{start,qa-startup,qa-deployment}.lock
+            exit 42
+        """
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".schemii/isolated"
+            state = root / "pi-test"
+            for expected in (42, 42, 1):
+                if expected == 1:
+                    state.mkdir()
+                result = subprocess.run(
+                    ["bash", "-euc", script],
+                    cwd=Path(__file__).resolve().parents[1],
+                    env={"instance_directory": str(root)},
+                )
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual(state.exists(), expected == 1)
 
 
 class PiPoolTests(unittest.TestCase):

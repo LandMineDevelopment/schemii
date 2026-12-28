@@ -233,6 +233,9 @@ instance_resolve() {
     artisan_register
   elif [[ ! -d "$isolated_state" ]]; then
     mkdir -m 700 -- "$isolated_state"
+    if [[ ${2-} == --test-ai-prototype ]]; then
+      trap 'instance_verify_stop_target; rm -f -- "$isolated_state"/{start,qa-startup,qa-deployment}.lock; rmdir -- "$isolated_state"' EXIT
+    fi
   fi
   if (( count >= 3 )); then
     printf 'Warning: %s isolated instances are recorded. Each runs a full stack. Default steady-service limits (CPU/RAM): app 2/2g, metadata PostgreSQL 1/1g, target PostgreSQL 2/2g, ingress 0.5/128m, Pi 1/512m.\n' "$count" >&2
