@@ -137,7 +137,8 @@ def _take(
         cursor.execute(
             """
             INSERT INTO metadata.permit_slots(lane,kind,subject,slot)
-            SELECT %(lane)s, %(kind)s, %(key)s, i FROM generate_series(%(first)s,%(limit)s) i
+            SELECT %(lane)s, %(kind)s, %(key)s, i
+              FROM generate_series(%(first)s::integer, %(limit)s::integer) AS slots(i)
             ON CONFLICT DO NOTHING
         """,
             dict(args, first=(row["size"] or 0) + 1),

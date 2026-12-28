@@ -54,7 +54,7 @@ class OwnersTest(TestCase):
 
     def test_failure_is_redacted(self):
         owners = Owners(local, deadline=monotonic() + 5)
-        with self.assertRaisesRegex(WorkerFailure, "ValueError") as error:
+        with self.assertRaisesRegex(WorkerFailure, r"ValueError in reject:\d+") as error:
             with owners:
                 owners.call(owners.grow(3), reject)
         self.assertNotIn("diagnostic text", str(error.exception))

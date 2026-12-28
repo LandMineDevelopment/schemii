@@ -28,7 +28,15 @@ def _serve(channel, open_resource, args):
         except Exception as error:
             # Never send native diagnostics, target data or configuration to stdout.
             with suppress(OSError):
-                channel.send(("error", type(error).__name__))
+                origin = error.__cause__ or error
+                trace, location = origin.__traceback__, ""
+                while trace:
+                    frame = trace.tb_frame
+                    if not frame.f_globals["__name__"].startswith("psycopg"):
+                        location = f" in {frame.f_code.co_name}:{trace.tb_lineno}"
+                    trace = trace.tb_next
+                label = f"{type(error).__name__}{location} ({type(origin).__name__})"
+                channel.send(("error", label))
             raise SystemExit(1) from None
 
 
