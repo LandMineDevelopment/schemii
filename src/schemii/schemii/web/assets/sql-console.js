@@ -1,7 +1,9 @@
+import { confirmAction } from "#common/confirmation.js";
 import { scheduleExecutionPoll } from "#common/query-execution.js";
 import { downloadArtifact } from "#common/query-plan.js";
 import { browserIdentifier, createQuery, createTabStrip, restoreQueries, selectedTab, tabName } from "./console-tabs.js";
 import { createResultView, statePanel } from "./console-results.js";
+import { createResultPreferences } from "./console-preferences.js";
 import { createEditorGuide } from "./console-editor.js";
 import { createConsolePaging, isPageCancelled } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
@@ -138,7 +140,6 @@ export function createSqlConsole({
   const libraryFilter = queryDrawer?.querySelector("#sql-library-filter");
   libraryFilter?.addEventListener("input", renderQueryDrawer);
   let consoleIdentifier = newConsoleId();
-  let settings = null;
   let workspaceId = null;
   let execution = null;
   let transaction = null;
@@ -962,8 +963,8 @@ export function createSqlConsole({
         placement: "left",
         className: "compact danger sql-library-action",
       });
-      removeButton.disabled = libraryBusy;
-      removeButton.addEventListener("click", () => removeSavedQuery(item));
+      removeButton.disabled = libraryLoading;
+      removeButton.addEventListener("click", () => void removeSavedQuery(item));
       row.append(open, removeButton);
       savedFragment.append(row);
     }
@@ -987,23 +988,39 @@ export function createSqlConsole({
   }
 
   async function removeSavedQuery(item) {
-    if (!workspaceId || libraryBusy) return;
-    const removingWorkspace = workspaceId;
+    if (!workspaceId || libraryBusy || libraryLoading) return;
+    const reviewedWorkspace = workspaceId, reviewedGeneration = generation;
+    const current = () => workspace()?.id === reviewedWorkspace && generation === reviewedGeneration;
+    let stale = false;
     libraryBusy = true;
-    renderQueryDrawer();
     try {
-      await api.deleteConsoleSavedQuery(removingWorkspace, item.id, item.revision);
-      if (workspaceId !== removingWorkspace) return;
-      savedQueryItems = savedQueryItems.filter(saved => saved.id !== item.id);
-      showToast(`Deleted saved query ${item.name}.`);
-    } catch (error) {
-      onError(error);
-      if (error instanceof ApiError && error.status === 409) {
-        await refreshLibrary(removingWorkspace, generation);
-      }
+      const deleted = await confirmAction({
+        title: "Delete saved query?",
+        message: `Delete “${item.name}” from Saved queries?`,
+        details: "This cannot be undone. Open tabs and recent history will stay unchanged.",
+        confirmLabel: "Delete query",
+        onConfirm: async () => {
+          if (!current() || !savedQueryItems.some(saved => saved.id === item.id && saved.revision === item.revision)) {
+            throw new Error("The workspace or saved query changed. Review it again before deleting.");
+          }
+          try {
+            await api.deleteConsoleSavedQuery(reviewedWorkspace, item.id, item.revision);
+          } catch (error) {
+            stale = error instanceof ApiError && [404, 409].includes(error.status);
+            throw error;
+          }
+          if (!current()) return;
+          // Remove the trigger while the modal still owns focus and hover.
+          savedQueryItems = savedQueryItems.filter(saved => saved.id !== item.id);
+          renderQueryDrawer();
+        },
+      });
+      if (!current()) return;
+      if (deleted) showToast(`Deleted saved query ${item.name}.`);
+      if (deleted || stale) queryDrawerClose.focus();
+      if (stale) await refreshLibrary(reviewedWorkspace, reviewedGeneration);
     } finally {
       libraryBusy = false;
-      renderQueryDrawer();
     }
   }
 
@@ -1098,64 +1115,10 @@ export function createSqlConsole({
   async function loadSettings(runGeneration) {
     const response = await api.getConsoleSettings();
     if (runGeneration !== generation) return null;
-    settings = response;
     return response;
   }
 
-  // The main console and inspector share this preference and component. It only
-  // sizes future result pages; it never unlocks writes or changes retained pages.
-  if (api.updateConsoleSettings) {
-    const preferences = element("details", { className: "sql-console-preferences" });
-    preferences.append(element("summary", { text: "Result preferences" }));
-    const pageSize = element("input", { type: "number", attrs: { min: "1", step: "1", required: "", "aria-label": "Rows per page" } });
-    const save = createIconButton({ icon: "save", label: "Save result preferences", tooltip: "Save result preferences", className: "compact" });
-    save.type = "submit";
-    const feedback = element("small", { attrs: { role: "status" } });
-    const form = element("form", { className: "sql-console-preferences-form" }, [
-      element("label", {}, ["Rows per page", pageSize]), save,
-      element("small", { text: "Sets read-only page size and write-session preview size. Use COPY for full write-session output." }), feedback,
-    ]);
-    preferences.append(form);
-    diagnostics.append(preferences);
-    let preferenceRevision = null;
-    let savingPreferences = false;
-    async function reloadPreferences() {
-      save.disabled = true;
-      feedback.textContent = "Loading…";
-      try {
-        const current = await api.getConsoleSettings();
-        preferenceRevision = current.revision;
-        pageSize.value = current.rowPageSize;
-        pageSize.max = current.maximumRowPageSize;
-        feedback.textContent = `Administrator maximum: ${current.maximumRowPageSize} rows per page.`;
-        save.disabled = false;
-      } catch (error) {
-        feedback.textContent = error.message;
-      }
-    }
-    preferences.addEventListener("toggle", () => {
-      if (preferences.open && !savingPreferences) void reloadPreferences();
-    });
-    form.addEventListener("submit", async event => {
-      event.preventDefault();
-      if (savingPreferences || save.disabled || !form.reportValidity()) return;
-      savingPreferences = true;
-      save.disabled = true;
-      try {
-        settings = await api.updateConsoleSettings({ expectedRevision: preferenceRevision, rowPageSize: Number(pageSize.value) });
-        preferenceRevision = settings.revision;
-        feedback.textContent = "Saved for future queries. Existing results and transactions are unchanged.";
-      } catch (error) {
-        if (error.code === "console_settings_changed") {
-          await reloadPreferences();
-          feedback.textContent = "Preferences changed elsewhere. Current values loaded; review and save again.";
-        } else feedback.textContent = error.message;
-      } finally {
-        savingPreferences = false;
-        save.disabled = false;
-      }
-    });
-  }
+  if (api.updateConsoleSettings) diagnostics.append(createResultPreferences(api));
 
   for (const detail of diagnostics.children) {
     detail.addEventListener("toggle", () => {
@@ -1403,7 +1366,6 @@ export function createSqlConsole({
       schedulePoll(runGeneration, 0);
     } catch (error) {
       if (runGeneration !== generation) return;
-      if (error instanceof ApiError && error.code === "console_settings_changed") settings = null;
       busy = false;
       execution = null;
       finishElapsed("Could not start after");
@@ -1673,11 +1635,19 @@ export function createSqlConsole({
     if (saveDialog?.open) saveDialog.close();
   }
 
+  const saveNameError = saveForm?.querySelector("#sql-save-name-error");
+  function clearNameError() {
+    saveName.removeAttribute("aria-invalid");
+    saveNameError.textContent = "";
+  }
+  saveName?.addEventListener("input", clearNameError);
+
   function openSaveDialog() {
     const query = activeQuery();
     if (!saveDialog || !available() || !query || !draft.value.trim() || busy || operationActive()) return;
     const review = { workspaceId, generation, query, sql: draft.value, saving: false };
     saveReview = review;
+    clearNameError();
     saveName.value = query.name;
     saveDialog.showModal();
     requestAnimationFrame(() => {
@@ -1692,7 +1662,13 @@ export function createSqlConsole({
     const review = saveReview;
     if (!currentSaveReview(review)) return dismissSaveReview();
     const name = saveName?.value.trim();
-    if (!name || libraryBusy || review.saving) return;
+    if (libraryBusy || review.saving) return;
+    if (!name) {
+      saveName.setAttribute("aria-invalid", "true");
+      saveNameError.textContent = "Enter a name for this query.";
+      saveName.focus();
+      return;
+    }
     review.saving = true;
     try {
       const saved = await api.createConsoleSavedQuery(review.workspaceId, {

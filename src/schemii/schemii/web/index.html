@@ -312,9 +312,9 @@
     </div>
 
     <dialog class="ui-dialog sql-save-dialog" id="sql-save-dialog" aria-labelledby="sql-save-title">
-      <form class="ui-dialog__shell" id="sql-save-form" method="dialog">
+      <form class="ui-dialog__shell" id="sql-save-form" method="dialog" novalidate>
         <header class="ui-dialog__head"><div><small>Schemii metadata</small><h2 id="sql-save-title">Save query</h2><p>Keep a named server-side copy for your current workspace.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close save query"></button></header>
-        <div class="form-grid"><label class="span-all"><span>Name</span><input id="sql-save-name" maxlength="80" autocomplete="off" required /></label></div>
+        <div class="form-grid"><label class="span-all"><span>Name</span><input id="sql-save-name" maxlength="80" autocomplete="off" required aria-describedby="sql-save-name-error" /></label><small class="span-all" id="sql-save-name-error" role="alert"></small></div>
         <footer class="ui-dialog__actions"><button class="ui-button" type="button" data-close-dialog>Cancel</button><button class="ui-button primary" type="submit">Save query</button></footer>
       </form>
     </dialog>
