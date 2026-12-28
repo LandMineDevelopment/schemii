@@ -275,11 +275,13 @@ def _bind(
     )
     application.state.ai_service.raw_console = application.state.raw_console
     application.state.ai_runtime = ai_runtime
+    turns = application.state.ai_service.repository.turns
+    turns.permits = active_services.connections.permits
     application.state.schemoo_ai = Conversations(
         ConversationStore(
             active_services.metadata.connection_factory,
             active_services.admin_config.ai,
-            "schemoo",
+            "schemoo", turns=turns,
         ),
         ai_runtime,
         active_services,
@@ -291,7 +293,7 @@ def _bind(
             active_services.metadata.connection_factory,
             active_services.admin_config.ai,
             "schemer",
-            "dashboardId",
+            "dashboardId", turns=turns,
         ),
         ai_runtime,
         active_services,

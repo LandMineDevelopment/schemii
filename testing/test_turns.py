@@ -1,0 +1,76 @@
+"""Single-server admission shares one budget even without metadata."""
+
+from contextvars import Context
+from datetime import datetime, timezone
+from unittest import TestCase
+
+from schemii.common.admin_config import AiPolicy
+from schemii.common.ai.conversation_store import ConversationStore
+from schemii.common.ai.turns import Attempt, current_attempt
+from schemii.common.api.errors import ApiProblem
+from schemii.common.metadata.membership import MembershipLost
+from schemii.schemii.ai.models import AiCapabilities
+from schemii.schemii.ai.repository import InMemoryAiRepository
+
+
+class AssistantTurns(TestCase):
+    def test_handoff(self):
+        policy = AiPolicy(
+            maximum_concurrent_turns=1, maximum_concurrent_turns_per_user=1
+        )
+        repo = InMemoryAiRepository(policy)
+        chat = repo.create_chat(
+            "owner", "ws_" + "a" * 32, "Chat", "fixture", "model", AiCapabilities()
+        )
+        queued, _ = repo.create_turn("owner", chat.id, "Read", None, 20)
+        key = queued.admission
+        self.assertNotIn("admission", queued.model_dump())
+        model = ConversationStore(None, policy, "schemoo", turns=repo.turns)
+        model.create(
+            "owner",
+            dict(
+                id="other",
+                providerId="fixture",
+                revision=1,
+                modelId="fixture",
+                messages=[],
+                activity=[],
+                updatedAt=datetime.now(timezone.utc).isoformat(),
+                status="idle",
+            ),
+        )
+
+        def send():
+            model.update(
+                "owner",
+                "other",
+                lambda v: v.update(status="working", turnId="turn_" + "b" * 32),
+                1,
+                start=True,
+            )
+
+        with repo.turns.run(key, repo.interrupt):
+            self.assertTrue(repo.claim_turn(key.actor, key.chat, key.turn))
+            tool = Attempt("schemii", key.actor, key.chat, key.turn, "proposal")
+            with repo.turns.run(tool, repo.interrupt, provider="fixture"):
+                self.assertEqual(current_attempt.get(), key)
+                with self.assertRaises(ApiProblem) as busy:
+                    Context().run(send)
+                self.assertEqual(busy.exception.status_code, 429)
+            repo.pause_turn(key.actor, key.chat, key.turn)
+        send()
+        message = Attempt.message("schemoo", "owner", "other", "turn_" + "b" * 32)
+        with model.turns.run(message, model.interrupt):
+            Context().run(
+                model.update, "owner", "other", lambda v: v.update(status="idle")
+            )
+            self.assertFalse(model.check_turn("owner", "other", message.turn))
+            with self.assertRaises(ApiProblem):
+                model.update("owner", "other", lambda v: v.update(status="working"))
+        resumed = repo.resume_turn(key.actor, key.chat, key.turn)
+        self.assertNotEqual(resumed.admission, key)
+        with self.assertRaises(MembershipLost), repo.turns.run(key, repo.interrupt):
+            self.fail("An earlier callback claimed the resumed turn")
+        with repo.turns.run(resumed.admission, repo.interrupt):
+            self.assertTrue(repo.claim_turn(key.actor, key.chat, key.turn))
+            repo.finish_turn(key.actor, key.chat, key.turn, "Done")

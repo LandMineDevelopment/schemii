@@ -51,10 +51,10 @@ async def _login(request: Request, principal: Principal = Depends(get_current_pr
         assistant_session.reset(marker)
 
 
-def _run(session, service, owner, chat_id, turn_id):
+def _run(session, service, owner, chat_id, admission):
     marker = assistant_session.set(session)
     try:
-        service.run_turn(owner, chat_id, turn_id)
+        service.run_turn(owner, chat_id, admission)
     finally:
         assistant_session.reset(marker)
 
@@ -70,13 +70,13 @@ def _resume(service, owner, chat_id, tasks):
             "message": "Actions are resolved, but assistant capacity is full. Use Continue to resume; completed actions will not be repeated."})
         return
     if turn is not None:
-        tasks.add_task(_run, assistant_session.get(), service, owner, chat_id, turn.id)
+        tasks.add_task(_run, assistant_session.get(), service, owner, chat_id, turn.admission)
 
 @router.post("/ai/chats/{chat_id}/continue")
 def continue_turn(chat_id: str, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
     turn = _call(_service(request).ready_continuation, principal.user_id, chat_id)
     if turn is not None:
-        tasks.add_task(_run, assistant_session.get(), _service(request), principal.user_id, chat_id, turn.id)
+        tasks.add_task(_run, assistant_session.get(), _service(request), principal.user_id, chat_id, turn.admission)
     return {"resumed": turn is not None}
 def _call(function, *args, **kwargs):
     try: return function(*args, **kwargs)
@@ -117,7 +117,7 @@ def messages(chat_id: str, request: Request, principal: Principal = Depends(get_
     return SchemiiMessageListResponse(messages=_call(_service(request).messages, principal.user_id, chat_id))
 @router.post("/ai/chats/{chat_id}/messages", response_model=SchemiiTurn, status_code=202)
 def send(chat_id: str, body: SchemiiMessageCreate, tasks: BackgroundTasks, request: Request, principal: Principal = Depends(get_current_principal)):
-    turn, _ = _call(_service(request).send, principal.user_id, chat_id, body); tasks.add_task(_run, assistant_session.get(), _service(request), principal.user_id, chat_id, turn.id); return turn
+    turn, _ = _call(_service(request).send, principal.user_id, chat_id, body); tasks.add_task(_run, assistant_session.get(), _service(request), principal.user_id, chat_id, turn.admission); return turn
 @router.get("/ai/chats/{chat_id}/transient-responses", response_model=SchemiiTransientResponseList)
 def transient_responses(chat_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
     return SchemiiTransientResponseList(responses=_call(_service(request).transient_responses, principal.user_id, chat_id))
