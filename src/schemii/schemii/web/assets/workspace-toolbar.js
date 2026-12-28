@@ -1,4 +1,35 @@
-import { decorateIconControl } from "./ui.js";
+import { decorateIconControl, installOverflowDisclosure } from "./ui.js";
+
+export function workspaceStatus(state) {
+  if (state.runtimeError) return ["error", "Active server check failed"];
+  if (!state.readiness) return ["loading", "Checking active server"];
+  if (!state.readiness.ready) return ["error", "Server not ready"];
+  if (state.layoutConflict) return ["error", "Layout conflict"];
+  if (state.layoutError) return ["error", "Layout save failed"];
+  if (state.layoutSaving) return ["loading", "Saving layout"];
+  if (state.catalogLoading) return ["loading", "Loading saved design"];
+  if (state.layoutDirty) return ["loading", "Unsaved positions"];
+  return ["ready", `Ready · ${state.readiness.persistence}`];
+}
+
+export function bindWorkspaceIdentity({ workspaceTitle, runtimeDot, runtimeStatus }) {
+  const disclosure = installOverflowDisclosure(workspaceTitle, { targets: [workspaceTitle], label: "workspace name" });
+  return {
+    update(state) {
+      const name = state.activeWorkspace?.name ?? "No workspace open";
+      if (workspaceTitle.textContent !== name) {
+        workspaceTitle.textContent = name;
+        workspaceTitle.setAttribute("aria-description", name);
+        if (disclosure.expanded) disclosure.toggle();
+        disclosure.measure();
+      }
+      const [kind, label] = workspaceStatus(state);
+      runtimeDot.className = `status-dot ${kind}`;
+      if (runtimeStatus.textContent !== label) runtimeStatus.textContent = label;
+    },
+    destroy: disclosure.destroy,
+  };
+}
 
 const WORKSPACE_LAYERS = new Set(["tables", "views", "sql"]);
 

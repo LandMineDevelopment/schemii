@@ -61,6 +61,7 @@
 .workspace-library header { display: flex; justify-content: space-between; align-items: center; }
 #workspaces-count { padding-left: 4px; color: var(--muted); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .workspace-search { position: relative; }
+.workspace-library:has(.workspace-search[hidden]) { grid-template-rows: auto minmax(0, 1fr); }
 .workspace-search svg { position: absolute; top: 50%; left: 12px; width: 17px; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
 #workspace-filter, #workspace-name, .workspace-rename-form input {
   width: 100%;
@@ -95,7 +96,8 @@
 .workspace-summary small { color: var(--faint); font-size: 12px; }
 .workspace-actions { display: flex; gap: 6px; }
 .workspace-rename-form { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-column: 1 / -1; align-items: center; gap: 6px; }
-.workspace-rename-form div { grid-column: 1 / -1; }
+.workspace-rename-form :is(label, div) { grid-column: 1 / -1; }
+.workspace-rename-form label { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
 .workspace-empty { display: grid; min-height: 170px; place-content: center; justify-items: center; gap: 14px; color: var(--muted); }
 .workspace-empty svg { width: 30px; color: var(--faint); }
 
@@ -136,7 +138,7 @@
 #workspace-namespace-picker { margin-top: 8px; }
 #workspace-form p, #workspace-form-status { margin: 2px 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 #workspace-form-status:empty, #workspace-database:empty { display: none; }
-#create-workspace-button { min-height: 40px; }
+#create-workspace-button, #workspace-manage-connections { min-height: 40px; }
 
 @media (max-width: 780px), (max-height: 510px) {
   .workspace-picker { display: block; overflow-y: auto; }

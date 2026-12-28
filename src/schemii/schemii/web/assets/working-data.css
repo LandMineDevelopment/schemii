@@ -88,6 +88,7 @@
 .working-label span { margin-left: 8px; font-size: var(--ui-type-helper); }
 .working-label label { display: flex; align-items: center; gap: 6px; min-height: var(--compact-size); width: fit-content; cursor: pointer; }
 .working-label input { margin: 0; width: 16px; height: 16px; }
+.working-field [role="alert"] { color: var(--danger); }
 .working-field p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: var(--ui-type-helper); }
 
 @media (max-width: 680px) {

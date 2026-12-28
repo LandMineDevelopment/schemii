@@ -84,7 +84,7 @@ import {
 } from "./request-coordinator.js";
 import { createMigrationReviewController } from "./migration-review.js";
 import { createSqlConsole } from "./sql-console.js";
-import { adaptWorkspaceActions, bindToolScrolling, syncWorkspaceToolbar } from "./workspace-toolbar.js";
+import { adaptWorkspaceActions, bindWorkspaceIdentity, bindToolScrolling, syncWorkspaceToolbar } from "./workspace-toolbar.js";
 import { createDesignEditorControllers } from "./design-editors.js";
 import { bindCanvasFitControl } from "./loading-controls.js";
 
@@ -221,6 +221,7 @@ const elements = {
   connectionsDialog: byId("connections-dialog"),
   connectionsCount: byId("connections-count"),
   connectionsList: byId("connections-list"),
+  connectionsStatus: byId("connections-status"),
   reloadConnectionsButton: byId("reload-connections-button"),
   addConnectionButton: byId("add-connection-button"),
   connectionEditorDialog: byId("connection-editor-dialog"),
@@ -398,6 +399,7 @@ const elements = {
 installProductNavigation(document.getElementById("product-navigation"), { activeProduct: "schemii" });
 initializeUi();
 const unbindScrolling = bindToolScrolling(elements.toolRail, byId("previous-tools"), byId("next-tools"));
+const identity = bindWorkspaceIdentity(elements);
 const unbindActions = adaptWorkspaceActions(document.querySelector(".top-actions"), byId("workspace-file-actions"));
 
 let inspectorPreferenceReady = false;
@@ -1171,25 +1173,7 @@ async function restoreWorkspaceNavigation(navigation, {
 function updateHeader() {
   updateFitAvailability();
   const designWorkspace = isDesignWorkspace();
-  elements.workspaceTitle.textContent = state.activeWorkspace ? state.activeWorkspace.name : "No workspace open";
-  byId("workspace-identity").dataset.uiTooltip = elements.workspaceTitle.textContent;
-  elements.runtimeDot.className = "status-dot";
-  if (state.runtimeError) {
-    elements.runtimeDot.classList.add("error");
-    elements.runtimeStatus.textContent = "Active server check failed";
-  } else if (!state.readiness) {
-    elements.runtimeDot.classList.add("loading");
-    elements.runtimeStatus.textContent = "Checking active server";
-  } else if (!state.readiness.ready) {
-    elements.runtimeDot.classList.add("error");
-    elements.runtimeStatus.textContent = "Server not ready";
-  } else {
-    elements.runtimeDot.classList.add("ready");
-    if (state.layoutConflict) elements.runtimeStatus.textContent = "Layout saving stopped · conflict";
-    else if (state.layoutSaving) elements.runtimeStatus.textContent = "Saving layout";
-    else if (state.catalogLoading) elements.runtimeStatus.textContent = "Loading saved design";
-    else elements.runtimeStatus.textContent = `Ready · ${state.readiness.persistence}`;
-  }
+  identity.update(state);
   elements.saveLayoutButton.disabled = !state.catalog || state.catalogLoading || state.layoutSaving || state.layoutConflict;
   elements.refreshCatalogButton.disabled = state.catalogLoading
     || state.designSubmitting
@@ -1717,6 +1701,7 @@ function positionsChanged() {
   state.layoutDirty = true;
   state.layoutError = null;
   state.layoutVersion += 1;
+  identity.update(state);
   renderCatalogState();
   if (state.layoutConflict) return;
   window.clearTimeout(state.layoutTimer);
@@ -1730,6 +1715,7 @@ async function saveLayout() {
   if (!state.design || !state.designLayout) {
     state.layoutError = new Error("The saved design layout is unavailable. Refresh the design before saving positions");
     renderCatalogState();
+    updateHeader();
     return;
   }
   const version = state.layoutVersion;
@@ -2966,6 +2952,7 @@ window.addEventListener("pagehide", event => {
   if (event.persisted) return;
   tableBrowser.destroy();
   unbindActions();
+  identity.destroy();
   unbindScrolling();
   connections.destroy();
   impact.destroy();

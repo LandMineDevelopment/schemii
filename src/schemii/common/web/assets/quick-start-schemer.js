@@ -16,8 +16,38 @@ const bars = (action = "", filtered = false) => {
       <span class="qs-r-count">100</span>
     </div>`).join("")}</div>`;
 };
-const tile = (action = "", filtered = false) => `<article class="qs-r-tile"${target(action)}><header><div><strong>Orders by status</strong><small>Bar chart</small></div><span>${iconButton("edit", "Edit tile")}${iconButton("sql", "SQL for tile")}</span></header>${bars("", filtered)}<footer><span>${filtered ? "1 group" : "5 groups"} cached · complete</span><span>Click to expand</span></footer></article>`;
-const shell = (body, { welcome = false, tileAction = "", filterAction = "", appliedFilter = "", addAction = "", overlay = "", className = "" } = {}) => `<div class="qs-r-app ${className}"><header class="qs-r-top"><span class="qs-r-brand"><span class="qs-r-brand-mark"><i></i><i></i><i></i></span><span><strong>Schemer</strong><small>ANALYTICS DASHBOARDS</small></span></span></header><div class="qs-r-workspace"><aside class="qs-r-library"><header><strong>Dashboards</strong>${iconButton("add", "Create dashboard", welcome ? "" : "")}</header><div class="qs-r-library-entry">${welcome ? "" : "Orders overview"}</div><small>Manage models in Schemoo</small></aside><main class="qs-r-main">${welcome ? `<section class="qs-r-welcome"><small>YOUR MODELS. YOUR VIEWS.</small><h1>Build a dashboard</h1><p>Curate reports and charts from one Schemoo model.</p>${button("Create dashboard", "create-dashboard", true, "add")}</section>${body}` : `<header class="qs-r-heading"><div><small>Orders model</small><strong>Orders overview</strong></div><div class="qs-r-heading-actions">${iconButton("edit", "Rename dashboard")}${iconButton("copy", "Duplicate dashboard")}${iconButton("delete", "Delete dashboard")}${iconButton("refresh", "Refresh dashboard")}${button("Filters", filterAction, false, "filter")}${button("Add tile", addAction, true, "add")}</div></header><div class="qs-r-filter-summary">${appliedFilter ? `Applied <span class="qs-r-chip">${appliedFilter}</span>` : "No filters applied"}</div>${body || `<div class="qs-r-grid">${tile(tileAction)}<div class="qs-r-add-card">${ICONS.add}<strong>Add analytics tile</strong><small>Report, chart, or KPI</small></div></div>`}`}</main></div>${overlay}</div>`;
+function tile(action = "", filtered = false, viewer = false) {
+  const tools = viewer ? "" : iconButton("edit", "Edit tile") + iconButton("sql", "SQL for tile");
+  return `<article class="qs-r-tile"${target(action)}>
+    <header><div><strong>Orders by status</strong><small>Bar chart</small></div><span>${tools}</span></header>
+    ${bars("", filtered)}
+    <footer><span>${filtered ? "1 group" : "5 groups"} cached · complete</span><span>Click to expand</span></footer>
+  </article>`;
+}
+
+function shell(body, { welcome = false, viewer = false, libraryAction = "", filterAction = "", appliedFilter = "",
+  addAction = "", overlay = "", className = "" } = {}) {
+  const management = viewer ? "" : iconButton("edit", "Rename dashboard")
+    + iconButton("copy", "Duplicate dashboard") + iconButton("delete", "Delete dashboard");
+  const heading = welcome
+    ? `<section class="qs-r-welcome"><small>YOUR MODELS. YOUR VIEWS.</small><h1>Build a dashboard</h1>
+        <p>Curate reports and charts from one Schemoo model.</p>${button("Create dashboard", "create-dashboard", true, "add")}</section>`
+    : `<header class="qs-r-heading"><div><small>Orders model</small><strong>Orders overview</strong></div>
+        <div class="qs-r-heading-actions">${management}${iconButton("refresh", "Refresh dashboard")}
+          ${button("Filters", filterAction, false, "filter")}${viewer ? "" : button("Add tile", addAction, true, "add")}
+        </div></header><div class="qs-r-filter-summary">${appliedFilter ? `Applied <span class="qs-r-chip">${appliedFilter}</span>` : "No filters applied"}</div>`;
+  return `<div class="qs-r-app ${className}">
+    <header class="qs-r-top"><span class="qs-r-brand"><span class="qs-r-brand-mark"><i></i><i></i><i></i></span><span><strong>Schemer</strong><small>ANALYTICS DASHBOARDS</small></span></span></header>
+    <div class="qs-r-workspace">
+      <aside class="qs-r-library">
+        <header><strong>Dashboards</strong>${viewer ? "" : iconButton("add", "Create dashboard")}</header>
+        <div class="qs-r-library-entry"${target(libraryAction)}>${welcome ? "" : "Orders overview"}</div>
+        ${viewer ? "" : "<small>Manage models in Schemoo</small>"}
+      </aside>
+      <main class="qs-r-main">${heading}${body}</main>
+    </div>${overlay}
+  </div>`;
+}
 
 const createScene = shell(`<div class="qs-r-new-dashboard"><small>Orders model</small><strong>Orders overview</strong><p>No tiles yet. Use Add tile to create a view.</p>${button("Add tile", "", true, "add")}</div>`, {
   welcome: true,
@@ -32,14 +62,14 @@ const tileScene = shell(`<div class="qs-r-grid qs-r-tile-result">${tile()}<div c
   overlay: modal("Configure tile", `<div class="qs-r-basics">${input("Title", '<span class="qs-r-placeholder">Name this view</span><span class="qs-r-filled">Orders by status</span>', "tile-title")}${input("Analytics view", "Bar chart ▾", "chart-type")}</div><div class="qs-r-tabs"><span class="qs-r-active-tab"${target("view-fields")}>View &amp; fields</span><span>Optional filters</span><span${target("drill-tab")}>Drill-through columns</span></div><div class="qs-r-editor-fields">${editorFields}</div><div class="qs-r-editor-drill">${editorDrill}</div>`, `${button("Cancel")}${button("Apply & run", "apply-run", true)}`, "qs-r-tile-modal"),
 });
 
-const filterScene = shell(`<section class="qs-r-filter-panel"><header><div><strong>Dashboard filters</strong><small>Shared model parameters · apply to every tile</small></div><div>${button("Choose filters", "choose-filters")}${button("Apply filters", "apply-filters")}</div></header><div class="qs-r-filter-value"><span class="qs-r-activate"${target("activate-filter")}><i>✓</i>Activate</span>${input("Order status", '<span class="qs-r-placeholder">Any status</span><span class="qs-r-selected">shipped</span>', "filter-value")}</div><p>Filters changed. Apply to update every tile.</p></section><div class="qs-r-grid">${tile()}</div>`, {
-  className: "qs-r-filters", filterAction: "filters",
-  overlay: modal("Dashboard filters", `<p>Choose which optional model filters viewers may activate. Inactive filters do not affect dashboard queries.</p><label class="qs-r-filter-option"${target("status-option")}><span class="qs-r-checkbox">✓</span><span><strong>Order status</strong><small>Evaluated when active and its source participates</small></span></label>`, `${button("Cancel")}${button("Save available filters", "save-filters", true)}`, "qs-r-filter-modal"),
+const filterScene = viewer => shell(`<section class="qs-r-filter-panel"><header><div><strong>Dashboard filters</strong><small>Shared model parameters · apply to every tile</small></div><div>${viewer ? "" : button("Choose filters", "choose-filters")}${button("Apply filters", "apply-filters")}</div></header><div class="qs-r-filter-value"><span class="qs-r-activate"${target("activate-filter")}><i>✓</i>Activate</span>${input("Order status", '<span class="qs-r-placeholder">Any status</span><span class="qs-r-selected">shipped</span>', "filter-value")}</div><p>Filters changed. Apply to update every tile.</p></section><div class="qs-r-grid">${tile("", false, viewer)}</div>`, {
+  viewer, className: viewer ? "qs-r-filters qs-r-viewer" : "qs-r-filters", filterAction: "filters",
+  overlay: viewer ? "" : modal("Dashboard filters", `<p>Choose which optional model filters viewers may activate. Inactive filters do not affect dashboard queries.</p><label class="qs-r-filter-option"${target("status-option")}><span class="qs-r-checkbox">✓</span><span><strong>Order status</strong><small>Evaluated when active and its source participates</small></span></label>`, `${button("Cancel")}${button("Save available filters", "save-filters", true)}`, "qs-r-filter-modal"),
 });
 
-const detailScene = shell(`<div class="qs-r-grid">${tile("expand-tile", true)}</div>`, {
-  className: "qs-r-details", appliedFilter: "Order status: shipped",
-  overlay: `<div class="qs-r-expanded"><section class="qs-r-expanded-chart"><header><div><strong>Orders by status</strong><small>1 group cached · Started just now</small></div><div>${iconButton("sql", "Show tile SQL")}${iconButton("refresh", "Refresh tile")}${iconButton("close", "Close expanded tile")}</div></header><div class="qs-r-expanded-body">${bars("chart-mark", true)}</div><footer>1 cached · end of result <span>Download full results</span></footer></section><section class="qs-r-detail-rows"><header><div><strong>Model detail rows</strong><span class="qs-r-chip">status: shipped</span><small>100 cached</small></div>${iconButton("close", "Close detail rows")}</header><table><thead><tr><th>orders.id</th></tr></thead><tbody><tr><td>1</td></tr><tr><td>9</td></tr><tr><td>14</td></tr></tbody></table><footer>100 cached · end of result <span>Download full results</span></footer></section></div>`,
+const detailScene = viewer => shell(`<div class="qs-r-grid">${tile("expand-tile", true, viewer)}</div>`, {
+  viewer, className: "qs-r-details", appliedFilter: "Order status: shipped",
+  overlay: `<div class="qs-r-expanded"><section class="qs-r-expanded-chart"><header><div><strong>Orders by status</strong><small>1 group cached · Started just now</small></div><div>${viewer ? "" : iconButton("sql", "Show tile SQL")}${iconButton("refresh", "Refresh tile")}${iconButton("close", "Close expanded tile")}</div></header><div class="qs-r-expanded-body">${bars("chart-mark", true)}</div><footer>1 cached · end of result ${viewer ? "" : "<span>Download full results</span>"}</footer></section><section class="qs-r-detail-rows"><header><div><strong>Model detail rows</strong><span class="qs-r-chip">status: shipped</span><small>100 cached</small></div>${iconButton("close", "Close detail rows")}</header><table><thead><tr><th>orders.id</th></tr></thead><tbody><tr><td>1</td></tr><tr><td>9</td></tr><tr><td>14</td></tr></tbody></table><footer>100 cached · end of result ${viewer ? "" : "<span>Download full results</span>"}</footer></section></div>`,
 });
 
 export const guide = {
@@ -84,7 +114,7 @@ export const guide = {
       title: "Offer and apply dashboard filters",
       text: "Open Filters from the dashboard heading. Choose filters opens optional model filters; offer Order status and save. Activate it, choose an available value such as shipped, then Apply filters to update every tile.",
       tip: "The Schemoo guide saved a fixed rule. Add a separate optional Order status report parameter bound to orders.status, then save the same model. The bookstore source includes shipped orders.",
-      scene: filterScene,
+      scene: filterScene(false),
       states: ["panel", "manage", "selected", "saved", "activated", "value", "applied"],
       actions: [
         { target: "filters", label: "Filters", caption: "Expand the shared dashboard filter panel.", state: "panel" },
@@ -103,7 +133,7 @@ export const guide = {
       title: "Investigate the rows behind a chart mark",
       text: "Click a tile to expand it, then click a chart bar. Schemer opens Model detail rows, filtered to the selected group and measure. These are the raw columns chosen in Drill-through columns while configuring the tile.",
       tip: "A related detail field can produce multiple rows for one contributing record, so row counts may differ from the chart value.",
-      scene: detailScene,
+      scene: detailScene(false),
       states: ["expanded", "detail"],
       actions: [
         { target: "expand-tile", label: "Orders by status tile", caption: "Click the tile to open the expanded chart.", state: "expanded" },
@@ -112,6 +142,58 @@ export const guide = {
       idleText: "Watch how a chart mark leads to the underlying detail rows.",
       staticText: "Model detail rows show the shipped group behind the chart mark.",
       completeText: "Detail explored. Replaying without running a query…",
+    },
+  ],
+};
+
+export const viewerGuide = {
+  name: "Schemer",
+  steps: [
+    {
+      title: "Find a shared dashboard",
+      text: "Choose a report under Dashboards. On a phone, look across the top of the page. This example opens Orders overview.",
+      tip: "Only authors can build dashboards and add tiles. If your library is empty, ask an administrator to share a report with your role.",
+      scene: shell(`<section class="qs-r-welcome"><small>YOUR REPORT LIBRARY</small><h1>Reports shared with you</h1></section>
+        <div class="qs-r-grid">${tile("", false, true)}</div>`, {
+        viewer: true, className: "qs-r-library-demo", libraryAction: "shared-dashboard",
+      }),
+      states: ["opened"],
+      actions: [
+        { target: "shared-dashboard", label: "Orders overview", caption: "Open a shared dashboard to see its tiles.", state: "opened" },
+      ],
+      idleText: "Look for the dashboard name in your library.",
+      staticText: "Orders overview shows the Orders by status chart.",
+      completeText: "Report opened. Replaying the example…",
+    },
+    {
+      title: "Apply available filters",
+      text: "Open Filters. Fill in any required values and activate the optional filters you need. Choose Apply filters to update the tiles.",
+      tip: "The author decides which filters are available. This example uses Order status to show only shipped orders.",
+      scene: filterScene(true),
+      states: ["panel", "activated", "value", "applied"],
+      actions: [
+        { target: "filters", label: "Filters", caption: "Open the dashboard’s filters.", state: "panel" },
+        { target: "activate-filter", label: "Activate", caption: "Activate the optional Order status filter.", state: "activated" },
+        { target: "filter-value", label: "Order status", caption: "Select shipped.", state: "value" },
+        { target: "apply-filters", label: "Apply filters", caption: "Apply the filter to the tiles.", state: "applied" },
+      ],
+      idleText: "Narrow the report using a filter offered by its author.",
+      staticText: "Only shipped orders appear in the chart.",
+      completeText: "Filter applied. Replaying the example…",
+    },
+    {
+      title: "Explore a chart",
+      text: "Open a tile to expand it. If you have drill-through access, select a chart bar to see Model detail rows for that group.",
+      tip: "The author selects the detail columns. Some reports allow the chart to be viewed without access to the underlying rows.",
+      scene: detailScene(true),
+      states: ["expanded", "detail"],
+      actions: [
+        { target: "expand-tile", label: "Orders by status", caption: "Open the Orders by status chart.", state: "expanded" },
+        { target: "chart-mark", label: "Shipped", caption: "Select the shipped bar to see its detail rows.", state: "detail" },
+      ],
+      idleText: "See how drill-through works when your role allows it.",
+      staticText: "Model detail rows show the IDs of shipped orders.",
+      completeText: "Detail rows opened. Replaying the example…",
     },
   ],
 };

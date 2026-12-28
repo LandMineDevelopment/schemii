@@ -1,5 +1,5 @@
 import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
-import { createSearchableSelect } from "/assets/common/searchable-select.js";
+import { createSearchableSelect } from "#common/searchable-select.js";
 import { closeDetailsMenus, createIconButton, createIconElement } from "./ui.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { sourceLabels } from "./workspace-state.js";
@@ -29,6 +29,9 @@ export function createWorkspacePicker({
   const dialog = byId("workspaces-dialog");
   const filter = byId("workspace-filter");
   const list = byId("workspaces-list");
+  const search = filter.closest("label");
+  const manage = byId("workspace-manage-connections");
+  const rows = new Map();
   const count = byId("workspaces-count");
   const reload = byId("reload-workspaces-button");
   const form = byId("workspace-form");
@@ -38,7 +41,8 @@ export function createWorkspacePicker({
   const connection = byId("workspace-connection");
   const target = byId("workspace-target");
   const schema = createSearchableSelect({
-    label: "PostgreSQL schema", options: [], required: true, noResultsText: "No matching schemas",
+    label: "PostgreSQL schema", options: [], required: true, preserveInvalidInput: true,
+    noResultsText: "No matching schemas",
   });
   byId("workspace-namespace-picker").append(schema.root);
   filter.before(pickerIcon("search"));
@@ -90,6 +94,8 @@ export function createWorkspacePicker({
 
   function renderWorkspaces() {
     if (!dialog.open) return;
+    rows.clear();
+    search.hidden = !state.workspaces.length;
     if (reload.disabled || loadError) {
       count.textContent = "";
       replace(list, loadError
@@ -97,19 +103,34 @@ export function createWorkspacePicker({
         : element("p", { text: "Loading workspaces…" }));
       return;
     }
+    if (!state.workspaces.length) filter.value = "";
+    replace(list, ...state.workspaces.map(workspaceRow));
+    filterWorkspaces();
+  }
+
+  // Connection discovery can finish while a rename or an error disclosure is
+  // active. Update only the affected descriptions and filter membership.
+  function filterWorkspaces() {
+    if (!dialog.open || reload.disabled || loadError) return;
     const query = filter.value.trim().toLowerCase();
-    const matches = state.workspaces.filter(item =>
-      !query || [item.name, describe(item)].some(text => text.toLowerCase().includes(query)));
-    count.textContent = query ? `${matches.length} of ${state.workspaces.length}` : `(${state.workspaces.length})`;
-    replace(list, ...matches.map(workspaceRow));
-    if (matches.length) return;
+    let matches = 0;
+    for (const [workspace, { card, description }] of rows) {
+      const source = describe(workspace);
+      if (description.textContent !== source) description.textContent = source;
+      card.hidden = Boolean(query && !card.querySelector("form") &&
+        ![workspace.name, source].some(text => text.toLowerCase().includes(query)));
+      if (!card.hidden) matches++;
+    }
+    count.textContent = query ? `${matches} of ${rows.size}` : `(${rows.size})`;
+    list.querySelector(".workspace-empty")?.remove();
+    if (matches) return;
     const empty = element("div", { className: "workspace-empty" }, [
       pickerIcon(query ? "search" : "workspaces"),
       element("strong", { text: query ? "No matching workspaces" : "Your designs will appear here" }),
     ]);
     if (query) {
       const clear = element("button", { className: "ui-button compact", type: "button", text: "Clear search" });
-      clear.addEventListener("click", () => { filter.value = ""; renderWorkspaces(); filter.focus(); });
+      clear.addEventListener("click", () => { filter.value = ""; filterWorkspaces(); filter.focus(); });
       empty.append(clear);
     }
     list.append(empty);
@@ -120,15 +141,18 @@ export function createWorkspacePicker({
     const card = element("article", { className: workspace.connectionId ? "workspace-row postgres" : "workspace-row" });
     const heading = element("strong", { text: workspace.name });
     if (current) heading.append(element("span", { text: "Current" }));
-    const details = element("div", { className: "workspace-summary" }, [
-      heading, element("span", { text: describe(workspace) }),
-      element("small", { text: `${workspace.importSummary?.complete ? "Imported · " : ""}Rev ${workspace.revision} · ${formatTimestamp(workspace.updatedAt)}` }),
-    ]);
+    const description = element("span");
+    rows.set(workspace, { card, description });
+    const details = element("div", { className: "workspace-summary" }, [heading, description]);
+    if (current && state.design) details.append(element("small", { text: `Open design revision ${state.design.revision}` }));
+    details.append(element("small", {
+      text: `${workspace.importSummary?.complete ? "Imported · " : ""}Workspace revision ${workspace.revision} · Workspace updated ${formatTimestamp(workspace.updatedAt)}`,
+    }));
     const open = element("button", { className: "ui-button compact", type: "button", text: current ? "Reload" : "Open" });
     open.setAttribute("aria-label", `${open.textContent} ${workspace.name}`);
     open.addEventListener("click", () => enter(workspace));
     const rename = createIconButton({ icon: "edit", label: `Rename ${workspace.name}`, tooltip: "Rename workspace", className: "compact" });
-    rename.addEventListener("click", () => editName(card, workspace));
+    rename.addEventListener("click", () => editName(card, workspace, rename));
     const remove = createIconButton({ icon: "delete", label: `Delete ${workspace.name}`, tooltip: "Delete workspace", className: "compact danger" });
     remove.addEventListener("click", () => askConfirmation({
       title: "Delete workspace",
@@ -150,14 +174,27 @@ export function createWorkspacePicker({
     return card;
   }
 
-  function editName(card, workspace) {
-    const input = element("input", { type: "text", attrs: { value: workspace.name, required: "", maxlength: 128, "aria-label": "Workspace name" } });
+  function editName(card, workspace, rename) {
+    const previous = [...card.children];
+    const id = `rename-${workspace.id}`;
+    const label = element("label", { text: `Rename “${workspace.name}”`, attrs: { for: id } });
+    const input = element("input", { type: "text", attrs: { id, value: workspace.name, required: "", maxlength: 128 } });
     const save = createIconButton({ icon: "save", label: "Save workspace name" });
     save.type = "submit";
     const cancel = createIconButton({ icon: "close", label: "Cancel rename" });
     const errorBox = element("div", { attrs: { role: "status" } });
-    const editor = element("form", { className: "workspace-rename-form" }, [input, save, cancel, errorBox]);
-    cancel.addEventListener("click", renderWorkspaces);
+    const editor = element("form", { className: "workspace-rename-form" }, [label, input, save, cancel, errorBox]);
+    cancel.addEventListener("click", () => {
+      replace(card, ...previous);
+      filterWorkspaces();
+      (card.hidden ? filter : rename).focus();
+    });
+    editor.addEventListener("keydown", event => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    });
     input.addEventListener("input", () => input.setCustomValidity(""));
     editor.addEventListener("submit", async event => {
       event.preventDefault();
@@ -208,6 +245,7 @@ export function createWorkspacePicker({
   }
 
   function syncSubmit() {
+    submit.hidden = !target.hidden && !manage.hidden;
     submit.disabled = submitting || (!target.hidden && (schema.input.disabled || !schema.getValue()));
     submit.textContent = submitting ? "Opening…" : target.hidden ? "Create design" : "Open schema";
   }
@@ -257,12 +295,12 @@ export function createWorkspacePicker({
   function renderWorkspaceConnectionOptions(next = sources) {
     sources = next;
     if (!dialog.open) return;
-    renderWorkspaces();
+    if (!sources.loading && !sources.error) filterWorkspaces();
     if (target.hidden) return;
     if (sources.loading || sources.error) {
       schemas.cancel();
       schema.setDisabled(true);
-      byId("workspace-profiles").hidden = byId("workspace-manage-connections").hidden = true;
+      byId("workspace-profiles").hidden = manage.hidden = true;
       byId("workspace-import-hint").textContent = sources.loading ? "Loading connections…" : "";
       replace(status, sources.error && errorPanel(sources.error, { retryLabel: "Retry", onRetry: refreshSources }));
       return syncSubmit();
@@ -270,7 +308,7 @@ export function createWorkspacePicker({
     const choices = state.connections.filter(item => item.canInspect);
     const available = choices.length > 0;
     byId("workspace-profiles").hidden = connection.disabled = !available;
-    byId("workspace-manage-connections").hidden = available;
+    manage.hidden = available;
     byId("workspace-import-hint").textContent = available
       ? "Open your saved design or import this schema. Edits stay in Schemii until you apply a migration."
       : "Add a PostgreSQL connection to import a schema.";
@@ -304,6 +342,7 @@ export function createWorkspacePicker({
     const connectionId = connection.value;
     const chosen = selectedProfile;
     const namespace = schema.getValue();
+    if (!local && (!namespace || !schema.input.reportValidity())) return;
     if (local && !name) {
       nameInput.setCustomValidity("Enter a workspace name.");
       nameInput.reportValidity();
@@ -354,7 +393,7 @@ export function createWorkspacePicker({
     openDialog(dialog);
     refreshSources();
     chooseSource();
-    if (target.hidden) renderWorkspaces();
+    renderWorkspaces();
     if (create) nameInput.focus();
     else if (state.workspaces.length && matchMedia("(min-width: 781px) and (pointer: fine)").matches) filter.focus();
   }
@@ -372,8 +411,8 @@ export function createWorkspacePicker({
   }
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("pageshow", event => { if (event.persisted) resume(); });
-  filter.addEventListener("input", renderWorkspaces);
-  byId("workspace-manage-connections").addEventListener("click", openConnections);
+  filter.addEventListener("input", filterWorkspaces);
+  manage.addEventListener("click", openConnections);
   byId("workspace-mode").addEventListener("change", chooseSource);
   nameInput.addEventListener("input", () => nameInput.setCustomValidity(""));
   connection.addEventListener("change", () => { schema.setValue(""); void loadSchemas(); });

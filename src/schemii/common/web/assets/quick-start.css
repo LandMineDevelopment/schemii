@@ -5,6 +5,11 @@
 .quick-start-head h2 { margin: 0; font-size: 20px; letter-spacing: -.02em; }
 .quick-start-count { flex: none; color: var(--muted); font: var(--ui-type-label) var(--font-mono); }
 .quick-start-pages { min-height: 0; overflow-y: auto; }
+.quick-start-more {
+  color: var(--accent);
+  text-wrap: balance;
+  font-size: var(--ui-type-helper);
+}
 .quick-start-page { padding: 20px 24px 22px; }
 .quick-start-scene { position: relative; height: 300px; overflow: hidden; isolation: isolate; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--canvas); }
 .quick-start-scene :is(.qs-s-brand-mark, .qs-r-brand-mark) { border: 0; background: var(--brand-mark) center / contain no-repeat; }

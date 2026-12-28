@@ -443,7 +443,12 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     else if (schema) preview();
     else {
       editor = importEditor(original.view.catalog);
-      if (editor) edit();
+      if (editor) {
+        const clearValidation = () => { status.textContent = ""; };
+        editor.node.addEventListener("input", clearValidation);
+        editor.node.addEventListener("change", clearValidation);
+        edit();
+      }
       else show("Import rows", ["No supported writable tables in this diagram."]);
     }
   }

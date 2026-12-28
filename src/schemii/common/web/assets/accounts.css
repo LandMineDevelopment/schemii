@@ -49,7 +49,7 @@ body:not(.account-entry) #accounts-main:not([class]) { padding: 40px; display: g
 .account-entry .ui-brand { width: fit-content; flex-wrap: wrap; gap: 8px 12px; }
 .account-entry .ui-brand-mark { width: 40px; height: 40px; }
 .account-entry .ui-brand strong { font-size: 28px; }
-.account-entry .ui-brand::after { content: "PostgreSQL workbench"; width: 100%; color: var(--muted); font: 13px var(--font-mono); }
+.account-entry .ui-brand::after { content: "PostgreSQL and managed database files"; width: 100%; color: var(--muted); font: 13px var(--font-mono); }
 .account-entry #accounts-main { width: 100%; max-width: 520px; padding: clamp(32px, 5vw, 64px); place-self: center; }
 .account-entry h1 { margin: 10px 0; font-size: clamp(26px, 3vw, 32px); text-wrap: balance; }
 .account-entry .ui-eyebrow, .account-profile .ui-eyebrow { color: var(--accent); }

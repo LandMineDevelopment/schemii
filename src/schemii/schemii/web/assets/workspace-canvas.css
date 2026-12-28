@@ -43,7 +43,13 @@
 .catalog-state { position: absolute; z-index: 15; inset: 0; display: grid; place-items: center; padding: 18px; pointer-events: none; }
 .catalog-state:empty { display: none; }
 .catalog-state > * { max-height: 100%; overflow: auto; pointer-events: auto; cursor: auto; }
-.catalog-state > .error-panel { max-width: 480px; }
+.catalog-state:has(> .error-panel) {
+  z-index: 21;
+  grid-template-rows: minmax(0, 1fr);
+  place-items: start center;
+  padding: 10px;
+}
+.catalog-state > .error-panel { max-width: min(100%, 480px); }
 .catalog-state .state-card strong { font-size: 19px; }
 .catalog-state .state-card:not(.loading) .ui-state__mark { font-size: 18px; }
 .conflict-banner, .relationship-output {
@@ -64,7 +70,7 @@
   transform: translateX(-50%);
   cursor: default;
 }
-.conflict-banner { max-height: calc(100% - 20px); overflow: auto; color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg); flex-wrap: wrap; }
+.conflict-banner { z-index: 21; max-height: calc(100% - 20px); overflow: auto; color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg); flex-wrap: wrap; }
 .conflict-banner span { flex: 1 1 220px; }
 .relationship-authoring-banner {
   grid-area: 1 / 2;
@@ -135,8 +141,7 @@
 @media (max-width: 680px) {
   .tables-workspace { --control-height: 46px; }
   /* Recovery must stay actionable when a short screen puts the bottom sheet under it. */
-  .conflict-banner { z-index: 21; }
-  .diagram-controls { gap: 4px; padding-inline: 8px; }
+    .diagram-controls { gap: 4px; padding-inline: 8px; }
   #diagram-summary { display: none; }
   .relationship-authoring-banner { gap: 6px; }
   .table-card { width: min(302px, calc(100vw - 34px)); }
