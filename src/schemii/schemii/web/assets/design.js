@@ -1,3 +1,4 @@
+import { supportsIdentity } from "./column-type-analysis.js";
 import { quoteSqlIdentifier } from "./sql-identifier.js";
 
 function columnMap(design) {
@@ -21,7 +22,6 @@ function tableCatalogEntry(table, columns, triggers = []) {
     name: key.name,
     columns: key.columnIds.map(id => columns.get(id)?.name || id),
     definition: keyDefinition(key, columns),
-    validated: true,
     deferrable: false,
     initiallyDeferred: false,
   }));
@@ -51,7 +51,6 @@ function tableCatalogEntry(table, columns, triggers = []) {
       name: check.name,
       columns: (check.columnIds || []).map(id => columns.get(id)?.name || id),
       definition: check.expression,
-      validated: true,
       deferrable: false,
       initiallyDeferred: false,
     })),
@@ -61,7 +60,6 @@ function tableCatalogEntry(table, columns, triggers = []) {
         name: column.notNullConstraintName,
         columns: [column.name],
         definition: "NOT NULL",
-        validated: true,
         deferrable: false,
         initiallyDeferred: false,
       })),
@@ -72,7 +70,6 @@ function tableCatalogEntry(table, columns, triggers = []) {
       method: index.method,
       columns: index.columnIds.map(id => columns.get(id)?.name || id),
       unique: index.unique,
-      valid: true,
       predicate: index.predicate,
       expression: index.expression,
       definition: [
@@ -159,7 +156,6 @@ export function designToCatalog(workspace, design) {
         onUpdate: relationship.onUpdate,
         onDelete: relationship.onDelete,
         matchType: "SIMPLE",
-        validated: true,
         deferrable: relationship.deferrable,
         initiallyDeferred: relationship.initiallyDeferred,
         definition: `${source.name} → ${target.name}`,
@@ -256,6 +252,9 @@ function normalizedColumns(columnValues) {
     const behaviors = [column.defaultExpression, column.identity, column.generatedExpression].filter(value => value !== null && value !== undefined);
     if (behaviors.length > 1) throw new Error(`Choose one value behavior for “${column.name}”.`);
     if (column.identity && !["always", "by_default"].includes(column.identity)) throw new Error(`Choose a valid identity behavior for “${column.name}”.`);
+    if (column.identity && !supportsIdentity(column.dataType)) {
+      throw new Error(`Identity for “${column.name}” requires smallint, integer or bigint.`);
+    }
     if (column.defaultExpression) validateExpression(column.defaultExpression, `default for “${column.name}”`);
     if (column.generatedExpression) validateExpression(column.generatedExpression, `generated expression for “${column.name}”`);
   }

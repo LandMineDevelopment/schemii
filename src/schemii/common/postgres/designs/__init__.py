@@ -70,4 +70,5 @@ class Designs:
             )
         if format != "sql":
             raise DesignValidationError("Unknown design export format")
+        validate_content(document)
         return creation_sql(document, include_drops)

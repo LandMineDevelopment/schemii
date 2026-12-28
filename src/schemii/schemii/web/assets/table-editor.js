@@ -1,7 +1,7 @@
 import { element, errorPanel, replace } from "#common/dom.js";
 import { updateDesignTable } from "./design.js";
 import { api } from "./api.js";
-import { columnTypeKey, createColumnTypeAnalysis } from "./column-type-analysis.js";
+import { columnTypeKey, createColumnTypeAnalysis, supportsIdentity } from "./column-type-analysis.js";
 import { createIconButton } from "/assets/common/ui.js";
 import { createSearchableSelect } from "/assets/common/searchable-select.js";
 import { installSortableList } from "/assets/common/sortable.js";
@@ -246,6 +246,7 @@ export function createTableEditor({
     typeInput.addEventListener("change", () => {
       typeSelector.setOptions(typeOptions(typeInput.value));
       syncTypeModifierEditor({ expand: true });
+      syncBehavior();
       scheduleTypeAnalysis();
     });
     const nullableInput = element("input", { type: "checkbox", dataset: { designColumnNullable: "" } });
@@ -261,15 +262,8 @@ export function createTableEditor({
       ["generated", "Generated from columns"],
     ];
     for (const [value, label] of behaviorOptions) behaviorSelect.append(element("option", { text: label, attrs: { value } }));
-    behaviorSelect.value = generatedExpression
-      ? "generated"
-      : identity === "always"
-        ? "identity_always"
-        : identity === "by_default"
-          ? "identity_by_default"
-          : defaultExpression
-            ? "default"
-            : "none";
+    behaviorSelect.value = generatedExpression ? "generated"
+      : identity ? `identity_${identity}` : defaultExpression ? "default" : "none";
     const expressionInput = element("input", {
       attrs: { maxlength: "262144", autocomplete: "off", value: generatedExpression || defaultExpression || "" },
       dataset: { designColumnExpression: "" },
@@ -297,6 +291,12 @@ export function createTableEditor({
       const generated = behaviorSelect.value === "generated";
       const defaulted = behaviorSelect.value === "default";
       const identityBehavior = behaviorSelect.value.startsWith("identity_");
+      const compatible = supportsIdentity(typeInput.value);
+      for (const option of behaviorSelect.options) {
+        if (option.value.startsWith("identity_")) option.disabled = !compatible;
+      }
+      behaviorSelect.setCustomValidity(identityBehavior && !compatible
+        ? "Choose smallint, integer or bigint for identity, or select another value behavior." : "");
       expressionField.hidden = !generated && !defaulted;
       expressionTitle.textContent = generated ? "Generation expression" : "Default expression";
       expressionHelp.hidden = !generated;

@@ -559,7 +559,7 @@ const migrationReview = createMigrationReviewController({
     resolve: elements.resolveMigrationButton,
     apply: elements.applyMigrationButton,
   },
-  getContext: () => ({ workspace: state.activeWorkspace, design: state.design }),
+  getContext: () => ({ workspace: state.activeWorkspace, design: state.design, connections: state.connections }),
   reloadWorkspace: loadActiveDesign,
   confirm: askConfirmation,
   notify: showToast,

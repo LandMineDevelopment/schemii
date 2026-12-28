@@ -274,7 +274,7 @@ export function renderInspector({
     const editableCheck = desired && constraint.designId && constraint.displayKind === "Check";
     return itemCard(constraint.name, constraint.displayKind, [
       ["Columns", constraint.columns],
-      ["Validated", constraint.validated],
+      ...(desired ? [] : [["Validated", constraint.validated]]),
       ["Deferrable", constraint.deferrable],
       ["Initially deferred", constraint.initiallyDeferred],
     ], constraint.definition, editableKey ? [
@@ -296,7 +296,7 @@ export function renderInspector({
     ["Columns", index.columns || []],
     ["Expression", index.expression],
     ["Unique", index.unique],
-    ["Valid", index.valid],
+    ...(desired ? [] : [["Valid", index.valid]]),
     ["Predicate", index.predicate],
   ], index.definition, desired && index.designId ? [
     ...(onEditIndex ? [actionButton("Edit", () => onEditIndex(index))] : []),
@@ -335,7 +335,7 @@ export function renderInspector({
       ["On update", relationship.onUpdate],
       ["On delete", relationship.onDelete],
       ["Match", relationship.matchType],
-      ["Validated", relationship.validated],
+      ...(desired ? [] : [["Validated", relationship.validated]]),
       ["Deferrable", relationship.deferrable],
       ["Initially deferred", relationship.initiallyDeferred],
     ], relationship.definition, desired ? [

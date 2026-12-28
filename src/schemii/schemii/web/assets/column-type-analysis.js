@@ -20,6 +20,14 @@ export function columnTypeKey(value) {
   return `builtin:${base}${modifier}${match[4].replace(/\s/g, "")}`;
 }
 
+export function supportsIdentity(type) {
+  const source = String(type ?? "").trim();
+  if (["builtin:smallint", "builtin:integer", "builtin:bigint"].includes(columnTypeKey(source))) return true;
+  // Schema-qualified and quoted builtins use PostgreSQL's internal names.
+  const name = source.replace(/"(pg_catalog|int[248])"/g, "$1");
+  return /^(?:pg_catalog\s*\.\s*)?int[248]$/i.test(name);
+}
+
 /** One inspector population owns baseline discovery, a serial queue and errors. */
 export function createColumnTypeAnalysis({
   workspaceId, design, loadHistory, analyze, isActive, onStatus = () => {},

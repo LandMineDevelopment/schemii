@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
 from schemii.common.backends import BackendUnavailableError, registry
-from schemii.common.backends.ddl import DDLDialect, MigrationWarning
-from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.ddl import DDLDialect, DDLPlanningError, MigrationWarning
+from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
 from schemii.common.backends.schema import SchemaModel
 from schemii.schemii.designs.importer import ImportedDesign, import_catalog
 
@@ -476,7 +476,10 @@ def reconcile_designs(
     try:
         merged = SchemiiDesignContent.model_validate(merged_document)
         dialect.validate_design(merged)
-    except ValueError as error:
+    except (ValueError, DesignValidationError) as error:
+        if merged == desired and resolutions is None:
+            raise DDLPlanningError("invalid_design", str(error)) from error
+        merged = None
         merger.conflicts.append(
             MigrationConflict(
                 id=_identifier("mcf", "schema.structure", str(error)),
@@ -484,9 +487,6 @@ def reconcile_designs(
                 object_kind="schema",
                 object_path="schema.structure",
                 summary=f"The combined schema is invalid: {error}",
-                baseline_value=None,
-                design_value=None,
-                live_value=None,
                 allowed_resolutions=["pull_live"],
             )
         )
