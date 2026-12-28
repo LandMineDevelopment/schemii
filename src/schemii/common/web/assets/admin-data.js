@@ -116,6 +116,17 @@ export function accountPatch(expected, next) {
   return patch;
 }
 
+export function accountGrantChecks(previous, patch) {
+  const checks = [...(patch.expected_roles || [])];
+  // A smaller direct grant can accompany an account-wide increase in access.
+  const activation = (previous?.disabled && patch.disabled === false)
+    || (patch.is_admin && !previous?.is_admin) || checks.length > 0;
+  if (patch.direct_access && (activation || needsGrantCheck(previous?.direct_access, patch.direct_access))) {
+    checks.push(patch.direct_access);
+  }
+  return checks;
+}
+
 export function checkSavedSubject(records, id, expected, kind) {
   const record = records.find(item => item.id === id);
   const saved = record && editableSubject(kind, record);

@@ -4,7 +4,7 @@ import { button as btn, field, check } from './accounts-controls.js';
 import { lookupWarning, paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
 import {
-  POOL, accountPatch, canAssign, checkSavedSubject, editableSubject, grantSummary, managedGrants, needsGrantCheck, reviewedRole, sourceLabel,
+  POOL, accountGrantChecks, accountPatch, canAssign, checkSavedSubject, editableSubject, grantSummary, managedGrants, needsGrantCheck, reviewedRole, sourceLabel,
 } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -178,9 +178,9 @@ export function editSubject(
       signal.throwIfAborted();
       let result;
       try {
-        const changing = [...(payload.expected_roles || [])];
-        const edited = isRole ? payload : payload.direct_access;
-        if (needsGrantCheck(isRole ? expected : expected?.direct_access, edited)) changing.push(edited);
+        const changing = isRole
+          ? (needsGrantCheck(expected, payload) ? [payload] : [])
+          : accountGrantChecks(expected, payload);
         const files = new Set(changing.flatMap(managedGrants).map(grant => grant.connection_id).filter(id => {
           const source = sources?.get(id);
           return source?.mode !== 'server' && canAssign(source);

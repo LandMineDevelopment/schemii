@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { requestJson } from '#common/http.js';
-import { needsGrantCheck } from '#common/admin-data.js';
+import { accountGrantChecks, needsGrantCheck } from '#common/admin-data.js';
+
+test('activating an account rechecks the files retained in a reduced direct grant', () => {
+  const grant = { owner_id:'owner', connection_id:'profile', allow_authoring:true };
+  const retained = { connections:[grant], dashboards:[], capabilities:[] };
+  const user = { disabled:true, is_admin:false, direct_access:{ ...retained, connections:[{...grant,allow_ai:true}] } };
+  const role = { id:'other', connections:[], dashboards:[], capabilities:[] };
+  assert.deepEqual(accountGrantChecks(user, {direct_access:retained}), []);
+  for (const patch of [{disabled:false}, {is_admin:true}, {role_ids:[role.id],expected_roles:[role]}]) {
+    const additions = patch.expected_roles || [];
+    assert.deepEqual(accountGrantChecks(user, patch), additions);
+    assert.deepEqual(accountGrantChecks(user, {...patch,direct_access:retained}), [...additions, retained]);
+  }
+});
 
 test('removing rights and unchanged memberships do not require a mounted source', () => {
   const grant = { owner_id: 'owner', connection_id: 'profile', allow_authoring: true };
