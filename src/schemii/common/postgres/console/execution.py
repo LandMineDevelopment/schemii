@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
+from math import isfinite
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -17,6 +18,7 @@ from schemii.common.backends.console import (
     ConsoleTransactionScript,
     MAX_CONSOLE_STATEMENTS,
 )
+from schemii.common.backends.files import real_text
 
 MAX_CONSOLE_CELL_BYTES = 256 * 1024
 
@@ -228,7 +230,13 @@ def validate_transaction_statements(
 def json_console_value(value: Any, *, maximum_bytes: int = MAX_CONSOLE_CELL_BYTES) -> Any:
     """Convert common psycopg values to stable JSON without losing precision."""
 
-    if value is None or type(value) in {bool, int, float, str}:
+    # Match the managed adapters' wire format, including nested array/JSON
+    # values. JSON clients round unsafe integers and cannot represent NaN/Inf.
+    if type(value) is int and abs(value) >= 2**53:
+        converted: Any = str(value)
+    elif type(value) is float and not isfinite(value):
+        converted = real_text(value)
+    elif value is None or type(value) in {bool, int, float, str}:
         converted = value
     elif isinstance(value, Decimal):
         converted = str(value)

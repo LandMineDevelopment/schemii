@@ -27,3 +27,11 @@ export function createElapsedTimer({ onTick, now = () => performance.now(), sche
     get running() { return started !== null; },
   };
 }
+
+export function timeoutText(label, observed, configured) {
+  const ms = observed ?? configured;
+  if (ms == null) return null;
+  const name = observed == null ? `Configured ${label.toLowerCase()}` : label;
+  const value = ms === 0 ? "unlimited" : ms < 1000 ? `${ms} ms` : `${formatElapsed(ms)} (${ms} ms)`;
+  return `${name} timeout: ${value}`;
+}

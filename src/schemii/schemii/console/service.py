@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import csv
-import io
 import logging
 import threading
 from contextlib import contextmanager, nullcontext
@@ -24,6 +22,7 @@ from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.activity import report_progress
 from schemii.common.query_executions.cancellation import WorkerSession, check_query_authority
+from schemii.schemii.console.csv_export import csv_batch
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from schemii.common.metadata.limit_events import (
     LimitEventNotice,
@@ -1298,6 +1297,8 @@ class ConsoleService:
             state = self._activity.setdefault(execution_id, {})
             if phase in {"preparing", "executing"}:
                 state["completedStatementIndexes"] = []
+            if phase == "exporting":
+                state["exportedRows"] = 0
             state.update(phase=phase, statementIndex=statement_index, started=started,
                          active=state.get("active", 0) + 1)
         def progress(index, completed):
@@ -1347,7 +1348,7 @@ class ConsoleService:
             "phase": state.get("phase", receipt.status),
             "statementIndex": state.get("statementIndex"),
             "completedStatementIndexes": state.get("completedStatementIndexes", receipt.completed_statement_indexes),
-            "fetchedRows": state.get("fetchedRows", 0),
+            "fetchedRows": state.get("exportedRows" if state.get("phase") == "exporting" else "fetchedRows", 0),
             "elapsedMs": int((time.monotonic() - state["started"]) * 1000) if active and "started" in state else state.get("elapsedMs", 0),
             "cancellable": active,
             "transactionStatus": None,
@@ -1478,10 +1479,9 @@ class ConsoleService:
                     # Streaming can outlive the receipt or its grant. Keep these
                     # live checks separate from the request's initial admission.
                     check()
-                    buffer = io.StringIO(newline="")
-                    writer = csv.writer(buffer)
+                    managed = is_file_id(record.target.connection_id) and active.lease is not None
                     names = [column.name for column in result.query.columns]
-                    if is_file_id(record.target.connection_id) and active.lease is not None:
+                    if managed and active.lease is not None:
                         # Even an empty result exposes source metadata. Validate the
                         # lease and schema before returning its first CSV bytes.
                         with export.fetching(active.fetch_lock) as accepted:
@@ -1491,8 +1491,7 @@ class ConsoleService:
                                 active.lease.has_buffered_rows(result.query.statement_index, session=session)
                         names = [csv_header(name) for name in names]
                         check()
-                    writer.writerow(names)
-                    header = buffer.getvalue().encode("utf-8")
+                    header = csv_batch([names], encoded=True)
                     self._reads.check_delivery(active)
                     yield header
                     row_count = result.query.row_count
@@ -1500,7 +1499,7 @@ class ConsoleService:
                         if active.lease is None:
                             check()
                             rows = result.query.rows[
-                                offset : offset + result.page_size
+                                offset : offset + self._row_page_size
                             ]
                         else:
                             with export.fetching(active.fetch_lock) as accepted:
@@ -1510,20 +1509,17 @@ class ConsoleService:
                                 with self._execution_session(record, access, export=True, check_session=check_session) as session:
                                     fetch_started = True
                                     rows = active.lease.export_page(
-                                        result.query.statement_index, offset, result.page_size, session=session
+                                        result.query.statement_index, offset, self._row_page_size, session=session
                                     )
-                            with self._active_targets_lock:
-                                state["fetchedRows"] = state.get("fetchedRows", 0) + len(rows)
                         if not rows:
                             break
                         # A grant may be revoked while PostgreSQL fetches a batch.
-                        buffer = io.StringIO(newline="")
-                        writer = csv.writer(buffer)
-                        writer.writerows(rows)
-                        chunk = buffer.getvalue().encode("utf-8")
+                        chunk = csv_batch(rows, encoded=managed)
                         check()
                         yield chunk
                         offset += len(rows)
+                        with self._active_targets_lock:
+                            state["exportedRows"] = offset
                     with self._active_targets_lock:
                         indexes = state.setdefault("completedStatementIndexes", [])
                         if result.query.statement_index not in indexes:

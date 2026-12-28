@@ -1,10 +1,8 @@
 export function csvCell(value) {
-  const text = value == null
-    ? ""
-    : typeof value === "object"
-      ? JSON.stringify(value)
-      : String(value);
-  return `"${String(text ?? "").replaceAll('"', '""')}"`;
+  if (value == null) return "\\N";
+  const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+  const escaped = /^\\+N$/.test(text) ? "\\" + text : text;
+  return '"' + escaped.replaceAll('"', '""') + '"';
 }
 
 export function serializeCsv(columns, rows) {

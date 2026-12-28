@@ -26,7 +26,7 @@ function progressText({ page, summary, loadingMore }) {
 }
 
 /** The grid is replaced only when its visible result or first page changes. */
-export function createResultView({ results, onPaneRequest, retry, exportResult, onCompare }) {
+export function createResultView({ results, onPaneRequest, retry, exportResult, onCompare, managedAvailable }) {
   let visible = null;
   // Only the current and most recently visited grids. Never retain a card
   // after its result is released, even if the query itself stays open.
@@ -54,12 +54,22 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     container.append(button);
   }
 
+  function canDownload(tab) {
+    return Boolean(tab?.page && !tab.resultSet.cancellation && (tab.rawSessionId ||
+      (tab.executionId && tab.summary.id && !tab.loadingMore && managedAvailable())));
+  }
+
+  function updateDownload() {
+    const card = cards.get(visible);
+    if (card) card.download.disabled = !canDownload(visible);
+  }
+
   function updateProgress(tab) {
     if (visible !== tab) return;
     const cached = cards.get(tab);
     if (!cached) return;
-    const { progress, download } = cached;
-    download.disabled = Boolean(tab.resultSet.cancellation);
+    const { progress } = cached;
+    updateDownload();
     if (tab.resultSet.cancellation) {
       const count = tab.page.rows.length;
       progress.textContent = `${count} row${count === 1 ? "" : "s"} loaded · Cancelled. Run again to export.`;
@@ -134,5 +144,5 @@ export function createResultView({ results, onPaneRequest, retry, exportResult, 
     if (grid) appendDataGridRows(grid, rows, { rowOffset: tab.page.rows.length });
     else cards.delete(tab); // A previously empty result now needs a table.
   }
-  return { render, show, updateProgress, appendRows, forget: tab => cards.delete(tab) };
+  return { render, show, canDownload, updateDownload, updateProgress, appendRows, forget: tab => cards.delete(tab) };
 }

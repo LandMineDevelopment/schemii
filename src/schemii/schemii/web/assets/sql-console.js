@@ -5,7 +5,7 @@ import { createResultView, statePanel } from "./console-results.js";
 import { createEditorGuide } from "./console-editor.js";
 import { createConsolePaging, isPageCancelled } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
-import { createElapsedTimer, formatElapsed } from "#common/elapsed-time.js";
+import { createElapsedTimer, formatElapsed, timeoutText } from "#common/elapsed-time.js";
 import { ApiError } from "#common/http.js";
 import { element, replace } from "#common/dom.js";
 import { formatDataCell } from "#common/data-grid.js";
@@ -345,17 +345,13 @@ export function createSqlConsole({
           ? `${activity.completedStatementIndexes.length} statements completed`
           : Number.isInteger(currentExecution?.completedStatements)
             ? `${currentExecution.completedStatements} statements completed` : null,
-        activity.fetchedRows == null ? null : `${activity.fetchedRows} rows fetched`,
+        activity.fetchedRows == null ? null : `${activity.fetchedRows} rows ${activity.phase === "exporting" ? "exported" : "fetched"}`,
         activity.transactionStatus ? `Transaction: ${activity.transactionStatus}` : null,
         activity.databaseState,
         activity.waitEvent ? `Waiting: ${activity.waitEventType || "database"} / ${activity.waitEvent}` : null,
         activity.blockerPids?.length ? `Blocked by PID: ${activity.blockerPids.join(", ")}` : null,
-        activity.statementTimeoutMs == null
-          ? (activity.configuredStatementTimeoutMs == null ? null : `Configured statement timeout: ${activity.configuredStatementTimeoutMs === 0 ? "unlimited" : `${activity.configuredStatementTimeoutMs} ms`}`)
-          : `Statement timeout: ${activity.statementTimeoutMs === 0 ? "unlimited" : `${activity.statementTimeoutMs} ms`}`,
-        activity.lockTimeoutMs == null
-          ? (activity.configuredLockTimeoutMs == null ? null : `Configured lock timeout: ${activity.configuredLockTimeoutMs === 0 ? "unlimited" : `${activity.configuredLockTimeoutMs} ms`}`)
-          : `Lock timeout: ${activity.lockTimeoutMs === 0 ? "unlimited" : `${activity.lockTimeoutMs} ms`}`,
+        timeoutText("Statement", activity.statementTimeoutMs, activity.configuredStatementTimeoutMs),
+        timeoutText("Lock", activity.lockTimeoutMs, activity.configuredLockTimeoutMs),
         activity.monitoringMessage,
       ].filter(Boolean);
       activityBody.textContent = parts.join(" · ");
@@ -804,6 +800,7 @@ export function createSqlConsole({
     draft.readOnly = active || busy;
     if (queryTabs) queryTabs.inert = active || busy;
     if (queryDrawerToggle) queryDrawerToggle.disabled = active || busy || !available(current);
+    view.updateDownload();
     updateModeControls();
   }
 
@@ -831,6 +828,7 @@ export function createSqlConsole({
     rename(tab, value) { tab.label = tabName(activeQuery().resultTabs, value, tab, true); },
   });
   const view = createResultView({
+    managedAvailable: () => workspace() && !busy && !operationActive(),
     results, onPaneRequest, exportResult, retry: (tab, next) => paging.retry(tab, next),
     onCompare(record) {
       comparisonPlan = record;
@@ -1481,12 +1479,11 @@ export function createSqlConsole({
 
   function exportResult(tab) {
     const current = workspace();
-    if (tab !== selectedTab(activeQuery()) || tab.resultSet.cancellation) return;
-    if (tab?.rawSessionId && tab.page) {
+    if (tab !== selectedTab(activeQuery()) || !view.canDownload(tab)) return;
+    if (tab.rawSessionId) {
       downloadArtifact("displayed-result.csv", new Blob([rawResultCsv(tab.page)], { type: "text/csv" }));
       return;
     }
-    if (!current || !tab?.executionId || !tab?.summary?.id || busy || operationActive()) return;
     const link = element("a", { attrs: {
       href: api.consoleResultExportUrl(current.id, tab.executionId, tab.summary.id),
       download: `${tab.label.replace(/[^a-z0-9_-]+/gi, "-") || "result"}.csv`,
