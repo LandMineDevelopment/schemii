@@ -1,6 +1,9 @@
 """Working-copy requests, overlapping saves and approval evidence."""
 
 import json
+import sys
+from contextlib import contextmanager
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
@@ -11,6 +14,17 @@ COPIES = "/schemii/working-copies/"
 DIAGRAMS = "/schemii/snapshot-workspaces"
 REVIEWS = "/schemii/working-reviews/"
 REGISTRY = "/admin/schemii-working-copies"
+
+
+@contextmanager
+def stage(timings, name):
+    print(f"working fixture: {name}", file=sys.stderr, flush=True)
+    start = monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = round((monotonic() - start) * 1000, 3)
+        print(f"completed {name} in {timings[name]} ms", file=sys.stderr, flush=True)
 
 
 def batch(*rows):
@@ -143,6 +157,7 @@ class Reviews:
             self.api(self.user, "POST", decision, dict(approval, confirmed=False), 422)
             # Rejected confirmation left the proposal pending. Status cannot submit it.
             self.check_approval(status, lookup, unresolved, "pending")
+            print("working fixture: confirmed approval", file=sys.stderr, flush=True)
             receipt = self.api(self.user, "POST", decision, approval, 201)
             assert receipt["status"] == "succeeded" and provider.round == 4
             assert self.api(self.user, "POST", status, lookup) == dict(
@@ -166,6 +181,7 @@ class Reviews:
         return decision, approval, dict(**self.who, approval=attempt)
 
     def conflicted_approval(self, chat, message, status, unresolved):
+        print("working fixture: conflicting approval", file=sys.stderr, flush=True)
         decision, approval, lookup = self.request_rebuild(chat, message)
         review = message["workingSource"]["review"]
         store = self.user.app.state.services.workspaces
