@@ -10,14 +10,14 @@ from typing import TYPE_CHECKING
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id
-from schemii.common.connections.operations import TargetChangedError, TargetOperation, TargetPermissions
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetOperation, TargetPermissions
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemoo.store import ModelNotFoundError
 from .admission import admit_source
 from .dashboard_models import Dashboard
-from .dashboard_store import DashboardNotFoundError
+from .dashboard_store import DashboardNotFoundError, InMemoryDashboardRepository
 from .report_decision import inventory_decision, read_author, read_decision, read_owned_dashboard
 
 if TYPE_CHECKING:
@@ -103,11 +103,11 @@ class _ReportTarget:
     """One report request. Never retain a resolved connection or authorize by binding alone."""
 
     services: "ApplicationServices"
+    binding: TargetBinding | None = None
     product = "schemer"
     report_only = False
     supports_export = False
-    # Only the assistant sets this on the fresh access for one action.
-    # Console reuses that access after claim and before each statement.
+    # Console rechecks the assistant's per-action contributors before each statement.
     check_contributors = None
     permissions = None
 
@@ -190,7 +190,6 @@ class ReportAccess(_ReportTarget):
         self.operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
         if export and not self.grant["can_export"]:
             raise _forbidden()
-        self.binding = None
         self.source, _ = self._compare_source(profile, source, grant, self.operation)
         self._model = None
 
@@ -221,8 +220,10 @@ class ReportAccess(_ReportTarget):
             if row["model_id"] != self.model_id:
                 raise _changed()
         else:
+            if not isinstance(self.services.dashboards, InMemoryDashboardRepository):
+                raise _changed()
             dashboard_revision = self.services.dashboards.revision(self.grant["owner_id"], self.resource_id)
-            profile = self.services.connections.get(self.connection_owner_id, connection_id)
+            profile = self.services.connections.get(self.grant["connection_owner_id"], connection_id)
             source = self.services.connections.get(self.source.owner_id, self.source.profile_id)
         if dashboard_revision != self.dashboard.revision:
             raise ApiProblem(409, "dashboard_revision_conflict", "The dashboard changed. Reload the report.")
@@ -237,6 +238,8 @@ class ReportAccess(_ReportTarget):
         return binding
 
     def current_model(self):
+        if self.services.models is None:
+            raise _changed()
         current = self.services.models.get(self.grant["owner_id"], self.model_id)
         if ((current.connection_owner_id or current.owner_id) != self.source.owner_id
                 or current.connection_id != self.source.profile_id or current.database != self.profile.database):
@@ -422,7 +425,6 @@ class OwnerReportAccess(_ReportTarget):
         self.connection_owner_id = actor
         self.connections = services.connections.for_product("schemer")
         self.store = _postgres_store(auth)
-        self.binding = None
         self.operation = TargetOperation.REPORT_EXPORT if export else TargetOperation.REPORT_READ
 
     def _authorize(self, actor, connection_id=None, *, identity_only=False):
