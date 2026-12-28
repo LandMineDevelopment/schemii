@@ -365,6 +365,33 @@ def preview(access, profile, session, binding):
         assert plan.table == "parts" and plan.rows == 2
 
 
+def unavailable_history(state, chat):
+    from schemii.common.connections.handoff import Intent
+    from schemii.product_placement import resolve
+
+    with state.metadata.connection_factory() as db, db.cursor() as cursor:
+        def select(actor, verb):
+            return resolve(state.caller.connections, cursor, actor, state.file_session,
+                           Intent("assistant.schemii." + verb, chat))
+
+        # Use a missing attachment, then a provider that cannot accept one.
+        cursor.execute(
+            """UPDATE schemii.ai_turn_continuations s
+               SET state=jsonb_set(s.state,'{workingSource,connectionId}',to_jsonb(%s::text))
+               FROM schemii.ai_turns t WHERE t.id=s.turn_id AND t.chat_id=%s""",
+            ("work_" + uuid4().hex, chat),
+        )
+        assert cursor.rowcount == 1
+        assert select(ACTOR, "activity") is None
+        refused(PermissionError, select, ACTOR, "continue")
+        db.rollback()
+        cursor.execute("UPDATE schemii.ai_chats SET provider_id='opencode' WHERE id=%s", (chat,))
+        assert select(ACTOR, "proposals") is None
+        refused(PermissionError, select, ACTOR, "continue")
+        refused(PermissionError, select, "other", "activity")
+        db.rollback()
+
+
 def exercise_attachment(owners, call, caller, remote, key, stage):
     import owner_custody
     import owner_files
@@ -397,6 +424,7 @@ def exercise_attachment(owners, call, caller, remote, key, stage):
             route, destination = call(caller, attachment, chat, profile, None, None, True, history)
             assert destination == stamp.owner
             call(remote, attachment, chat, profile, route, alias, True, history)
+        call(caller, unavailable_history, chat)
         call(remote, detach)
     # Failed processes are reaped by Owners. A second send to a dead worker
     # would replace its original redacted failure with a broken pipe.

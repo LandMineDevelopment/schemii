@@ -86,6 +86,8 @@ def _workspace(cursor, actor, chat, verb, item):
     if row["provider_id"] not in {"openai", "openai-codex"} or not is_working_id(
         profile
     ):
+        if verb in _HISTORY:
+            return None
         raise PermissionError
     return profile, actions, versions, verb
 
@@ -131,8 +133,9 @@ def resolve_assistant(sources, cursor, actor, session, intent, *, author, model)
         reading = verb in _HISTORY
         try:
             plan = author(sources, cursor, actor, session, product, profile, actions)
-        except ConnectionNotFoundError:
-            # A revoked attachment is redacted by the host conversation.
+        except (ConnectionNotFoundError, PermissionError):
+            # The chat already belongs to this actor. Its history handler
+            # redacts a revoked or deleted attachment, preserving Dismiss.
             if reading:
                 return None
             raise
