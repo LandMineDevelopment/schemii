@@ -1,6 +1,8 @@
-import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
-import { sourceLabels } from "./workspace-state.js";
-import { quoteSqlIdentifier } from "./sql-identifier.js";
+import { element, errorPanel, replace } from "#common/dom.js";
+import {
+  badge, migrationConfirmation, migrationDestination, migrationReceipt, renderExecution,
+  renderOverview, reviewSection, sentence, updateOverview,
+} from "./migration-status.js";
 import { createIconButton } from "./ui.js";
 
 const RUNNING_EXECUTION_STATUSES = new Set(["reserved", "applying"]);
@@ -8,31 +10,6 @@ const RECOVERABLE_EXECUTION_STATUSES = new Set(["uncertain", "reconciliation_req
 
 export function migrationWorkspaceEligible(workspace, design) {
   return Boolean(design && workspace?.connectionId && workspace.database && workspace.namespace);
-}
-
-export function migrationDestination({ workspace, connections = [] }) {
-  const profile = connections.find(item => item.id === workspace.connectionId);
-  const connection = profile ? sourceLabels(connections)(profile) : workspace.connectionId;
-  const identifier = name => /^[a-z_][a-z0-9_]*$/.test(name) ? name : quoteSqlIdentifier(name);
-  return `${connection} · ${identifier(workspace.database)}.${identifier(workspace.namespace)}`;
-}
-
-export function migrationConfirmation(plan) {
-  const risks = [
-    plan.destructive && "destructive changes",
-    plan.requiresExternalChangeAcknowledgement && "preserved external changes",
-    plan.columnOrderRebuilds?.some(rebuild => rebuild.selected) && "physical column reconstruction",
-  ].filter(Boolean);
-  const [step] = plan.steps;
-  const change = plan.steps.length === 1
-    ? `${sentence(step.operation)} ${step.objectKind.replaceAll("_", " ")} · ${step.objectPath}`
-    : `${plan.steps.length} reviewed changes`;
-  return [
-    `Apply to ${plan.destination}?`,
-    change,
-    risks.length && `Includes ${risks.join(" and ")}.`,
-    "PostgreSQL will run the exact displayed SQL in one managed transaction.",
-  ].filter(Boolean).join("\n");
 }
 
 export function migrationStepRisk(step) {
@@ -197,32 +174,6 @@ function displayValue(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function sentence(value) {
-  return String(value || "")
-    .replaceAll("_", " ")
-    .replace(/^./, first => first.toUpperCase());
-}
-
-function badge(text, tone = "") {
-  return element("span", { className: `migration-badge${tone ? ` ${tone}` : ""}`, text });
-}
-
-function reviewSection(title, count, children, className = "", action = null) {
-  const section = element("section", { className: `migration-section${className ? ` ${className}` : ""}` });
-  const header = element("header");
-  header.append(element("h3", { text: title }));
-  if (action) {
-    const actions = element("div", { className: "migration-section-actions" });
-    if (count !== null) actions.append(element("span", { text: count }));
-    actions.append(action);
-    header.append(actions);
-  } else if (count !== null) {
-    header.append(element("span", { text: count }));
-  }
-  section.append(header, ...children);
-  return section;
-}
-
 function renderMessages(title, messages, tone = "") {
   if (!messages?.length) return null;
   const items = messages.map(message => {
@@ -279,7 +230,7 @@ function renderSteps(plan) {
     if (!risks.childElementCount) risks.append(badge(step.objectKind));
     return details;
   });
-  return reviewSection("Ordered PostgreSQL changes", String(steps.length), steps);
+  return reviewSection("Ordered PostgreSQL changes", String(steps.length), steps, "migration-sql");
 }
 
 function renderExternalChanges(plan) {
@@ -448,38 +399,13 @@ function renderConflicts(plan, state, updateActions) {
   return reviewSection("Conflicts require a choice", String(conflicts.length), conflicts, "conflicts");
 }
 
-function renderExecution(execution) {
-  const syncing = execution.status === "succeeded" && Boolean(executionRecovery(execution));
-  const status = syncing ? `Workspace sync ${execution.syncStatus}` : sentence(execution.status);
-  const tone = syncing || migrationExecutionNeedsReconciliation(execution)
-    ? "warning"
-    : execution.status === "succeeded" ? "success"
-      : execution.status === "failed" ? "danger" : "active";
-  const section = reviewSection("Migration execution", null, [], `execution ${tone}`);
-  const summary = element("div", { className: "migration-execution-summary" });
-  summary.append(
-    badge(status, tone),
-    element("strong", { text: `${execution.completedStepCount} completed ${execution.completedStepCount === 1 ? "step" : "steps"}` }),
-    element("small", { text: `Updated ${formatTimestamp(execution.updatedAt)}` }),
-  );
-  if (execution.errorCode) summary.append(element("code", { text: execution.errorCode }));
-  if (execution.errorMessage) summary.append(element("p", { text: execution.errorMessage }));
-  if (execution.commitOutcome) summary.append(element("span", { text: `Transaction: ${sentence(execution.commitOutcome)}` }));
-  if (execution.errorCode === "migration_result_mismatch") {
-    summary.append(element("p", {
-      text: "PostgreSQL was rolled back because its inspected result did not match the reviewed design. A fresh review is shown below.",
-    }));
-  }
-  section.append(summary);
-  return section;
-}
-
 export function createMigrationReviewController({
   api, elements, getContext, reloadWorkspace, confirm, notify, notifyError,
 }) {
   const state = {
     plan: null,
     execution: null,
+    receipt: null,
     error: null,
     loading: false,
     needsExecutionLookup: true,
@@ -574,10 +500,15 @@ export function createMigrationReviewController({
     const busy = state.loading || state.submitting;
     const locked = busy || Boolean(action);
     elements.refresh.disabled = locked;
-    elements.body.inert = Boolean(plan && state.loading) || !state.rebuildHelp.hidden;
-    if (plan && !state.loading) {
+    elements.refresh.hidden = Boolean(state.error);
+    elements.body.inert = !state.rebuildHelp.hidden;
+    if (plan) {
       for (const section of elements.body.children) {
-        if (section !== executionSection && section.inert !== locked) section.inert = locked;
+        if (section.classList.contains("migration-overview")) {
+          updateOverview(section, plan, state.submitting, state.execution);
+        } else if (section !== executionSection && !section.classList.contains("migration-sql")) {
+          section.inert = locked;
+        }
       }
     }
     elements.resolve.hidden = !plan?.conflicts?.length;
@@ -591,30 +522,6 @@ export function createMigrationReviewController({
     }
     elements.apply.disabled = !canApply();
     elements.apply.textContent = "Apply migration";
-  }
-
-  function renderOverview(plan) {
-    const overview = element("section", { className: "migration-overview" });
-    const title = plan.status === "blocked"
-      ? "Resolve blockers before applying"
-      : !plan.steps.length && plan.complete
-        ? plan.columnOrderRebuilds?.length
-          ? "App order saved; physical reorder is optional"
-          : "PostgreSQL is up to date"
-        : `${plan.steps.length} ${plan.steps.length === 1 ? "change" : "changes"} ready for review`;
-    overview.append(
-      element("div", {}, [
-        element("span", { className: "migration-overview-status" }, [badge(sentence(plan.status), plan.status === "reviewable" ? "success" : "warning")]),
-        element("h3", { text: title }),
-        element("strong", { className: "migration-destination", text: plan.destination }),
-        element("p", { text: `Compared design revision ${plan.designRevision} with baseline ${plan.baselineRevision} and the current PostgreSQL catalog.` }),
-      ]),
-      element("dl", {}, [
-        element("div", {}, [element("dt", { text: "Drift" }), element("dd", { text: sentence(plan.driftStatus) })]),
-        element("div", {}, [element("dt", { text: "Expires" }), element("dd", { text: formatTimestamp(plan.expiresAt) })]),
-      ]),
-    );
-    return overview;
   }
 
   function renderConfirmations(plan) {
@@ -690,7 +597,8 @@ export function createMigrationReviewController({
       renderedPlan = plan;
     }
     executionSection?.remove();
-    executionSection = state.execution ? renderExecution(state.execution) : null;
+    executionSection = state.execution
+      ? renderExecution(state.execution, state.receipt, executionRecovery(state.execution)) : null;
     if (executionSection) elements.body.prepend(executionSection);
     if (state.loading && plan) setStatus(element("span", { text: "Refreshing review…" }));
     updateActions();
@@ -701,7 +609,10 @@ export function createMigrationReviewController({
     state.submitting = false;
     state.error = null;
     state.execution = execution;
-    if (state.plan && execution.commitOutcome === "committed") clearAppliedMigrationReview(state);
+    if (state.plan && execution.commitOutcome === "committed") {
+      state.receipt = migrationReceipt(state.plan, execution);
+      clearAppliedMigrationReview(state);
+    }
     const action = executionRecovery(execution);
     if (action) {
       if (action === "poll") schedulePoll(version, workspaceId, execution.id);
@@ -718,9 +629,6 @@ export function createMigrationReviewController({
         await reloadWorkspace();
         if (!current(version, workspaceId)) return;
         state.loading = false;
-        notify(execution.syncStatus === "conflict"
-          ? "Migration committed. Review the workspace synchronization conflict."
-          : "Migration committed and the workspace baseline was refreshed.");
       } else {
         notify("Migration rolled back. A fresh review is ready to retry.");
       }
@@ -853,6 +761,7 @@ export function createMigrationReviewController({
     const value = context();
     if (!value) return false;
     clearAppliedMigrationReview(state);
+    state.receipt = null;
     state.execution = null;
     state.needsExecutionLookup = true;
     state.submitting = false;
@@ -997,6 +906,7 @@ export function createMigrationReviewController({
       closeRebuildHelp({ restoreFocus: false });
       invalidate();
       clearAppliedMigrationReview(state);
+      state.receipt = null;
       renderedPlan = executionSection = null;
       replace(elements.body);
     },

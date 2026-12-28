@@ -1,10 +1,15 @@
-"""Offline PostgreSQL design and migration boundaries for F01, F02 and F23."""
+"""Offline design and migration boundaries for PostgreSQL."""
 
 from unittest import TestCase
 
 from schemii.common.backends import TargetIdentity, TargetResource, registry
 from schemii.common.backends.ddl import DDLPlan, DDLDialect
-from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
+from schemii.common.backends.design import (
+    DesignColumn,
+    DesignView,
+    DesignValidationError,
+    SchemiiDesignContent,
+)
 from schemii.common.connections.operations import TargetBinding
 
 DIALECT = registry.design_dialect({"engine": "postgresql", "version": 1})
@@ -19,7 +24,7 @@ def table_design(kind="text", **objects):
     return SchemiiDesignContent.model_validate({"tables": [table]})
 
 
-def compare(desired):
+def compare(desired, live=EMPTY):
     identity = TargetIdentity(
         TargetResource("postgresql", ()), None, "profile", 1, "role"
     )
@@ -28,7 +33,7 @@ def compare(desired):
         target_identity={},
         namespace="books",
         catalog_fingerprint="0" * 64,
-        live=EMPTY,
+        live=live,
         desired=desired,
         steps=(),
         conversions=(),
@@ -38,7 +43,7 @@ def compare(desired):
         blockers=(),
     )
     assert isinstance(DIALECT, DDLDialect)
-    return DIALECT.compare_ddl(plan, EMPTY)
+    return DIALECT.compare_ddl(plan, live)
 
 
 class MigrationSources(TestCase):
@@ -128,3 +133,40 @@ class MigrationSources(TestCase):
                     [b.code for b in result.blockers],
                     ["recursive_reference"] if recursive else [],
                 )
+
+    def test_view_dependencies_follow_changed_columns_and_whole_rows(self):
+        for source, dependent in (
+            ("SELECT a.id FROM books.items AS a", False),
+            ("SELECT count(*) FROM books.items", False),
+            ("WITH items AS (SELECT 1 AS label) SELECT label FROM items", False),
+            ("SELECT b.label FROM items a JOIN external.items b ON a.id = b.id", False),
+            ("SELECT label FROM items", True),
+            ("SELECT a.id FROM books.items a WHERE a.label > 0", True),
+            ("SELECT id FROM items JOIN external.prices USING (label)", True),
+            ("SELECT * FROM items", True),
+            ("SELECT a.* FROM books.items a", True),
+            ("SELECT a FROM items a", True),
+        ):
+            with self.subTest(source=source):
+                live = table_design("integer")
+                live.tables[0].columns.append(
+                    DesignColumn(
+                        id="column_" + "9" * 32, name="id", data_type="integer"
+                    )
+                )
+                live.views.append(
+                    DesignView(
+                        id="view_" + "6" * 32,
+                        name="summary",
+                        kind="view",
+                        definition=source,
+                    )
+                )
+                desired = live.model_copy(deep=True)
+                desired.tables[0].columns[0].data_type = "bigint"
+                result = compare(desired, live)
+                self.assertEqual(
+                    [b.code for b in result.blockers],
+                    ["column_type_dependency_requires_review"] if dependent else [],
+                )
+                self.assertEqual(result.remaining_step_count, 0 if dependent else 1)

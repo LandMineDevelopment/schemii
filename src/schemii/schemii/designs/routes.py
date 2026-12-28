@@ -141,8 +141,12 @@ def get_workspace_design(
     """Return saved desired state without contacting an optional target database."""
 
     _require_workspace(request, principal.user_id, workspace_id)
+    return _saved_design(request, principal.user_id, workspace_id)
+
+
+def _saved_design(request: Request, owner_id: str, workspace_id: str) -> SchemiiDesign:
     try:
-        return _designs(request).get(principal.user_id, workspace_id)
+        return _designs(request).get(owner_id, workspace_id)
     except DesignWorkspaceNotFoundError as error:
         raise _design_not_found(error) from error
 
@@ -156,12 +160,9 @@ def get_design_deletion_impact(
 ) -> DesignDeletionImpact:
     """Derive every current-design object affected by one explicit deletion."""
 
-    _require_workspace(request, principal.user_id, workspace_id)
+    design = get_workspace_design(workspace_id, request, principal)
     try:
-        design = _designs(request).get(principal.user_id, workspace_id)
         return design_deletion_impact(design.content, design.revision, object_id)
-    except DesignWorkspaceNotFoundError as error:
-        raise _design_not_found(error) from error
     except DesignObjectNotFoundError as error:
         raise ApiProblem(
             404,
@@ -314,10 +315,7 @@ def analyze_workspace_view(
     """Derive a draft view story from SQL without saving or contacting PostgreSQL."""
 
     current = _require_workspace(request, principal.user_id, workspace_id)
-    try:
-        design = _designs(request).get(principal.user_id, workspace_id)
-    except DesignWorkspaceNotFoundError as error:
-        raise _design_not_found(error) from error
+    design = _saved_design(request, principal.user_id, workspace_id)
     try:
         return analyze_design_view(design.content, body, namespace=current.namespace or "desired")
     except QueryDefinitionError as error:
@@ -417,11 +415,12 @@ def export_workspace_design(
 ) -> SchemiiDesignExport:
     """Render deterministic SQL or JSON from saved state without target I/O."""
 
-    design = get_workspace_design(workspace_id, request, principal)
+    workspace = _require_workspace(request, principal.user_id, workspace_id)
+    design = _saved_design(request, principal.user_id, workspace_id)
     if design.revision != body.expected_design_revision:
         raise _design_conflict(DesignConflictError(design.revision))
     try:
-        return export_design(design, body)
+        return export_design(design, body, namespace=workspace.namespace)
     except DesignValidationError as error:
         raise _invalid_design(error) from error
 

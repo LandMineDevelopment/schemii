@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import AbstractSet, Any, Iterable, Mapping
 
+from pglast import ast, parse_sql
+from pglast.parser import ParseError
+from pglast.visitors import Visitor
+
 from schemii.common.backends.ddl import MigrationWarning, TypeChangeDecision
 from schemii.common.backends.design import (
     DesignColumn,
@@ -16,6 +20,7 @@ from schemii.common.backends.design import (
 
 from ..gateway import quote_identifier
 from ..query_analysis import referenced_relations
+from ..schema_source import is_cte_reference
 from .checks import equivalent_check_expressions
 from .conversions import CompiledConversion
 from .type_changes import classify_type_change
@@ -46,7 +51,7 @@ class Draft:
     desired_tables: dict[str, DesignTable]
     desired_columns: dict[str, DesignColumn]
     type_changes: dict[str, TypeChangeDecision]
-    dependent_views: dict[str, set[str]]
+    column_views: dict[str, set[str]]
     safe_type_change_ids: set[str]
     conversions: Mapping[str, CompiledConversion]
     pending: list[PendingStep]
@@ -251,3 +256,80 @@ def dependent_views_by_table(
             if schema == namespace:
                 dependencies.setdefault(table, set()).add(name)
     return dependencies
+
+
+class _ViewReads(Visitor):
+    """Find possible reads, including implicit join keys and whole rows."""
+
+    def __init__(self, namespace: str) -> None:
+        self.namespace = namespace
+        self.sources: set[tuple[str, str]] = set()
+        self.columns: dict[str, set[str]] = {}
+        self.whole: set[str] = set()
+
+    def visit_RangeVar(self, ancestors, node):
+        if node.schemaname in (None, self.namespace) and not is_cte_reference(
+            ancestors, node
+        ):
+            alias = node.alias.aliasname if node.alias else node.relname
+            self.sources.add((node.relname, alias))
+            if node.alias and node.alias.colnames:
+                self.whole.add(alias)
+
+    def visit_ColumnRef(self, ancestors, node):
+        *prefix, field = node.fields
+        owner = prefix[-1].sval if prefix else ""
+        if isinstance(field, ast.A_Star):
+            self.whole.add(owner)
+        else:
+            self.columns.setdefault(owner, set()).add(field.sval)
+
+    def visit_JoinExpr(self, ancestors, node):
+        if node.isNatural or node.alias:
+            self.whole.add("")
+        for field in node.usingClause or ():
+            self.columns.setdefault("", set()).add(field.sval)
+
+    def reads(self, alias: str, column: str) -> bool:
+        # Unqualified reads may resolve to any matching source. A reference
+        # to the source alias itself can consume the whole composite row.
+        bare = self.columns.get("", set())
+        return (
+            "" in self.whole
+            or alias in self.whole
+            or alias in bare
+            or column in bare
+            or column in self.columns.get(alias, set())
+        )
+
+
+def dependent_views_by_column(
+    namespace: str,
+    live: SchemiiDesignContent,
+    desired: SchemiiDesignContent,
+    changing: AbstractSet[str],
+) -> dict[str, set[str]]:
+    """Match both sides of a rename. Physical rebuilds still use the whole table."""
+    candidates: dict[str, set[tuple[str, str]]] = {}
+    for table in (*live.tables, *desired.tables):
+        for column in table.columns:
+            if column.id in changing:
+                candidates.setdefault(table.name, set()).add((column.name, column.id))
+    result: dict[str, set[str]] = {}
+    views = dict.fromkeys(
+        (view.name, view.definition) for view in (*live.views, *desired.views)
+    )
+    for name, definition in views:
+        reads = _ViewReads(namespace)
+        try:
+            reads(parse_sql(definition))
+        except ParseError:
+            # Unknown server syntax is not proof that a conversion is safe.
+            for column_id in changing:
+                result.setdefault(column_id, set()).add(name)
+            continue
+        for table_name, alias in reads.sources:
+            for column_name, column_id in candidates.get(table_name, ()):
+                if reads.reads(alias, column_name):
+                    result.setdefault(column_id, set()).add(name)
+    return result

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDesignTable, designToCatalog } from "../src/schemii/schemii/web/assets/design.js";
+import { migrationCanApply } from "../src/schemii/schemii/web/assets/migration-review.js";
 import {
-  migrationCanApply, migrationConfirmation, migrationDestination,
-} from "../src/schemii/schemii/web/assets/migration-review.js";
+  comparisonStatus, migrationConfirmation, migrationDestination, migrationReceipt,
+} from "../src/schemii/schemii/web/assets/migration-status.js";
 
 test("desired checks and indexes do not claim PostgreSQL validation", () => {
   const table = { id: "t", name: "items", columns: [], keys: [],
@@ -49,4 +50,27 @@ test("multiple changes keep destination, count and risk acknowledgements visible
   assert.match(prompt, /private · "a\.b"\.c/);
   assert.match(prompt, /2 reviewed changes/);
   assert.match(prompt, /destructive changes.*preserved external changes.*physical column reconstruction/);
+});
+
+test("the comparison distinguishes pending, submitted and synchronized states", () => {
+  const plan = { id: "initial", status: "reviewable", complete: true, steps: [{}] };
+  const execution = { id: "run", planId: "initial", status: "reserved" };
+  assert.equal(comparisonStatus(plan, false, null)[0], "Reviewable");
+  assert.equal(comparisonStatus(plan, true, null)[0], "Submitting");
+  assert.deepEqual(comparisonStatus(plan, false, execution), ["Submitted", "1 change submitted for execution", "active"]);
+  const refreshed = { ...plan, id: "updated", steps: [] };
+  assert.deepEqual(comparisonStatus(refreshed, false, execution), ["No changes", "PostgreSQL is up to date", ""]);
+  assert.equal(comparisonStatus({ ...refreshed, columnOrderRebuilds: [{}] }, false, execution)[0], "Optional");
+  assert.equal(comparisonStatus({ ...refreshed, status: "blocked" }, false, execution)[0], "Blocked");
+});
+
+test("only the matching committed receipt keeps a read-only change and destination", () => {
+  const steps = [{ operation: "create", objectKind: "table", objectPath: "tables.items", sql: "CREATE TABLE ..." }];
+  const plan = { id: "initial", steps, destination: "Library · books.public", reviewDigest: "digest" };
+  const execution = { id: "run", planId: "initial", commitOutcome: "committed" };
+  assert.deepEqual(migrationReceipt(plan, execution), {
+    id: "run", change: "Create table · tables.items", destination: plan.destination,
+  });
+  assert.equal(migrationReceipt(plan, { ...execution, commitOutcome: "rolled_back" }), null);
+  assert.equal(migrationReceipt({ ...plan, id: "other" }, execution), null);
 });
