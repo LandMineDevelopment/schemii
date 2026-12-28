@@ -14,7 +14,10 @@ function failure(error, busy) {
     if (error.code === "snapshot_limit") return "Read limit reached. Select fewer rows or columns.";
     return "Read rejected. Check the table, columns and limits. Only one supported SELECT is allowed.";
   }
-  if (error.status === 503) return "Snapshot busy or unavailable. Try again later.";
+  if (error.code === "snapshot_busy" || error.code === "metadata_capacity_exceeded") {
+    return "Schemii is busy. Wait for an active operation to finish, then run the read again.";
+  }
+  if (error.status === 503) return "The source is temporarily unavailable. Try again later.";
   if (error.status === 504 || error.code === "request_timeout" || error.name === "TimeoutError") {
     return "Read timed out. Try a smaller selection.";
   }

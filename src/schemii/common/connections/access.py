@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from schemii.common.backends import BackendUnavailableError, TargetOperation
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.errors import ConsoleCancelledError
+from schemii.common.backends.files import SnapshotReadError
 from schemii.common.query_executions.cancellation import cancellable_query
 
 from .models import (
@@ -74,35 +75,58 @@ class ProfileLock:
         self._uses: dict[object, tuple[str, int]] = {}
 
     @contextmanager
-    def mutation(self, key: str) -> Iterator[None]:
-        with self._idle:
+    def mutation(self, key: str, *, budget: ReadBudget | None = None) -> Iterator[None]:
+        # File deletion keeps its short handoff window, including time spent
+        # taking the stripe. Condition.wait_for releases it for departing readers.
+        end = min(budget.deadline, monotonic() + 0.25) if budget else None
+        guard = timed_lock(self.lock, budget, wait=0.25) if budget else self.lock
+        with guard:
             if (key, get_ident()) in self._uses.values():
                 raise ConnectionInUseError({"active_operations": 1})
-            self._idle.wait_for(
-                lambda: all(profile != key for profile, _ in self._uses.values())
+            idle = self._idle.wait_for(
+                lambda: all(profile != key for profile, _ in self._uses.values()),
+                timeout=max(0.0, end - monotonic()) if end is not None else None,
             )
+            if budget:
+                budget.check()
+                if not idle:
+                    raise SnapshotReadError("snapshot_busy")
             yield
 
     @contextmanager
-    def use(
-        self, key: str, deadline: float | None, cancel: ReadCancellation,
-        check_turn: Callable[[], None],
+    def _admission(
+        self, deadline: float | None, cancel: ReadCancellation, check_turn: Callable[[], None],
     ) -> Iterator[None]:
-        token = object()
         while True:
             check_admission(deadline, cancel)
             if self.lock.acquire(timeout=0.05):
                 try:
                     check_admission(deadline, cancel)
-                    self._uses[token] = key, get_ident()
+                    yield
                 finally:
                     self.lock.release()
-                break
+                return
             check_turn()
+
+    @contextmanager
+    def use(
+        self, key: str, deadline: float | None, cancel: ReadCancellation,
+        check_turn: Callable[[], None], *, file_budget: ReadBudget | None = None,
+    ) -> Iterator[None]:
+        # Pin the profile, not the whole stripe, across immutable file reads.
+        # Admission remains nonblocking when a profile mutation owns the gate.
+        guard = (timed_lock(self.lock, file_budget, wait=0) if file_budget
+                 else self._admission(deadline, cancel, check_turn))
+        token = object()
+        with guard:
+            self._uses[token] = key, get_ident()
         try:
             # Approval may read metadata. Never run it while holding the lock.
             check_turn()
-            check_admission(deadline, cancel)
+            if file_budget:
+                file_budget.check()
+            else:
+                check_admission(deadline, cancel)
             yield
         finally:
             # A response iterator can be closed on a different worker thread.
@@ -214,12 +238,10 @@ def open_operation(
             deadline, cancel = budget.deadline, budget.cancel
             # Working copies permit concurrent optimistic readers. Only the final
             # write commit takes a short, non-waiting metadata pin.
-            lock = (
-                nullcontext()
-                if is_working_id(key)
-                else timed_lock(gate.lock, budget, wait=0)
-            )
-            check_turn()
+            if is_working_id(key):
+                check_turn()
+            else:
+                lock = gate.use(key, deadline, cancel, check_turn, file_budget=budget)
         elif operation in _WRITES:
             lock = gate.use(key, deadline, cancel, check_turn)
 

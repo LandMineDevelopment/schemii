@@ -36,6 +36,8 @@ from .store import (
 if TYPE_CHECKING:
     from schemii.common.auth.service import AuthService
 
+    from .access import ProfileLock
+
 
 @contextmanager
 def timed_lock(lock: RLock, budget: ReadBudget, wait: float) -> Iterator[None]:
@@ -61,7 +63,7 @@ class ManagedFileService:
     backends: BackendRegistry
     authority: Callable[[], AuthService | None]
     require_admin: Callable[..., None]
-    lock_for: Callable[[str, str], RLock]
+    lock_for: Callable[[str, str], ProfileLock]
     require_unused: Callable[[str, str], None]
     grants: RLock
     backend: str | None = None
@@ -110,7 +112,7 @@ class ManagedFileService:
         """Delete metadata only. Never require access to a retired source file."""
         with (
             self.grant_guard(deadline=deadline, cancel=cancel) as budget,
-            timed_lock(self.lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id), budget, wait=0.25),
+            self.lock_for(SCHEMII_CONNECTION_OWNER_ID, connection_id).mutation(connection_id, budget=budget),
         ):
             self.require_admin(actor_id)
             budget.check()
