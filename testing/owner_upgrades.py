@@ -6,7 +6,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from owner_capacity import lanes
-from owner_permits import Termination, permits, refused
+from owner_permits import FixtureOwner, Termination, permits, refused
 from schemii.common.metadata.membership import (
     SERVING_LOCK,
     BuildProtocols,
@@ -16,12 +16,36 @@ from schemii.common.metadata.membership import (
 from schemii.common.metadata.permits import Limits
 from psycopg.conninfo import make_conninfo
 from schemii.common.metadata.serving import AlreadyServing, ServingOwner
+from schemii.schemii.console.control_store import ManagedControls
 from schemii.upgrades import Change, REQUIRED_LANES, UpgradeHold, Upgrader, released
 
 PACKAGES = tuple(
     f"schemii.{product}.metadata.migrations"
     for product in ("common", "schemii", "schemoo", "schemer")
 )
+
+
+def reject_newer_history(state, change):
+    # The disposable owner database simulates one newer, unknown migration.
+    with state.metadata.connection_factory() as db:
+        future = db.execute("""
+            INSERT INTO metadata.schema_migrations(version,name,checksum)
+            SELECT max(version)+1,'future-fixture.sql',repeat('a',64)
+              FROM metadata.schema_migrations RETURNING version
+        """).fetchone()["version"]
+    try:
+        with closing(lanes(state, 1)) as access:
+            error = refused(
+                UpgradeHold, Upgrader(access.migration, PACKAGES).begin, change
+            )
+            assert "Incompatible installed" in str(error)
+        assert state.ledger.renew(state.member) == "ready"
+    finally:
+        with state.metadata.connection_factory() as db:
+            db.execute(
+                "DELETE FROM metadata.schema_migrations WHERE version=%s AND name='future-fixture.sql'",
+                (future,),
+            )
 
 
 def compatible(state, change):
@@ -44,6 +68,9 @@ def compatible(state, change):
     ledger.renew(state.member)
     grants = permits(state)
     grants.configure("upgrade", Limits(deployment=1), expected_revision=0)
+    factory = state.metadata.connection_factory
+    controls = ManagedControls(FixtureOwner(state), factory, factory).commands(None)
+    controls.claim("owner_fixture", controls.reserve("owner_fixture", "read"), "read")
     return grants.acquire("upgrade")
 
 
@@ -74,6 +101,11 @@ def block(state, change, ticket, killed):
         upgrade.confirm_stop(ticket.owner, killed)
         refused(UpgradeHold, upgrade.confirm_stop, ticket.owner, uuid4())
         with state.metadata.connection_factory() as db:
+            result = db.execute(
+                "SELECT outcome, finished_at FROM metadata.query_controls WHERE runtime_id=%s",
+                (ticket.owner.incarnation,),
+            ).fetchone()
+            assert result["outcome"] == "unconfirmed" and result["finished_at"]
             assert not released(db, ticket.owner)
         assert "permits" in str(refused(UpgradeHold, upgrade.apply, change, uuid4()))
         upgrade.abandon_drain(change)
@@ -180,6 +212,7 @@ def exercise_upgrades(
         replace(contract, epoch=contract.epoch + 1, policy_version="owners-v2"),
     )
     with stage("upgrade-overlap"):
+        owners.call([victim], reject_newer_history, change)
         ticket = owners.call([victim], compatible, change)[victim]
         peers = owners.lose(victim)
         # lose joined the exact process and verified its exit code.

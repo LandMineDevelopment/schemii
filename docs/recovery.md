@@ -155,6 +155,6 @@ For incompatible builds or a profile change, use one recorded transition.
    under full maintenance. Never clear the gate or delete a claim by hand.
 
 Use `./start.sh --test-adapters --owners 3 --upgrades` for the disposable
-metadata barrier. The isolated HTTPS rehearsal
-`./start.sh --name resize-check --port auto --rehearse 4 1 2 --resize`
-checks live withdrawal, replacement and capacity changes.
+metadata barrier. It rejects newer migration history before withdrawal. A
+verified stop retires unfinished query controls on that process as unconfirmed.
+Check native outcomes and reconcile permits and store ownership separately.

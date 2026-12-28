@@ -43,6 +43,18 @@ class LeaseTests(IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid), self.assertRaises(UpgradeHold):
                 replace(change, after=replace(change.after, **invalid))
 
+    def test_upgrade_requires_deployable_versions(self):
+        current = ClusterContract(uuid4(), 4, 1, "a" * 64, "policy", "key")
+        for field in ("policy_version", "key_version"):
+            target = replace(current, epoch=5, **{field: "a" * 128})
+            change = Change(uuid4(), "cluster", "cluster", current, target)
+            for value in ("", "a" * 129, "two words"):
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaises(UpgradeHold),
+                ):
+                    replace(change, after=replace(target, **{field: value}))
+
     async def test_observes_operator_drain_before_confirmation(self):
         loop = asyncio.get_running_loop()
         drained = asyncio.Event()

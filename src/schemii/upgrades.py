@@ -10,10 +10,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+import re
 from typing import Any, Literal
 from uuid import UUID
 
-from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
+from schemii.common.metadata.database import (
+    MetadataMigrationError,
+    MetadataMigrator,
+    packaged_migrations,
+)
 from schemii.common.metadata.membership import (
     SERVING_LOCK,
     BuildProtocols,
@@ -22,6 +27,7 @@ from schemii.common.metadata.membership import (
 )
 
 Profile = Literal["cluster", "single"]
+VERSION_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
 
 
 class UpgradeHold(RuntimeError):
@@ -47,8 +53,11 @@ class Change:
             }
             or self.after.deployment_id != self.before.deployment_id
             or self.after.epoch != self.before.epoch + 1
-            or not self.after.policy_version
-            or not self.after.key_version
+            or not 1 <= self.after.epoch < 2**63
+            or not all(
+                isinstance(label, str) and re.fullmatch(VERSION_PATTERN, label)
+                for label in (self.after.policy_version, self.after.key_version)
+            )
         ):
             raise UpgradeHold("Expected one explicit deployment transition")
         if self.source != self.destination and (
@@ -113,8 +122,12 @@ def released(db, owner: MemberRef) -> bool:
     ).fetchone()["released"]
 
 
-def _installed(plan: MetadataMigrator, db) -> None:
-    if plan.pending(db):
+def _history(plan: MetadataMigrator, db, *, allow_pending: bool = False) -> None:
+    try:
+        pending = plan.pending(db)
+    except MetadataMigrationError as error:
+        raise UpgradeHold("Incompatible installed migration history") from error
+    if pending and not allow_pending:
         raise UpgradeHold("Missing installed migrations")
 
 
@@ -231,8 +244,7 @@ class Upgrader:
         plan = self._verify_target(change)
         with self._exclusive() as db:
             self._gate(db, change, "open")
-            if change.source != change.destination:
-                _installed(plan, db)
+            _history(plan, db, allow_pending=change.source == change.destination)
             db.execute(
                 """INSERT INTO metadata.deployment_changes
                          (request,deployment_id,epoch,destination,protocol,schema_digest,policy_version,key_version)
@@ -286,6 +298,15 @@ class Upgrader:
                 != 1
             ):
                 raise UpgradeHold("No matching unconfirmed departure")
+            # No callback can return from this exact process. That proves
+            # neither successful delivery nor the outcome of a native write.
+            db.execute(
+                """UPDATE metadata.query_controls
+                      SET finished_at=statement_timestamp(), outcome='unconfirmed',
+                          expires_at=statement_timestamp()+interval '5 minutes'
+                    WHERE runtime_id=%s AND finished_at IS NULL""",
+                (owner.incarnation,),
+            )
 
     def apply(
         self, change: Change, stopped_proof: UUID, *, resume: bool = False
@@ -301,6 +322,7 @@ class Upgrader:
                 _quiet(db)
             else:
                 self._gate(db, change, "draining")
+                _history(plan, db, allow_pending=change.source == change.destination)
                 _quiet(db)
                 db.execute(
                     "UPDATE metadata.deployment_changes SET stopped_proof=%s WHERE request=%s",
@@ -313,7 +335,7 @@ class Upgrader:
             plan.migrate(db)
             if self._gate(db, change, "upgrading") != stopped_proof:
                 raise UpgradeHold("Stop evidence changed")
-            _installed(plan, db)
+            _history(plan, db)
             _quiet(db)
             if change.destination == "cluster":
                 absent = db.execute(
