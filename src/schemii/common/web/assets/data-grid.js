@@ -134,3 +134,67 @@ export function createDataGrid({ columns, rows, rowOffset = 0, className = "" })
   viewport.append(table);
   return viewport;
 }
+
+/** A single-line grid backed by the caller's append-only row buffer. */
+export function createWindowedDataGrid({ columns, rows, className }) {
+  const viewport = createDataGrid({ columns, rows: [], className });
+  const table = viewport.querySelector("table");
+  const body = table.tBodies[0];
+  const header = table.tHead.rows[0];
+  header.setAttribute("aria-rowindex", "1");
+  const numeric = columns.map(column => numericType.test(column.dataType));
+  // Size to a bounded sample once. A long value entering or leaving the window
+  // must not move the columns underneath the user's horizontal scroll position.
+  const sample = rows.slice(0, 32);
+  columns.forEach(({ name, dataType }, index) => {
+    const length = Math.max(name?.length ?? 0, dataType?.length ?? 0, ...sample.map(row => displayDataCell(row[index]).length));
+    header.cells[index + 1].style.setProperty("--sample-width", `${length}ch`);
+  });
+
+  const above = element("tr", { attrs: { "aria-hidden": true } });
+  const below = element("tr", { attrs: { "aria-hidden": true } });
+  function insert(index, before) {
+    const row = createDataRow(rows[index], index + 1, numeric);
+    row.setAttribute("aria-rowindex", index + 2); // The heading is row 1.
+    body.insertBefore(row, before);
+  }
+  let first = 0, end = 0, count = 0, height = 0;
+
+  function draw(scrollTop, viewportHeight) {
+    if (!rows.length) return;
+    if (!end) {
+      insert(0, null);
+      end = 1;
+    }
+    const rowHeight = body.querySelector("th").getBoundingClientRect().height;
+    if (!rowHeight) return;
+    const margin = 12;
+    // A saved offset may exceed the new extent after a responsive resize.
+    const top = Math.min(Math.max(0, scrollTop), Math.max(0, rows.length * rowHeight - viewportHeight));
+    const start = Math.max(0, Math.floor(top / rowHeight) - margin);
+    const stop = Math.min(rows.length, Math.ceil((top + viewportHeight) / rowHeight) + margin);
+    if (first === start && end === stop && count === rows.length && height === rowHeight) return;
+    height = rowHeight;
+    if (count !== rows.length) {
+      count = rows.length;
+      table.setAttribute("aria-rowcount", count + 1);
+    }
+
+    // Preserve overlapping rows, including any selection. Even a jump to the
+    // opposite end of the result only inserts one window of new rows.
+    if (!above.parentNode) body.prepend(above);
+    if (!below.parentNode) body.append(below);
+    for (let i = first; i < Math.min(start, end); i++) above.nextElementSibling.remove();
+    for (let i = end; i > Math.max(stop, first); i--) below.previousElementSibling.remove();
+    for (let i = Math.min(stop, first) - 1; i >= start; i--) insert(i, above.nextElementSibling);
+    for (let i = Math.max(start, end); i < stop; i++) insert(i, below);
+    first = start;
+    end = stop;
+    if (first) above.style.height = `${first * height}px`;
+    else above.remove();
+    if (end < count) below.style.height = `${(count - end) * height}px`;
+    else below.remove();
+  }
+
+  return { viewport, draw };
+}
