@@ -30,6 +30,11 @@ def permits_api(path, method, capabilities):
         'schemer:access' in rights and SCHEMER_AUTHOR in rights)
     if path == '/api/v1/common/verify-grant':
         return method == 'POST' and PROVISION_CAPABILITY in rights
+    if path == '/api/v1/common/query-controls':
+        return method == 'POST' and bool(rights.intersection(PRODUCT_CAPABILITIES))
+    if re.fullmatch(r'/api/v1/common/query-controls/ctl_[a-f0-9]{32}', path):
+        # Releasing one's own resources survives role revocation. No receipt data.
+        return method in {'GET','DELETE'}
     if path == '/api/v1/common/placements':
         return method == 'POST' and bool(rights.intersection(PRODUCT_CAPABILITIES) or PROVISION_CAPABILITY in rights)
     if path in ACCOUNT_ENDPOINTS:

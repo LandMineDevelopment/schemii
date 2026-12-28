@@ -19,9 +19,10 @@ from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.service import ConnectionService, ProductConnectionAccess
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.errors import MetadataStorageUnavailableError
-from schemii.common.query_executions.errors import ConsoleServiceError
+from schemii.common.query_executions.errors import ConsoleServiceError, gateway_error, limit_notice
 from schemii.common.query_executions.activity import report_progress
-from schemii.common.query_executions.cancellation import WorkerSession, check_query_authority
+from schemii.common.query_executions.cancellation import WorkerSession, check_query_authority, cancellable_query
+from schemii.common.query_executions.commands import Commands, checkpoint, registered
 from schemii.schemii.console.csv_export import ConsoleCsvExport, csv_batch
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from schemii.common.metadata.limit_events import (
@@ -36,7 +37,6 @@ from schemii.common.backends.errors import (
     ConsoleLimitError,
     ConsoleQueryError,
     CommitUncertainError,
-    ConnectionCapacityError,
     GatewayError,
 )
 from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError, csv_header
@@ -152,17 +152,6 @@ def check_target(access, owner_id: str, target: ConsoleTarget, operation: Target
         return binding
 
 
-def _limit_notice(error: Exception) -> LimitEventNotice | None:
-    if not isinstance(error, (ConsoleLimitError, ConnectionCapacityError)) or error.limit is None:
-        return None
-    return LimitEventNotice(
-        resource=error.resource if isinstance(error, ConsoleLimitError) else "postgres_connections",
-        limit_name=error.limit_name,
-        configured_limit=error.limit,
-        observed_value=error.observed,
-    )
-
-
 class _StatementAccessError(ConsoleQueryError):
     """Carry an access denial through the gateway's statement cleanup path."""
 
@@ -274,6 +263,7 @@ class ConsoleService:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._controls: ManagedControls | None = getattr(repository, "controls", None)
         self._watcher = ControlWatcher(self._controls.poll, self._controls.publish) if self._controls else None
+        self.commands = self._controls.commands(self._watcher) if self._controls else Commands()
         self._active_targets: dict[str, _ActiveConsoleExecution] = {}
         self._active_targets_lock = threading.RLock()
         self._publishing: set[tuple[str, str]] = set()
@@ -713,6 +703,7 @@ class ConsoleService:
         generation = record.generation if self._watcher else None
         key = record.execution.id
         self._reads.remember(record.execution, scope, protect=protect, generation=generation)
+        registered(lambda: self.cancel_owned(record.owner_id, key), lambda: self.get_owned(record.owner_id, key).status)
         if generation is not None and self._watcher:
             handle = Handle(key, generation)
             actor = record.owner_id
@@ -744,6 +735,7 @@ class ConsoleService:
             self._authorize_record(record, access, check_session=check_session, in_scope=in_scope)
         except (ConsoleServiceError, ApiProblem) as error:
             raise _StatementAccessError(error, index) from error
+        checkpoint()
         if self._controls:
             self._controls.checkpoint(record.execution.id, record.generation)
         # A backend signal sent during a metadata or login wait hits an idle
@@ -933,7 +925,7 @@ class ConsoleService:
             except ConsoleRepositoryError as error:
                 raise self._repository_error(error) from error
             except GatewayError as error:
-                raise self._gateway_error(error) from error
+                raise gateway_error(error) from error
             finally:
                 if transaction is not None:
                     try:
@@ -1281,7 +1273,9 @@ class ConsoleService:
             with self._active_targets_lock:
                 self._active_targets[execution_id] = active
             try:
-                yield scope
+                with cancellable_query(active.cancel.cancel):
+                    checkpoint()
+                    yield scope
             finally:
                 with self._active_targets_lock:
                     self._active_targets.pop(execution_id, None)
@@ -1390,7 +1384,7 @@ class ConsoleService:
         active, result, offset, batch_size = self._reads.page(record, result_id, cursor, page_size)
         try:
             with self._operation(execution_id, "fetching", result.query.statement_index) as state:
-                with active.fetch_lock if active.lease is not None else nullcontext():
+                with active.fetch_lock if active.lease is not None else nullcontext(), cancellable_query(lambda: self._reads.interrupt(owner_id, execution_id)):
                     self._check_delivery(record)
                     self._reads.check_delivery(active)
                     index = result.query.statement_index
@@ -1421,7 +1415,9 @@ class ConsoleService:
             return page
         except GatewayError as error:
             self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
-            raise self._gateway_error(error) from error
+            if isinstance(error, ConsoleCancelledError):
+                raise ConsoleServiceError(410, "console_result_gone", "Delivery stopped.") from error
+            raise gateway_error(error) from error
         except Exception:
             self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
             raise
@@ -1429,6 +1425,10 @@ class ConsoleService:
             self._reads.release(result)
 
     def _check_delivery(self, record, claim=None):
+        try:
+            checkpoint()
+        except ConsoleCancelledError as error:
+            raise ConsoleServiceError(410, "console_result_gone", "Delivery stopped.") from error
         if self._controls:
             try:
                 self._controls.checkpoint(record.execution.id, record.generation, claim=claim)
@@ -1713,7 +1713,7 @@ class ConsoleService:
                 # The shared gateway fences a stopped AI before COMMIT is
                 # dispatched. Keep the still-open transaction available for
                 # the user's explicit commit/rollback instead of orphaning it.
-                raise self._gateway_error(error) from error
+                raise gateway_error(error) from error
             except CommitUncertainError:
                 terminal_status = "uncertain"
             except Exception as error:
@@ -1721,7 +1721,7 @@ class ConsoleService:
                 if isinstance(error, ConsoleRepositoryError):
                     raise self._repository_error(error) from error
                 if isinstance(error, GatewayError):
-                    raise self._gateway_error(error) from error
+                    raise gateway_error(error) from error
                 raise
             # Keep ownership visible to expiry checks until the receipt is durable.
             try:
@@ -1901,30 +1901,6 @@ class ConsoleService:
             )
         return preferences
 
-    @staticmethod
-    def _gateway_error(error: GatewayError) -> ConsoleServiceError:
-        notice = _limit_notice(error)
-        if notice is not None:
-            capacity = isinstance(error, ConnectionCapacityError)
-            details: dict[str, object] = {
-                "resource": notice.resource,
-                "limitName": notice.limit_name,
-                "limit": notice.configured_limit,
-                "observed": notice.observed_value,
-            }
-            if isinstance(error, ConsoleLimitError):
-                details["statementIndex"] = error.statement_index
-            return ConsoleServiceError(
-                503 if capacity else 422, error.code, str(error),
-                retryable=capacity, details=details, limit_event=notice,
-            )
-        if isinstance(error, ConsoleQueryError):
-            return ConsoleServiceError(502, error.code, str(error), details={
-                "sqlstate": error.sqlstate, "statementIndex": error.statement_index,
-                "timeoutReason": "statement_timeout" if "statement timeout" in str(error).lower() else "lock_timeout" if "lock timeout" in str(error).lower() else None,
-            })
-        return ConsoleServiceError(502, error.code, str(error))
-
     def _workspace(self, owner_id: str, workspace_id: str) -> WorkspaceTarget:
         try:
             return self._workspaces.get_target(owner_id, workspace_id)
@@ -1947,7 +1923,7 @@ class ConsoleService:
             elif isinstance(error, (GatewayError, ConsoleServiceError, ApiProblem)):
                 code = error.code
                 message = str(error)
-                notice = _limit_notice(error)
+                notice = limit_notice(error)
                 if notice is not None:
                     self._record_limit_event(
                         notice, error_code=error.code, owner_id=owner_id,

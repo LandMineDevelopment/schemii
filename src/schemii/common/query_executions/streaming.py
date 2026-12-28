@@ -4,6 +4,7 @@ import anyio
 from fastapi.responses import StreamingResponse
 
 from schemii.common.backends.errors import ConsoleCancelledError
+from .cancellation import cancellable_query
 
 
 class QueryExportStreamingResponse(StreamingResponse):
@@ -19,7 +20,8 @@ class QueryExportStreamingResponse(StreamingResponse):
 
                 async def stream():
                     try:
-                        await self.stream_response(send)
+                        with cancellable_query(self.export.cancel):
+                            await self.stream_response(send)
                     except ConsoleCancelledError:
                         # A disconnect interrupts a blocked native fetch. A Stop
                         # with a connected client must still abort the stream.

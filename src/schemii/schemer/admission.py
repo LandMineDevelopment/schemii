@@ -1,4 +1,4 @@
-"""Local queues before sign-in and one shared slot per authorized report source."""
+"""Local queues after sign-in and one shared slot per authorized report source."""
 
 import asyncio
 from contextvars import ContextVar
@@ -12,6 +12,7 @@ from schemii.common.api.errors import ApiProblem, report_capacity_response
 from schemii.common.connections.admission import Claims
 from schemii.common.errors import MetadataCapacityError
 from schemii.common.tasks import join
+from schemii.common.query_executions.commands import checkpoint
 
 
 class ReportAdmission:
@@ -118,7 +119,7 @@ async def defer_rejection(timeout):
 
 
 class ReportAdmissionMiddleware:
-    """Wrap the entire ASGI call, including authentication and streaming cleanup."""
+    """Wrap the entire ASGI call, including planning and streaming cleanup."""
 
     def __init__(self, app):
         self.app = app
@@ -166,6 +167,7 @@ class ReportAdmissionMiddleware:
             with owner:
                 token = _source.set(source)
                 try:
+                    await run_native(checkpoint)
                     await self.app(scope, receive, send_response)
                     if source.rejection_timeout is not None:
                         await send_busy(

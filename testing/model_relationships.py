@@ -6,6 +6,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from secrets import token_hex, token_urlsafe
+from urllib.parse import quote
 from unittest import TestCase
 from threading import Lock
 from unittest.mock import Mock, patch
@@ -24,6 +25,7 @@ from working_reviews import DIAGRAMS, check_dialect
 KEYS = {"links": ("book", "src", "dst"), "notes": ("id",), "pages": ("book", "page")}
 COLUMNS = {(name, col) for name, key in KEYS.items() for col in key} | {("notes", "title")}
 DETAIL = [[7, 1, 2]]
+CHART_ID = "orders.by-day é%"
 
 
 def check_late_grant(actor, user, reserve, set_access, reduced, full):
@@ -286,7 +288,7 @@ def dashboard_request(model):
     book, src, dst = fields
     tiles = [
         dict(id="detail", kind="detail", title="Links", detailFields=fields),
-        dict(id="chart", kind="bar", title="Sources", dimensions=[book], detailFields=fields,
+        dict(id=CHART_ID, kind="bar", title="Sources", dimensions=[book], detailFields=fields,
              measures=[dict(src, aggregate="count_distinct")]),
         dict(id="group", kind="aggregate", title="Links by book", dimensions=[book],
              measures=[dict(src, aggregate="count"), dict(dst, aggregate="count_distinct")]),
@@ -296,11 +298,21 @@ def dashboard_request(model):
 
 
 def check_stream(viewer, path, request, expected):
-    response = viewer.post("/api/v1" + path + "/executions/stream", json=request)
+    url = "/api/v1" + path + "/executions/stream"
+    controls = "/api/v1/common/query-controls"
+    def reserve():
+        return viewer.post(controls, json={"path": url, "method": "POST"}).json()["id"]
+    early = reserve()
+    assert viewer.delete(f"{controls}/{early}").json() == {"state": "confirmed"}
+    assert viewer.post(url, json=request, headers={"Query-Control": early}).status_code == 409
+    key = reserve()
+    response = viewer.post(url, json=request, headers={"Query-Control": key})
     assert response.status_code == 200
     start, execution, *events, end = map(json.loads, response.iter_lines())
     assert start["type"] == "start" and not start["tileErrors"]
     assert execution["type"] == "execution" and execution["executionId"] and end == {"type": "end"}
+    assert viewer.get(f"{controls}/{key}").json() == viewer.delete(f"{controls}/{key}").json() == {"state": "completed"}
+    assert viewer.get("/api/v1/common/query-executions/" + execution["executionId"]).status_code == 403
     assert [t["tileId"] for t in start["tiles"]] == list(expected)
     assert all("sql" not in t["plan"] for t in start["tiles"])
     assert len(events) == 2 * len(expected)
@@ -319,7 +331,7 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
         root = "/schemer/dashboards"
         dashboard = api(author, "POST", root, dashboard_request(model), 201)
         path = root + "/" + dashboard["id"]
-        chart, export = path + "/tiles/chart", path + "/tiles/detail/export"
+        chart, export = path + "/tiles/" + quote(CHART_ID, safe=""), path + "/tiles/detail/export"
         request = dict(expectedRevision=dashboard["revision"])
         drill = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="link", column="book", value=7)]))
 
@@ -349,7 +361,7 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
             context = api(viewer, "GET", path + "/context")
             assert not context["catalog"] and context["model"]["definition"] == {"scopes": []}
             assert context["permissions"] == dict(edit=False, drill=False, export=False)
-            check_stream(viewer, path, request, dict(detail=DETAIL, chart=[[7, 1]], group=[[7, 1, 1]], total=[[1]]))
+            check_stream(viewer, path, request, {"detail": DETAIL, CHART_ID: [[7, 1]], "group": [[7, 1, 1]], "total": [[1]]})
 
     def forbidden(url, payload):
         assert api(viewer, "POST", url, payload, 403)["error"]["code"] == "report_action_forbidden"
@@ -361,7 +373,7 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
         other = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="notes", column="id", value=1)]))
         error = api(viewer, "POST", chart + "/executions/stream", other, 422)["error"]
         assert error["code"] == "invalid_tile_drill"
-        check_stream(viewer, chart, drill, dict(chart=DETAIL))
+        check_stream(viewer, chart, drill, {CHART_ID: DETAIL})
         forbidden(export, request)
 
     def download():

@@ -4,6 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
+from threading import Event
+from schemii.common.backends.errors import ConsoleCancelledError
+from schemii.common.query_executions.cancellation import cancellable_query
 from uuid import uuid4
 
 from bulk_cancellation import SLEEP, wait_for_sleep
@@ -194,7 +197,7 @@ def transaction(state, ws):
     return ws.id, tx.id, tx.revision
 
 
-def start_blocked(state, explicit, ws):
+def start_blocked(state, explicit, ws, controlled=False):
     state.pool = ThreadPoolExecutor(max_workers=1)
     if explicit:
         workspace, tx, revision = transaction(state, ws)
@@ -211,9 +214,25 @@ def start_blocked(state, explicit, ws):
     else:
         key = reserve(state, SLEEP)
         (result,) = execute(state, key)
-        state.future = state.pool.submit(
-            state.console.page, ACTOR, None, key, result, None
-        )
+        action = f"GET /api/v1/common/query-executions/{key}/results/{result}"
+        request = state.console.commands.reserve(ACTOR, action) if controlled else None
+
+        def page():
+            return state.console.page(ACTOR, None, key, result, None)
+
+        def fetch():
+            if request is None:
+                return page()
+            live = state.console.commands.claim(ACTOR, request, action)
+            try:
+                with live.listen():
+                    return page()
+            finally:
+                live.finish()
+
+        state.future = state.pool.submit(fetch)
+        if request:
+            return key, request
     return key
 
 
@@ -315,6 +334,62 @@ def inspect_loss(state, claim, key, recovered):
         assert state.repo.get_transaction(ACTOR, tx).commit_pending
 
 
+def book(state):
+    return state.console.commands.reserve(ACTOR, "POST /report")
+
+
+def listen(state, key, early):
+    controls = state.console.commands
+    assert (
+        refused(ConsoleServiceError, controls.claim, ACTOR, key, "POST /other").status
+        == 404
+    )
+    if early:
+        assert (
+            refused(
+                ConsoleServiceError, controls.claim, ACTOR, key, "POST /report"
+            ).status
+            == 409
+        )
+        return
+    live = controls.claim(ACTOR, key, "POST /report")
+    ready, signal = Event(), Event()
+
+    def background():
+        try:
+            with live.listen(), cancellable_query(signal.set):
+                ready.set()
+                assert signal.wait(2)
+                refused(ConsoleCancelledError, live.check)
+        finally:
+            live.finish()
+
+    state.pool = ThreadPoolExecutor(1)
+    state.future = state.pool.submit(background)
+    assert ready.wait(1)
+
+
+def interrupt(state, key, early):
+    controls = state.console.commands
+    assert (
+        refused(ConsoleServiceError, controls.status, "other", key, stop=True).status
+        == 404
+    )
+    assert controls.status(ACTOR, key, stop=True) == (
+        "confirmed" if early else "requested"
+    )
+
+
+def drained(state, key):
+    with state.pool:
+        state.future.result(timeout=2)
+    drained_request(state, key)
+
+
+def drained_request(state, key):
+    assert state.console.commands.status(ACTOR, key, stop=True) == "confirmed"
+
+
 def exercise_controls(
     report, stage, owners, members, joined, profile, contract, enroll
 ):
@@ -337,6 +412,14 @@ def exercise_controls(
         call(observer, confirmed, key)
     with stage("lost-publication"):
         call(issuer, lose_publication, call(issuer, reserve))
+    with stage("request-control"):
+        key = call(issuer, book)
+        call(remote, interrupt, key, True)
+        call(observer, listen, key, True)
+        key = call(issuer, book)
+        call(observer, listen, key, False)
+        call(remote, interrupt, key, False)
+        call(observer, drained, key)
     with stage("expire-reservation"):
         call(issuer, expire_reservation)
     with stage("close-and-export"):
@@ -350,6 +433,13 @@ def exercise_controls(
         assert call(observer, read, key) == "succeeded"
         call(issuer, capacity)
     ws = call(issuer, create_workspace)
+    with stage("request-fetch"):
+        key, request = call(issuer, start_blocked, False, ws, True)
+        call(observer, blocked, False)
+        call(remote, interrupt, request, False)
+        call(issuer, join, key, False)
+        call(observer, drained_request, request)
+        call(issuer, capacity)
     for explicit in (False, True):
         issuer, observer, remote = observer, remote, issuer
         with stage("second-statement" if explicit else "blocked-fetch"):
