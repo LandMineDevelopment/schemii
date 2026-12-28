@@ -39,6 +39,12 @@ class TargetBinding:
         if isinstance(self, _RetainedBinding) and self != current:
             raise TargetChangedError()
 
+    def matches_read(self, source: TargetBinding, permissions: TargetPermissions | None) -> bool:
+        """A model read stores the grant separately from its profile reference."""
+        if self.reference != source or permissions is None or permissions.revoked:
+            return False
+        return not isinstance(self, _RetainedBinding) or self.grant_revision == permissions.grant_revision
+
     def for_operation(
         self, operation: TargetOperation, revision: int, expected: TargetBinding | None,
     ) -> TargetBinding:
