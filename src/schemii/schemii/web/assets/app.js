@@ -22,16 +22,10 @@ import {
   saveDesignType,
   saveDesignView,
 } from "./design.js";
-import {
-  allViews,
-  renderCatalogStats,
-  renderFunctions,
-  renderInspector,
-  renderObjects,
-  renderTypes,
-  renderViewDetail,
-  renderViewsList,
-} from "./catalog.js";
+import { allViews, renderCatalogStats } from "./catalog.js";
+import { renderInspector } from "./catalog-inspector.js";
+import { createWorkspaceViews } from "./workspace-views.js";
+import { createObjectBrowsers } from "./workspace-objects.js";
 import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
 import {
   applyColumnDisplayOrders,
@@ -59,12 +53,10 @@ import {
   workspaceNavigationHref,
 } from "./workspace-navigation.js";
 import { renderDesignViewStory } from "./view-story.js";
-import { renderRelationBrowser, renderRelationRows, renderRowsStatus } from "./relation-browser.js";
+import { createRelationPreview } from "./relation-preview.js";
 import { createRelationDataSource } from "./relation-data-source.js";
 import { quoteSqlIdentifier } from "./sql-identifier.js";
-import { appendDataGridPage, installAutoPageLoader } from "#common/data-grid.js";
 import { installProductNavigation } from "#common/product-navigation.js";
-import { createViewAnalysisCollection } from "./view-analysis.js";
 import {
   catalogTableId,
   catalogViewId,
@@ -77,7 +69,6 @@ import {
 import {
   designChangePresentation,
   designChangeTargets,
-  viewAnalysisContextSignature,
 } from "./design-change.js";
 import {
   createLatestRequestController,
@@ -436,26 +427,9 @@ const state = {
   columnOrderModes: new Map(),
   catalogLoading: false,
   catalogError: null,
-  liveRelations: null,
-  liveRelationsLoading: false,
-  liveRelationsError: null,
-  liveRelationsGeneration: 0,
-  liveRelationsSearchTimer: null,
-  relationPreview: null,
-  relationPreviewLoading: false,
-  relationPreviewError: null,
-  relationPreviewPagingError: null,
-  relationPreviewGeneration: 0,
-  liveViewLineage: null,
-  liveViewLineageKey: null,
-  liveViewLineageLoading: false,
-  liveViewLineageError: null,
   selectedTableId: null,
   selectedViewId: null,
-  selectedViewOutputOrdinal: null,
-  typeFilter: "all",
   activeLayer: "tables",
-  viewFilter: "all",
   layoutTimer: null,
   layoutSaving: false,
   layoutSavePromise: null,
@@ -504,8 +478,9 @@ const designEditors = createDesignEditorControllers({
     syncWorkspaceNavigation,
     requestDesignObjectDeletion: (...args) => impact.requestDesignObjectDeletion(...args),
     conflictPanel,
-    renderTypesBrowser: () => renderTypesBrowser(),
-    renderFunctionsBrowser: () => renderFunctionsBrowser(),
+    resetViewOutput: () => views.resetOutput(),
+    renderTypesBrowser: () => browsers.showTypes(),
+    renderFunctionsBrowser: () => browsers.showFunctions(),
     selectedDesignTable: () => selectedDesignTable(),
     askConfirmation,
   },
@@ -519,12 +494,10 @@ const {
   updateDesignViewPopulation,
   openDesignTypeEditor,
   submitDesignType,
-  confirmDeleteDesignType,
   renderDesignTypePreview,
   scheduleDesignTypeAnalysis,
   openDesignRoutineEditor,
   submitDesignRoutine,
-  confirmDeleteDesignRoutine,
   renderDesignRoutinePreview,
   scheduleDesignRoutineAnalysis,
   openDesignTriggerEditor,
@@ -612,6 +585,34 @@ compactSqlPanes.addEventListener("change", () => {
   setSqlPane(pane, { focusEditor: false });
 });
 setSqlPane(elements.sqlPanes.dataset.activePane, { focusEditor: false });
+const relationPreview = createRelationPreview({ elements, source: relationDataSource, openDialog });
+const inspectionContext = () => ({ workspace: state.activeWorkspace, catalog: state.catalog, design: state.design });
+const views = createWorkspaceViews({
+  api, elements, source: relationDataSource,
+  getContext: inspectionContext,
+  getView: currentCatalogView,
+  isActive: () => state.activeLayer === "views",
+  onSelect: selectView,
+  onEdit: openDesignViewEditor,
+  onDelete: confirmDeleteDesignView,
+  onSummary: (id, value) => browsers.updateSummary(id, value),
+  updateDesignControls,
+});
+const browsers = createObjectBrowsers({
+  api, elements, getContext: inspectionContext, designEditors, views, openDialog,
+  onPreview: relationPreview.open,
+  onTable: name => {
+    setLayer("tables", { historyMode: null });
+    canvas.focusTable(name);
+  },
+  onView: view => {
+    setLayer("views", { historyMode: null });
+    selectView(view);
+  },
+  canReview: () => migrationReview.available() && !state.catalogLoading
+    && !state.designSubmitting && !state.historySubmitting && !tableEditor.hasDraft,
+  notify: showToast,
+});
 const inspectorData = createInspectorDataController({
   api,
   elements,
@@ -622,19 +623,9 @@ const inspectorData = createInspectorDataController({
     catalogSource: state.catalog?.source,
   }),
   relationDataSource,
-  openRelationPreview,
+  openRelationPreview: relationPreview.open,
   notify: showToast,
   notifyError: errorToast,
-});
-installAutoPageLoader({
-  container: elements.relationPreviewBody,
-  canLoad: () => Boolean(
-    elements.relationPreviewDialog.open
-    && state.relationPreview?.page?.nextCursor
-    && !state.relationPreviewLoading
-    && !state.relationPreviewPagingError
-  ),
-  loadNext: loadRelationPreviewRows,
 });
 
 function showDesignChangeTargets(targets) {
@@ -675,29 +666,19 @@ function scrollChangeElementIntoView(target, options = {}) {
   return current;
 }
 
-function setViewFilterState(filter) {
-  state.viewFilter = filter;
-  document.querySelectorAll("[data-view-filter]").forEach(item => {
-    const active = item.dataset.viewFilter === filter;
-    item.classList.toggle("active", active);
-    item.setAttribute("aria-pressed", active ? "true" : "false");
-  });
-}
-
 function focusChangedViewState(target) {
   setLayerState("views");
   const view = allViews(state.catalog).find(item => item.designId === target.objectId) || null;
   if (!view) return null;
-  elements.viewsSearch.value = "";
-  setViewFilterState("all");
+  views.resetSearch();
   commitWorkspaceState({ selectedViewId: catalogViewId(view) }, { render: false, canvas: false });
-  state.selectedViewOutputOrdinal = null;
+  views.resetOutput();
   return view;
 }
 
 function revealChangedView(target, presentation) {
   focusChangedViewState(target);
-  renderViews();
+  views.render();
   syncWorkspaceNavigation("replace");
   window.requestAnimationFrame(() => scrollChangeElementIntoView(target));
   return presentation;
@@ -750,17 +731,12 @@ function revealDesignChanges(targets, { phase = "after" } = {}) {
     return presentation;
   }
   if (target.kind === "routine") {
-    elements.functionsSearch.value = "";
-    renderFunctionsBrowser();
-    openDialog(elements.functionsDialog);
+    browsers.revealRoutine();
     scrollChangeElementIntoView(target);
     return presentation;
   }
   if (target.kind === "type") {
-    elements.typesSearch.value = "";
-    state.typeFilter = "all";
-    renderTypesBrowser();
-    openDialog(elements.typesDialog);
+    browsers.revealType();
     scrollChangeElementIntoView(target);
     return presentation;
   }
@@ -830,66 +806,6 @@ const updateFitAvailability = bindCanvasFitControl({
   onFit: scheduleCanvasViewPersistence,
 });
 
-let desiredViewAnalysisContexts = new Map();
-let desiredViewAnalysisCatalog = null;
-let desiredViewAnalysisSignature = null;
-let desiredViewAnalysisWorkspaceId = null;
-let desiredViewAnalysisGeneration = 0;
-let updateObjectViewAnalysis = () => {};
-
-function desiredViewAnalysisContext(view = currentCatalogView()) {
-  if (!isDesignWorkspace() || !state.activeWorkspace || !state.design || !view?.designId) return null;
-  return desiredViewAnalysisContexts.get(view.designId) || null;
-}
-
-const viewAnalysis = createViewAnalysisCollection({
-  load: (context, { signal }) => api.analyzeDesignView(context.workspaceId, {
-    viewId: context.view.designId,
-    name: context.view.name,
-    definition: context.view.queryDefinition,
-  }, { signal }),
-  onChange: (value, context) => {
-    if (state.activeLayer === "views" && desiredViewAnalysisContext()?.key === value.key) renderSelectedViewDetail();
-    if (elements.objectsDialog.open) {
-      // Search includes metadata, so changed counts may change the matching set.
-      if (elements.objectsSearch.value) renderObjectsBrowser();
-      else updateObjectViewAnalysis(context.view.designId, value);
-    }
-  },
-});
-
-function syncViewAnalysisSelection({ force = false, notify = false } = {}) {
-  const workspaceId = state.activeWorkspace?.id;
-  // A design commit projects a new catalog, including for optimistic undo.
-  // Selection, layout and matching history confirmations reuse its projection.
-  const catalog = isDesignWorkspace() && state.design && state.catalog?.source === "design"
-    ? state.catalog : null;
-  if (catalog === desiredViewAnalysisCatalog && workspaceId === desiredViewAnalysisWorkspaceId) {
-    return viewAnalysis.select(desiredViewAnalysisContext(), { force, notify });
-  }
-  const desired = catalog && state.design.content.views.length > 0;
-  const signature = desired ? viewAnalysisContextSignature(state.design.content) : null;
-  // Compare the complete context once. Compact generations keep per-view keys
-  // linear in view count and distinguish edits, workspace switches and undo.
-  if (workspaceId !== desiredViewAnalysisWorkspaceId || signature !== desiredViewAnalysisSignature) {
-    desiredViewAnalysisGeneration += 1;
-    desiredViewAnalysisWorkspaceId = workspaceId;
-    desiredViewAnalysisSignature = signature;
-  }
-  desiredViewAnalysisCatalog = catalog;
-  desiredViewAnalysisContexts = new Map(
-    desired
-      ? allViews(state.catalog).map(view => [view.designId, {
-        key: `${workspaceId}:${desiredViewAnalysisGeneration}:${view.designId}`,
-        workspaceId,
-        view,
-      }])
-      : [],
-  );
-  viewAnalysis.sync([...desiredViewAnalysisContexts.values()]);
-  return viewAnalysis.select(desiredViewAnalysisContext(), { force, notify });
-}
-
 function workspaceCanvasPositions(metadata = {}) {
   if (metadata.canvasPositions) return metadata.canvasPositions;
   if (state.catalog?.source === "design" && state.design && state.designLayout) {
@@ -903,8 +819,11 @@ function notifyWorkspaceTransition(transition, metadata = {}) {
   if (transition.changed.catalog || transition.changed.activeWorkspace) {
     tableBrowser.setCatalog(state.catalog, state.activeWorkspace?.id);
   }
-  if (transition.changed.selectedTableId) tableBrowser.setSelection(state.selectedTableId);
-  if (transition.changed.selectedViewId) state.selectedViewOutputOrdinal = null;
+  if (transition.changed.selectedTableId) {
+    relationPreview.close();
+    tableBrowser.setSelection(state.selectedTableId);
+  }
+  if (transition.changed.selectedViewId) views.resetOutput();
   const catalogSurfaceChanged = transition.changed.catalog || transition.changed.designLayout;
   if (metadata.canvas !== false && (catalogSurfaceChanged || metadata.canvasPositions)) {
     if (state.catalog && metadata.canvasMode === "positions") {
@@ -914,7 +833,7 @@ function notifyWorkspaceTransition(transition, metadata = {}) {
     } else canvas.clear();
   }
   if (transition.changed.catalog || transition.changed.activeWorkspace || transition.changed.selectedViewId) {
-    void syncViewAnalysisSelection();
+    void views.sync();
   }
   if (metadata.render === false) {
     updateHeader();
@@ -1006,7 +925,7 @@ function updateDesignControls() {
   elements.deleteTableButton.disabled = !selected || busy;
   elements.browseViewsTool.disabled = !designWorkspace || state.catalogLoading;
   elements.createViewTool.disabled = !designWorkspace || busy;
-  updateViewActions();
+  views.syncActions();
   elements.createFunctionButton.disabled = !designWorkspace || busy;
   elements.typesButton.disabled = !designWorkspace || busy;
   elements.createTypeButton.disabled = !designWorkspace || busy;
@@ -1373,12 +1292,18 @@ function setSqlPane(pane, { focusEditor = true } = {}) {
   }
 }
 
+function clearInspection() {
+  views.clear();
+  browsers.clear();
+  relationPreview.close();
+}
+
 function clearActiveWorkspace({ historyMode = "replace" } = {}) {
   designEditors.discardDrafts();
   const workspaceId = state.activeWorkspace?.id;
   persistCanvasView();
   workspaceOperations.invalidate();
-  viewAnalysis.clear();
+  clearInspection();
   resetLayoutSaveState();
   state.columnOrderModes.clear();
   state.catalogError = null;
@@ -1424,7 +1349,7 @@ function currentLayoutDraft() {
 function invalidateActiveCatalog() {
   state.preservedLayout = currentLayoutDraft();
   workspaceOperations.invalidate();
-  viewAnalysis.clear();
+  clearInspection();
   resetLayoutSaveState();
   state.columnOrderModes.clear();
   state.catalogError = null;
@@ -1450,7 +1375,7 @@ async function openWorkspace(workspace, { historyMode = "push", navigationReques
     if (!await designEditors.requestDiscardDrafts() || !request.isCurrent()) return false;
     persistCanvasView();
     workspaceOperations.invalidate();
-    viewAnalysis.clear();
+    clearInspection();
     resetLayoutSaveState();
     state.columnOrderModes.clear();
     state.catalogError = null;
@@ -1656,7 +1581,7 @@ function renderActiveInspector(table) {
     onResetColumnOrder: !desired && table
       ? () => resetLiveColumnOrder(table.name)
       : null,
-    onPreviewRows: !desired && table ? () => openTableRowPreview(table) : null,
+    onPreviewRows: !desired && table && state.activeWorkspace?.connectionId ? () => relationPreview.open(table) : null,
   });
   tableEditor.render(desired ? table : null);
   inspectorData.syncContext(table);
@@ -1824,368 +1749,16 @@ function renderCatalogSurfaces() {
     if (!inspectorPane.available) inspectorPane.reveal();
   } else inspectorPane.setAvailable(false, { reset: true });
   updateDesignControls();
-  if (state.activeLayer === "views") renderViews();
-  else {
-    replace(elements.viewsList);
-    renderViewDetail(elements.viewDetail, null);
-  }
-  if (elements.functionsDialog.open) renderFunctionsBrowser();
-  else {
-    replace(elements.functionsList);
-    const source = state.catalog?.source === "design" ? "designed" : "live";
-    elements.functionsCount.textContent = state.catalog ? `${state.catalog.functions.length} ${source} · open to browse` : "No catalog loaded";
-  }
-  if (elements.typesDialog.open) renderTypesBrowser();
-  else {
-    replace(elements.typesList);
-    elements.typesCount.textContent = state.catalog?.source === "design"
-      ? `${state.catalog.types.length} designed · open to browse`
-      : "Open a local or imported design";
-  }
-  if (elements.objectsDialog.open) renderObjectsBrowser();
-  else {
-    replace(elements.objectsList);
-    updateObjectViewAnalysis = () => {};
-    elements.objectsCount.textContent = state.catalog ? "Open to browse live objects" : "No catalog loaded";
-  }
+  views.render();
+  browsers.sync();
   renderSqlTarget();
 }
 
 function selectView(view, { historyMode = "push" } = {}) {
   commitWorkspaceState({ selectedViewId: catalogViewId(view) }, { render: false, canvas: false });
-  state.selectedViewOutputOrdinal = null;
-  renderViews();
+  views.resetOutput();
+  views.render();
   syncWorkspaceNavigation(historyMode);
-}
-
-function renderViews() {
-  const desired = state.catalog?.source === "design";
-  const view = currentCatalogView();
-  elements.viewsSourceLabel.textContent = desired ? "Desired schema" : "Live PostgreSQL";
-  renderViewsList(elements.viewsList, {
-    catalog: state.catalog,
-    query: elements.viewsSearch.value,
-    filter: state.viewFilter,
-    selectedName: view?.name || null,
-    onSelect: selectView,
-  });
-  renderSelectedViewDetail();
-  updateDesignControls();
-}
-
-function renderSelectedViewDetail() {
-  const desired = state.catalog?.source === "design";
-  const view = currentCatalogView();
-  if (!desired) {
-    delete elements.viewDetail.dataset.analysisKey;
-    if (!view) {
-      renderDesignViewStory(elements.viewDetail, { view: null, live: true });
-      return;
-    }
-    const key = `${state.activeWorkspace?.id || ""}:${state.catalog?.fingerprint || ""}:${view.catalogKind}:${view.name}`;
-    if (state.liveViewLineageKey !== key && !state.liveViewLineageLoading) {
-      queueMicrotask(() => loadLiveViewLineage(view, key));
-    }
-    renderDesignViewStory(elements.viewDetail, {
-      view,
-      live: true,
-      analysis: state.liveViewLineageKey === key ? state.liveViewLineage?.analysis : null,
-      loading: state.liveViewLineageLoading,
-      error: state.liveViewLineageKey === key ? state.liveViewLineageError : null,
-      selectedOutputOrdinal: state.selectedViewOutputOrdinal,
-      onSelectOutput: output => {
-        state.selectedViewOutputOrdinal = output.ordinal;
-        renderSelectedViewDetail();
-      },
-      onRetry: () => loadLiveViewLineage(view, key, { force: true }),
-    });
-    return;
-  }
-  if (!view) {
-    delete elements.viewDetail.dataset.analysisKey;
-    renderDesignViewStory(elements.viewDetail, { view: null });
-    return;
-  }
-  const context = desiredViewAnalysisContext(view);
-  const analysisState = viewAnalysis.snapshot(context);
-  const selectedState = context && analysisState.key === context.key
-    ? analysisState
-    : { status: "idle", analysis: null, error: null };
-  if (
-    selectedState.status === "loading"
-    && selectedState.analysis
-    && elements.viewDetail.dataset.analysisKey === context.key
-  ) {
-    let status = elements.viewDetail.querySelector(".query-story-refreshing");
-    if (!status) {
-      status = element("span", {
-        className: "query-story-refreshing",
-        text: "Refreshing analysis…",
-        attrs: { role: "status" },
-      });
-      elements.viewDetail.querySelector(".query-story-actions")?.prepend(status);
-    }
-    return;
-  }
-  renderDesignViewStory(elements.viewDetail, {
-    view,
-    analysis: selectedState.analysis,
-    loading: selectedState.status === "loading",
-    error: selectedState.error,
-    selectedOutputOrdinal: state.selectedViewOutputOrdinal,
-    onSelectOutput: output => {
-      state.selectedViewOutputOrdinal = output.ordinal;
-      renderSelectedViewDetail();
-    },
-    onEdit: () => openDesignViewEditor(view.designId),
-    onDelete: () => confirmDeleteDesignView(view.designId),
-    onRetry: () => syncViewAnalysisSelection({ force: true }),
-  });
-  updateViewActions();
-  if (context) elements.viewDetail.dataset.analysisKey = context.key;
-  else delete elements.viewDetail.dataset.analysisKey;
-}
-
-// Analysis can replace the contextual Edit and Delete controls during a refresh.
-function updateViewActions() {
-  const actions = elements.viewDetail.querySelector(".query-story-actions .ui-action-group");
-  if (!actions) return;
-  for (const action of actions.querySelectorAll("button")) action.disabled = elements.createViewTool.disabled;
-}
-
-async function findLiveRelation(name, kind = null) {
-  return relationDataSource.resolve(name, kind);
-}
-
-async function loadLiveViewLineage(view, key, { force = false } = {}) {
-  if (!state.activeWorkspace?.connectionId || (!force && state.liveViewLineageLoading)) return;
-  state.liveViewLineageLoading = true;
-  state.liveViewLineageKey = key;
-  state.liveViewLineageError = null;
-  renderSelectedViewDetail();
-  try {
-    const relation = await findLiveRelation(view.name, view.catalogKind);
-    if (!relation) throw new Error("The selected view is no longer present in PostgreSQL.");
-    const lineage = await api.getRelationLineage(state.activeWorkspace.id, relation.ref);
-    if (state.liveViewLineageKey === key) state.liveViewLineage = lineage;
-  } catch (error) {
-    if (state.liveViewLineageKey === key) state.liveViewLineageError = error;
-  } finally {
-    if (state.liveViewLineageKey === key) {
-      state.liveViewLineageLoading = false;
-      renderSelectedViewDetail();
-    }
-  }
-}
-
-function renderTypesBrowser() {
-  const desired = state.catalog?.source === "design";
-  elements.createTypeButton.hidden = !desired;
-  const result = renderTypes(
-    elements.typesList,
-    state.catalog,
-    elements.typesSearch.value,
-    state.typeFilter,
-    {
-      onEdit: desired ? designType => {
-        elements.typesDialog.close();
-        openDesignTypeEditor(designType.designId);
-      } : null,
-      onDelete: desired ? designType => {
-        elements.typesDialog.close();
-        confirmDeleteDesignType(designType.designId);
-      } : null,
-    },
-  );
-  elements.typesCount.textContent = state.catalog
-    ? `${result.shown} shown · ${result.matching} matching · ${result.total} designed`
-    : "No design loaded";
-}
-
-function renderFunctionsBrowser() {
-  const desired = state.catalog?.source === "design";
-  elements.functionsSource.textContent = desired ? "Desired schema" : "Live PostgreSQL catalog";
-  elements.functionsCopy.textContent = desired
-    ? "Create and inspect source-first routines. Every displayed contract is derived from its saved PostgreSQL statement."
-    : "Definitions are read-only and come from the open workspace catalog.";
-  elements.createFunctionButton.hidden = !desired;
-  const result = renderFunctions(elements.functionsList, state.catalog, elements.functionsSearch.value, {
-    onEdit: desired ? routine => {
-      elements.functionsDialog.close();
-      openDesignRoutineEditor(routine.designId);
-    } : null,
-    onDelete: desired ? routine => {
-      elements.functionsDialog.close();
-      confirmDeleteDesignRoutine(routine.designId);
-    } : null,
-  });
-  const source = desired ? "designed" : "live";
-  elements.functionsCount.textContent = state.catalog ? `${result.shown} shown · ${result.matching} matching · ${state.catalog.functions.length} ${source}` : "No catalog loaded";
-}
-
-function renderObjectsBrowser() {
-  const desired = state.catalog?.source === "design";
-  elements.objectsSearch.disabled = !state.catalog;
-  elements.objectsSource.textContent = !state.catalog ? "Workspace catalog" : desired ? "Desired schema" : "Live PostgreSQL catalog";
-  elements.objectsCopy.textContent = !state.catalog ? "Browse tables, views, constraints and routines." : desired
-    ? "Search types, relations, constraints, routines, and source-derived triggers from the same desired schema used by the canvas."
-    : "Search live tables and views, open their existing inspector or query story, or preview a bounded page of rows.";
-  elements.createTriggerButton.hidden = !desired;
-  elements.reviewMigrationButton.disabled = !migrationReview.available()
-    || state.catalogLoading
-    || state.designSubmitting
-    || state.historySubmitting
-    || tableEditor.hasDraft;
-  if (state.catalog && !desired) {
-    updateObjectViewAnalysis = () => {};
-    const result = renderRelationBrowser(elements.objectsList, {
-      response: state.liveRelations,
-      loading: state.liveRelationsLoading,
-      error: state.liveRelationsError,
-      onOpen: openLiveRelation,
-      onPreview: openRelationPreview,
-    });
-    elements.objectsCount.textContent = `${result.shown} live relations`;
-    return;
-  }
-  const result = renderObjects(elements.objectsList, state.catalog, elements.objectsSearch.value, object => {
-    if (object.target === "table") {
-      elements.objectsDialog.close();
-      setLayer("tables", { historyMode: null });
-      canvas.focusTable(object.table);
-    } else if (object.target === "view") {
-      elements.objectsDialog.close();
-      setLayer("views", { historyMode: null });
-      selectView(object.view);
-    } else if (object.target === "trigger") {
-      elements.objectsDialog.close();
-      openDesignTriggerEditor(object.trigger.designId);
-    } else if (object.target === "type") {
-      elements.objectsDialog.close();
-      openDesignTypeEditor(object.designType.designId);
-    } else {
-      elements.objectsDialog.close();
-      renderFunctionsBrowser();
-      openDialog(elements.functionsDialog);
-    }
-  }, {
-    getViewAnalysis: view => viewAnalysis.summary(desiredViewAnalysisContext(view)),
-    onAnalyzeView: view => { void viewAnalysis.ensure(desiredViewAnalysisContext(view)); },
-    onRetryViewAnalysis: view => {
-      void viewAnalysis.ensure(desiredViewAnalysisContext(view), { force: true, notify: true });
-    },
-  });
-  updateObjectViewAnalysis = result.updateViewAnalysis;
-  elements.objectsCount.textContent = state.catalog ? `${result.shown} shown · ${result.matching} matching` : "No catalog loaded";
-}
-
-async function loadLiveRelations({ force = false } = {}) {
-  if (!state.activeWorkspace?.connectionId || state.catalog?.source === "design") return;
-  if (state.liveRelationsLoading && !force) return;
-  const generation = ++state.liveRelationsGeneration;
-  state.liveRelationsLoading = true;
-  state.liveRelationsError = null;
-  renderObjectsBrowser();
-  try {
-    const response = await api.listRelations(state.activeWorkspace.id, {
-      search: elements.objectsSearch.value.trim(),
-      pageSize: 250,
-    });
-    if (generation === state.liveRelationsGeneration) state.liveRelations = response;
-  } catch (error) {
-    if (generation === state.liveRelationsGeneration) state.liveRelationsError = error;
-  } finally {
-    if (generation === state.liveRelationsGeneration) {
-      state.liveRelationsLoading = false;
-      renderObjectsBrowser();
-    }
-  }
-}
-
-function openLiveRelation(relation) {
-  elements.objectsDialog.close();
-  if (relation.kind === "view" || relation.kind === "materialized_view") {
-    const view = allViews(state.catalog).find(item => item.name === relation.name && item.catalogKind === relation.kind);
-    if (view) {
-      setLayer("views", { historyMode: null });
-      selectView(view);
-    }
-    return;
-  }
-  setLayer("tables", { historyMode: null });
-  canvas.focusTable(relation.name);
-}
-
-async function openRelationPreview(relation, { page: initialPage = null } = {}) {
-  if (!state.activeWorkspace?.connectionId) return;
-  if (elements.objectsDialog.open) elements.objectsDialog.close();
-  state.relationPreviewGeneration += 1;
-  state.relationPreview = { relation, page: initialPage };
-  state.relationPreviewLoading = false;
-  state.relationPreviewError = null;
-  state.relationPreviewPagingError = null;
-  elements.relationPreviewTitle.textContent = `${relation.name} rows`;
-  elements.relationPreviewCopy.textContent = "Read-only, bounded live PostgreSQL data. Values can change between pages.";
-  renderRelationRows(elements.relationPreviewBody, initialPage ? { page: initialPage } : { loading: true });
-  renderRowsStatus(elements.relationPreviewStatus, initialPage, { loading: !initialPage });
-  openDialog(elements.relationPreviewDialog);
-  if (!initialPage) await loadRelationPreviewRows();
-}
-
-async function loadRelationPreviewRows() {
-  const current = state.relationPreview;
-  if (!current || state.relationPreviewLoading) return;
-  const previousPage = current.page;
-  const paging = Boolean(previousPage);
-  if (paging && !previousPage.nextCursor) return;
-  const generation = ++state.relationPreviewGeneration;
-  state.relationPreviewLoading = true;
-  if (!paging) state.relationPreviewError = null;
-  state.relationPreviewPagingError = null;
-  renderRowsStatus(elements.relationPreviewStatus, previousPage, { loading: true });
-  if (!paging) renderRelationRows(elements.relationPreviewBody, { loading: true });
-  let appended = false;
-  try {
-    const page = await relationDataSource.page(current.relation, {
-      cursor: previousPage?.nextCursor || null,
-      pageSize: 100,
-    });
-    if (generation !== state.relationPreviewGeneration) return;
-    if (paging) {
-      const viewport = elements.relationPreviewBody.querySelector(".relation-preview-viewport");
-      const merged = appendDataGridPage(viewport, previousPage, page);
-      state.relationPreview.page = merged.page;
-      appended = merged.appended;
-    } else state.relationPreview.page = page;
-  } catch (error) {
-    if (generation === state.relationPreviewGeneration) {
-      if (paging) state.relationPreviewPagingError = error;
-      else state.relationPreviewError = error;
-    }
-  } finally {
-    if (generation === state.relationPreviewGeneration) {
-      state.relationPreviewLoading = false;
-      if (!paging || (!appended && !state.relationPreviewPagingError)) {
-        renderRelationRows(elements.relationPreviewBody, {
-          page: state.relationPreview?.page,
-          error: state.relationPreviewError,
-        });
-      }
-      renderRowsStatus(elements.relationPreviewStatus, current.page, {
-        error: state.relationPreviewPagingError || state.relationPreviewError, onRetry: loadRelationPreviewRows,
-      });
-    }
-  }
-}
-
-async function openTableRowPreview(table) {
-  try {
-    const relation = await findLiveRelation(table.name, table.kind);
-    if (!relation) throw new Error("The selected table is no longer present in PostgreSQL.");
-    await openRelationPreview(relation);
-  } catch (error) {
-    showToast(error.message || "The row preview could not be opened.", { error: true });
-  }
 }
 
 function renderSqlTarget() {
@@ -2331,7 +1904,7 @@ async function applyDesignHistoryPreview(delta, { isCurrent = () => true, mutati
     : null;
   // History can restore a view whose prior analysis has been evicted. Assemble
   // its detail before replacing the mounted surface, just as a cache hit would.
-  if (focusedView) await syncViewAnalysisSelection();
+  if (focusedView) await views.sync();
   if (!isCurrent()) return { presentation: null };
   authoring.cancelColumnAuthoring();
   renderCatalogSurfaces();
@@ -2553,7 +2126,7 @@ function setLayerState(layer) {
 function setLayer(layer, { historyMode = "push" } = {}) {
   if (historyMode === "push") state.layerNavigationGeneration++;
   setLayerState(layer);
-  if (layer === "views") renderViews();
+  if (layer === "views") views.render();
   if (layer === "tables") window.requestAnimationFrame(() => canvas.refreshGeometry());
   syncWorkspaceNavigation(historyMode);
 }
@@ -2730,11 +2303,6 @@ function bindEvents() {
     designEditors.closeDesignViewEditor();
   });
 
-  elements.functionsButton.addEventListener("click", () => {
-    renderFunctionsBrowser();
-    openDialog(elements.functionsDialog);
-  });
-  elements.functionsSearch.addEventListener("input", renderFunctionsBrowser);
   elements.createFunctionButton.addEventListener("click", () => {
     elements.functionsDialog.close();
     openDesignRoutineEditor();
@@ -2744,20 +2312,6 @@ function bindEvents() {
   elements.designRoutineDialog.addEventListener("close", () => {
     designEditors.closeDesignRoutineEditor();
   });
-  elements.typesButton.addEventListener("click", () => {
-    renderTypesBrowser();
-    openDialog(elements.typesDialog);
-  });
-  elements.typesSearch.addEventListener("input", renderTypesBrowser);
-  document.querySelectorAll("[data-type-filter]").forEach(button => button.addEventListener("click", () => {
-    state.typeFilter = button.dataset.typeFilter;
-    document.querySelectorAll("[data-type-filter]").forEach(item => {
-      const active = item.dataset.typeFilter === state.typeFilter;
-      item.classList.toggle("active", active);
-      item.setAttribute("aria-pressed", active ? "true" : "false");
-    });
-    renderTypesBrowser();
-  }));
   elements.createTypeButton.addEventListener("click", () => {
     elements.typesDialog.close();
     openDesignTypeEditor();
@@ -2782,36 +2336,12 @@ function bindEvents() {
   elements.designTriggerDialog.addEventListener("close", () => {
     designEditors.closeDesignTriggerEditor();
   });
-  elements.objectsButton.addEventListener("click", () => {
-    if (state.catalog?.source !== "design") loadLiveRelations({ force: true });
-    renderObjectsBrowser();
-    openDialog(elements.objectsDialog);
-  });
-  elements.objectsSearch.addEventListener("input", () => {
-    if (state.catalog?.source === "design") {
-      renderObjectsBrowser();
-      return;
-    }
-    window.clearTimeout(state.liveRelationsSearchTimer);
-    state.liveRelationsSearchTimer = window.setTimeout(() => loadLiveRelations({ force: true }), 180);
-  });
-  elements.relationPreviewDialog.addEventListener("close", () => {
-    state.relationPreviewGeneration += 1;
-    state.relationPreview = null;
-    state.relationPreviewError = null;
-    state.relationPreviewPagingError = null;
-  });
   elements.reviewMigrationButton.addEventListener("click", async () => {
     elements.objectsDialog.close();
     await migrationReview.open();
   });
   elements.migrationDialog.addEventListener("close", migrationReview.close);
 
-  elements.viewsSearch.addEventListener("input", renderViews);
-  document.querySelectorAll("[data-view-filter]").forEach(button => button.addEventListener("click", () => {
-    setViewFilterState(button.dataset.viewFilter);
-    renderViews();
-  }));
   elements.newSqlDraftButton.addEventListener("click", async () => {
     if (!elements.sqlDraft.value) return showToast("The SQL draft is already empty.");
     if (await sqlConsole.clearDraft()) {

@@ -1,6 +1,5 @@
 import { createSqlConsole } from "./sql-console.js";
-import { renderRelationRows, renderRowsStatus } from "./relation-browser.js";
-import { appendDataGridPage, installAutoPageLoader } from "#common/data-grid.js";
+import { createRelationPages } from "./relation-preview.js";
 import { createIconElement, decorateIconControl } from "/assets/common/ui.js";
 
 /**
@@ -23,12 +22,6 @@ export function createInspectorDataController({
     inspectorDataMaximized: false,
     inspectorRowsView: "table",
     inspectorDataKey: null,
-    inspectorRelation: null,
-    inspectorRows: null,
-    inspectorRowsLoading: false,
-    inspectorRowsError: null,
-    inspectorRowsPagingError: null,
-    inspectorRowsGeneration: 0,
   };
   let inspectorDataVisibilityTimer = null;
   let inspectorDataPaneTransitionTimer = null;
@@ -39,31 +32,31 @@ export function createInspectorDataController({
 
   function inspectorDataKey(table) {
     if (!inspectorDataAvailable(table)) return null;
-    return `${getContext().workspace.id}:${table.namespace || getContext().workspace.namespace}:${table.name}:${table.kind || "table"}`;
+    const { workspace, catalogSource } = getContext();
+    return JSON.stringify([workspace.id, workspace.connectionId, workspace.namespace,
+      catalogSource, table.namespace, table.name, table.kind, table.designId]);
   }
 
-  function renderInspectorRows({ preserveGrid = false } = {}) {
+  const rows = createRelationPages({
+    source: relationDataSource,
+    body: elements.inspectorRowsBody,
+    status: elements.inspectorRowsStatus,
+    visible: () => state.inspectorMode === "rows" && state.inspectorRowsView === "table",
+    onChange: renderInspectorRows,
+  });
+
+  function renderInspectorRows(preserveGrid = false) {
     const showingResults = state.inspectorRowsView === "results";
     elements.inspectorRowsBody.hidden = showingResults;
     elements.inspectorSqlResults.hidden = !showingResults;
-    if (!showingResults && !preserveGrid) renderRelationRows(elements.inspectorRowsBody, {
-      page: state.inspectorRows,
-      loading: state.inspectorRowsLoading,
-      error: state.inspectorRowsError,
-    });
-    const page = state.inspectorRows;
+    if (!showingResults) rows.render(preserveGrid);
     elements.inspectorRowsTitle.textContent = showingResults
       ? "Query results"
       : `${getContext().table?.name || "Table"} rows`;
     elements.showInspectorRows.querySelector("small").textContent = showingResults ? "Read-only SQL" : "Live snapshot";
     elements.inspectorRowsStatus.parentElement.hidden = showingResults;
-    if (!showingResults) renderRowsStatus(elements.inspectorRowsStatus, page, {
-      loading: state.inspectorRowsLoading,
-      error: state.inspectorRowsPagingError || state.inspectorRowsError,
-      onRetry: () => loadInspectorRows({ cursor: state.inspectorRowsPagingError ? page.nextCursor : null }),
-    });
-    elements.refreshInspectorRows.disabled = state.inspectorRowsLoading;
-    elements.openFullRowPreview.disabled = !showingResults && (state.inspectorRowsLoading || !state.inspectorRelation);
+    elements.refreshInspectorRows.disabled = rows.loading;
+    elements.openFullRowPreview.disabled = !showingResults && (rows.loading || !rows.page);
     decorateIconControl(elements.openFullRowPreview, {
       icon: showingResults ? "earlier" : "zoom-in",
       label: showingResults ? "Return to table rows" : "Open full row preview",
@@ -154,6 +147,7 @@ export function createInspectorDataController({
     }
     elements.inspectorDataToolsButton.disabled = !available;
     const open = available && state.inspectorMode !== "structure";
+    if (!open) rows.cancel();
     elements.inspectorDataToolsButton.title = available
       ? `${open ? "Close" : "Open"} table rows and read-only console`
       : "Rows and console require a PostgreSQL-backed table";
@@ -184,7 +178,7 @@ export function createInspectorDataController({
     elements.mainLayout.classList.toggle("inspector-data-maximized", open && state.inspectorDataMaximized);
     if (open && state.inspectorMode === "rows") {
       renderInspectorRows();
-      if (!state.inspectorRowsLoading && !state.inspectorRows && !state.inspectorRowsError) void loadInspectorRows();
+      if (state.inspectorRowsView === "table" && rows.empty) void rows.load();
     }
   }
 
@@ -194,14 +188,13 @@ export function createInspectorDataController({
       renderInspectorMode(table);
       return;
     }
-    state.inspectorRowsGeneration += 1;
     state.inspectorDataKey = key;
-    state.inspectorRelation = null;
-    state.inspectorRows = null;
-    state.inspectorRowsLoading = false;
-    state.inspectorRowsError = null;
-    state.inspectorRowsPagingError = null;
+    rows.reset(key && {
+      name: table.name,
+      kind: getContext().catalogSource === "design" ? null : table.kind,
+    });
     state.inspectorRowsView = "table";
+    if (state.inspectorMode !== "rows") rows.render();
     inspectorSqlConsole.reset(key ? relationDataSource.statement(table.name) : "");
     if (table) elements.inspectorRowsTitle.textContent = `${table.name} rows`;
     renderInspectorMode(table);
@@ -216,7 +209,9 @@ export function createInspectorDataController({
     state.inspectorMode = mode;
     if (mode === "structure") state.inspectorDataMaximized = false;
     renderInspectorMode(table);
-    if (mode === "console") window.requestAnimationFrame(() => elements.inspectorSqlDraft.focus());
+    if (mode === "console") window.requestAnimationFrame(() => {
+      if (state.inspectorMode === "console") elements.inspectorSqlDraft.focus();
+    });
   }
 
   function closeInspectorDataWorkspace() {
@@ -254,46 +249,6 @@ export function createInspectorDataController({
     else setInspectorMode("rows");
   }
 
-  async function loadInspectorRows({ cursor = null } = {}) {
-    const table = getContext().table;
-    const key = inspectorDataKey(table);
-    if (!key || state.inspectorRowsLoading) return;
-    const previousPage = cursor ? state.inspectorRows : null;
-    const paging = Boolean(cursor && previousPage);
-    const generation = ++state.inspectorRowsGeneration;
-    state.inspectorRowsLoading = true;
-    if (!paging) state.inspectorRowsError = null;
-    state.inspectorRowsPagingError = null;
-    renderInspectorRows({ preserveGrid: paging });
-    let appended = false;
-    try {
-      const relation = cursor && state.inspectorRelation
-        ? state.inspectorRelation
-        : await relationDataSource.resolve(table.name, getContext().catalogSource === "design" ? null : table.kind);
-      if (generation !== state.inspectorRowsGeneration || key !== state.inspectorDataKey) return;
-      if (!relation) throw new Error(`${table.name} is not present in the current PostgreSQL target.`);
-      const page = await relationDataSource.page(relation, { cursor, pageSize: 100 });
-      if (generation !== state.inspectorRowsGeneration || key !== state.inspectorDataKey) return;
-      state.inspectorRelation = relation;
-      if (paging) {
-        const viewport = elements.inspectorRowsBody.querySelector(".relation-preview-viewport");
-        const merged = appendDataGridPage(viewport, previousPage, page);
-        state.inspectorRows = merged.page;
-        appended = merged.appended;
-      } else state.inspectorRows = page;
-    } catch (error) {
-      if (generation === state.inspectorRowsGeneration && key === state.inspectorDataKey) {
-        if (paging) state.inspectorRowsPagingError = error;
-        else state.inspectorRowsError = error;
-      }
-    } finally {
-      if (generation === state.inspectorRowsGeneration && key === state.inspectorDataKey) {
-        state.inspectorRowsLoading = false;
-        renderInspectorRows({ preserveGrid: paging && (appended || Boolean(state.inspectorRowsPagingError)) });
-      }
-    }
-  }
-
   const inspectorSqlConsole = createSqlConsole({
     api,
     draft: elements.inspectorSqlDraft,
@@ -305,17 +260,6 @@ export function createInspectorDataController({
     showToast: notify,
     onError: notifyError,
     onRunStart: showInspectorSqlResults,
-  });
-  installAutoPageLoader({
-    container: elements.inspectorRowsBody,
-    canLoad: () => Boolean(
-      state.inspectorMode === "rows"
-      && state.inspectorRowsView === "table"
-      && state.inspectorRows?.nextCursor
-      && !state.inspectorRowsLoading
-      && !state.inspectorRowsPagingError
-    ),
-    loadNext: () => loadInspectorRows({ cursor: state.inspectorRows?.nextCursor }),
   });
   elements.inspectorDataToolsButton.addEventListener("click", () => {
     setInspectorMode(state.inspectorMode === "structure" ? "rows" : "structure");
@@ -350,21 +294,15 @@ export function createInspectorDataController({
       void inspectorSqlConsole.run();
       return;
     }
-    state.inspectorRows = null;
-    state.inspectorRowsError = null;
-    state.inspectorRowsPagingError = null;
-    state.inspectorRelation = null;
-    void loadInspectorRows();
+    void rows.refresh();
   });
   elements.openFullRowPreview.addEventListener("click", () => {
     if (state.inspectorRowsView === "results") {
       state.inspectorRowsView = "table";
-      renderInspectorRows();
+      renderInspectorMode();
       return;
     }
-    if (state.inspectorRelation && state.inspectorRows) {
-      void openRelationPreview(state.inspectorRelation, { page: state.inspectorRows });
-    }
+    if (rows.page) openRelationPreview(rows.relation, rows.page);
   });
   elements.clearInspectorSql.addEventListener("click", async () => {
     if (!elements.inspectorSqlDraft.value) return notify("The inspector query is already empty.");
