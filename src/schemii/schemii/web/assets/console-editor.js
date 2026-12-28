@@ -19,7 +19,7 @@ function highlight(node, source) {
   node.replaceChildren(fragment);
 }
 
-function createEditorGuide(root, draft, results, onPaneRequest) {
+function createEditorGuide(root, draft, results, onPaneRequest, signal) {
   if (!root) return () => {};
   const gutter = root.querySelector(".sql-lines");
   const code = root.querySelector(".sql-highlight");
@@ -30,7 +30,7 @@ function createEditorGuide(root, draft, results, onPaneRequest) {
     gutter.scrollTop = code.scrollTop = draft.scrollTop;
     code.scrollLeft = draft.scrollLeft;
   }
-  draft.addEventListener("scroll", scroll, { passive: true });
+  draft.addEventListener("scroll", scroll, { passive: true, signal });
   root.addEventListener("keydown", event => {
     if (event.key !== "F6" || event.altKey || event.ctrlKey || event.metaKey) return;
     event.preventDefault();
@@ -39,7 +39,7 @@ function createEditorGuide(root, draft, results, onPaneRequest) {
       onPaneRequest("results");
       results.focus({ preventScroll: true });
     }
-  });
+  }, { signal });
 
   return () => {
     const source = draft.value;
@@ -120,18 +120,18 @@ export function createRunControls(run, runAll, stop, hints) {
   };
 }
 
-export function createEditorInput({ modeRoot, draft, results, editorSummary, onPaneRequest, updateEditor, run }) {
-  const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest);
+export function createEditorInput({ modeRoot, draft, results, editorSummary, onPaneRequest, updateEditor, run, signal }) {
+  const updateGuide = createEditorGuide(modeRoot, draft, results, onPaneRequest, signal);
   const index = createStatementIndex();
   const selectedSource = (all = false) => sqlForRun(draft.value, draft.selectionStart, draft.selectionEnd, { all, index });
   for (const eventName of ["select", "selectionchange"]) {
-    draft.addEventListener(eventName, updateEditor);
+    draft.addEventListener(eventName, updateEditor, { signal });
   }
   draft.addEventListener("keydown", event => {
     if (event.isComposing || event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
     event.preventDefault();
     void run(event.shiftKey);
-  });
+  }, { signal });
 
   let editorSource, hadSelection;
   function describe(event) {

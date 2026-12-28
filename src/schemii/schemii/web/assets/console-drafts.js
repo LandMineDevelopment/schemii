@@ -3,7 +3,7 @@ import { createQuery, createTabStrip, tabName } from "./console-tabs.js";
 import { createDraftStore } from "./console-storage.js";
 
 export function createConsoleDrafts({
-  draft, queryTabs, showToast, getRequestedWorkspaceId, workspace, locked, reviewing, getGeneration,
+  draft, queryTabs, signal, showToast, getRequestedWorkspaceId, workspace, locked, reviewing, getGeneration,
   releaseResultTabs, onSelection, updateControls,
 }) {
   // The inspector owns a transient editor. It never seeds the main console.
@@ -36,8 +36,8 @@ export function createConsoleDrafts({
     globalThis.addEventListener?.("pagehide", event => {
       flushDraft();
       if (!workspaceId && !event.persisted) leaveUnassignedEditor();
-    });
-    document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushDraft(); });
+    }, { signal });
+    document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushDraft(); }, { signal });
   }
 
   function persistQueries() {
@@ -51,6 +51,7 @@ export function createConsoleDrafts({
   }
 
   function receiveLinkedDraft(link) {
+    if (signal.aborted) return;
     if (!queryTabs || !link?.workspaceId || !link.sql?.trim()) return;
     const query = createQuery("Linked query", link.sql);
     store.queueQuery(link.workspaceId, query);
@@ -176,6 +177,7 @@ export function createConsoleDrafts({
   }
 
   function addQuery() {
+    if (signal.aborted) return;
     if (locked()) return;
     captureDraft();
     const query = createQuery(nextQueryName());
@@ -210,6 +212,7 @@ export function createConsoleDrafts({
     const sql = text();
     if (!sql.trim()) { discard(); return true; }
     return confirmAction({
+      signal,
       title: `${action} ${query ? `“${query.name}”` : "this query"}?`,
       message: "Any unsaved SQL in this draft will be lost.",
       details: "Saved queries and recent history will stay unchanged.",
@@ -225,6 +228,7 @@ export function createConsoleDrafts({
   }
 
   function clearDraft() {
+    if (signal.aborted) return;
     if (!draft.value) {
       if (starterHydrationPending) persistQueries();
       return false;
@@ -234,6 +238,7 @@ export function createConsoleDrafts({
   }
 
   function setDraft(value) {
+    if (signal.aborted) return;
     draft.value = value;
     captureDraft();
     persistQueries();
@@ -259,6 +264,13 @@ export function createConsoleDrafts({
 
   return {
     activeQuery, switchWorkspace, reset, addQuery, clearDraft, setDraft, edit,
+    destroy() {
+      flushDraft();
+      for (const query of queries) void releaseResultTabs(workspaceId, query.resultTabs);
+      queries = [];
+      activeQueryId = null;
+      renderQueryTabs();
+    },
     receiveLinkedDraft, hydrateStarterQueries, openStoredQuery,
     unsaved: () => store?.unsaved(workspaceId),
   };

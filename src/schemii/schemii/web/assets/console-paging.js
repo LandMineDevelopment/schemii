@@ -42,7 +42,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     try {
       const page = tab.rawSessionId
         ? { columns: tab.summary.columns, rows: tab.summary.rows, truncated: tab.summary.truncated, nextCursor: null, rawPreview: true }
-        : await request(tab, () => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id));
+        : await request(tab, signal => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { signal }));
       if (!isCurrent(tab)) return;
       tab.page = page;
       if (tab.explainRequest) {
@@ -68,7 +68,7 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
     tab.loadingMore = true;
     view.updateProgress(tab);
     try {
-      const next = await request(tab, () => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { cursor: page.nextCursor }));
+      const next = await request(tab, signal => api.getConsoleResultPage(tab.workspaceId, tab.executionId, tab.summary.id, { cursor: page.nextCursor, signal }));
       if (!isCurrent(tab)) return;
       // Console pages belong to exactly one result. Unlike shared relation
       // previews we can grow this buffer without copying all prior rows.
@@ -92,12 +92,17 @@ export function createConsolePaging({ api, results, view, activeTab, available, 
 
   const loader = installAutoPageLoader({ container: results, canLoad: hasNext, loadNext: () => more(activeTab()) });
   // Expanding a collapsed result can expose the end without a scroll event.
-  if (globalThis.ResizeObserver) new ResizeObserver(loader.check).observe(results);
+  const observer = globalThis.ResizeObserver && new ResizeObserver(loader.check);
+  observer?.observe(results);
   async function retry(tab, next) {
     if (!available() || tab !== activeTab()) return;
     if (!next) return first(tab);
     await more(tab);
     if (isCurrent(tab) && tab === activeTab() && hasNext()) loader.check();
   }
-  return { first, check: loader.check, retry };
+  function destroy() {
+    observer?.disconnect();
+    loader.destroy();
+  }
+  return { first, check: loader.check, retry, destroy };
 }

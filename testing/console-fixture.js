@@ -44,7 +44,7 @@ export function install(t, name, value) {
 export function controls(t) {
   const body = new Control();
   install(t, "Node", Control);
-  install(t, "ResizeObserver", class { observe() {} });
+  install(t, "ResizeObserver", class { observe() {} disconnect() {} });
   install(t, "document", {
     body, createElement: tag => Object.assign(new Control(), { tag, content: { firstElementChild: new Control() } }),
     createTextNode: text => Object.assign(new Control(), { textContent: text }),
@@ -58,7 +58,8 @@ export function library(t, api, optionsOverride = {}) {
   const body = controls(t);
   const bulk = new Control();
   document.getElementById = id => id === "bulk-jobs-tool" ? bulk : null;
-  install(t, "addEventListener", () => {});
+  const events = new EventTarget();
+  install(t, "addEventListener", events.addEventListener.bind(events));
   const workspace = { id: "work", database: "example", namespace: "main", connectionId: "db" };
   const saved = { id: "copy", name: "Draft only", sql: "SELECT 1", revision: 7 };
   const filter = new Control(), nameError = new Control(), notices = [];
@@ -77,5 +78,5 @@ export function library(t, api, optionsOverride = {}) {
   editor.syncWorkspace(workspace);
   editor.setDraft(saved.sql);
   const remove = () => options.savedQueries.find(node => node.dataset.uiIcon === "delete");
-  return { ...options, bulk, nameError, notices, workspace, editor, remove, modal: () => body.children.at(-1) };
+  return { ...options, events, bulk, nameError, notices, workspace, editor, remove, modal: () => body.children.at(-1) };
 }

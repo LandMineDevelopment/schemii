@@ -61,7 +61,7 @@ export async function streamCopyDownload(response, writable, { base, signal, onB
 }
 
 /** COPY uses the current raw session and preserves the editor's exact SQL. */
-export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "manual", onStatus = () => {}, onError = () => {}, onUpload = () => {}, onActivity = () => {} }) {
+export function openConsoleCopy({ workspaceId, sessionId, sql, signal, commitMode = "manual", onStatus = () => {}, onError = () => {}, onUpload = () => {}, onActivity = () => {} }) {
   const base = `/api/v1/schemii/workspaces/${encodeURIComponent(workspaceId)}/console/sessions/${encodeURIComponent(sessionId)}`;
   const direction = copyDirection(sql);
   const dialog = element("dialog", { className: "ui-dialog console-copy-dialog", attrs: { "aria-label": "COPY data" } });
@@ -101,19 +101,24 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     (value ? stop : close).focus();
   }
   async function refresh() {
-    const state = await requestJson(base);
+    const state = await requestJson(base, { signal });
+    if (signal?.aborted) return;
     await onStatus(state);
     await onActivity(state);
     return state;
   }
   async function perform(kind) {
-    if (busy || !canTransfer || kind !== direction) return;
+    if (signal?.aborted || busy || !canTransfer || kind !== direction) return;
     if (kind === "upload" && !file.files?.[0]) { error.textContent = missingFile; file.focus(); return; }
     let writable = null, receipt = null;
     // The picker must be invoked during the button's user activation, before HTTP work.
     if (kind === "download" && typeof globalThis.showSaveFilePicker === "function") {
       try { const handle = await globalThis.showSaveFilePicker({ suggestedName: "copy-data" }); writable = await handle.createWritable(); }
       catch (failure) { if (failure.name !== "AbortError") error.textContent = failure.message; return; }
+    }
+    if (signal?.aborted || !dialog.open) {
+      await writable?.abort().catch(() => {});
+      return;
     }
     direct = Boolean(writable); stopError = null;
     delete status.dataset.interrupted;
@@ -150,6 +155,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       }
     } catch (failure) {
       if (writable) await writable.abort().catch(() => {});
+      if (signal?.aborted) return;
       if (controller.signal.aborted && (failure.name === "AbortError" || failure.code === "request_cancelled")) {
         status.dataset.interrupted = "";
         status.textContent = "COPY transfer interrupted.";
@@ -164,6 +170,7 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
       // A progress sample may predate completion. Always finish on a fresh
       // session view before enabling another transfer.
       await Promise.allSettled([polling, stopping]);
+      if (signal?.aborted) return;
       if (stopError) error.textContent += ` Could not confirm the server stopped: ${stopError.message}`;
       // Upload receipts carry the transaction outcome, but their id/status
       // describe the transfer. Never replace a session with the ticket.
@@ -216,13 +223,24 @@ export function openConsoleCopy({ workspaceId, sessionId, sql, commitMode = "man
     } catch (failure) {
       if (direct) stopError = failure;
       else { error.textContent = failure.message; stop.disabled = false; }
-      onError(failure);
+      if (!signal?.aborted) onError(failure);
     } finally { stopping = null; }
   };
   upload.onclick = () => perform("upload"); download.onclick = () => perform("download");
   close.onclick = () => dialog.close();
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
-  dialog.addEventListener("close", () => { clearInterval(poll); timer.stop(); dialog.remove(); resolveClosed(); });
+  function retire() {
+    controller?.abort();
+    dialog.close();
+  }
+  signal?.addEventListener("abort", retire, { once: true });
+  dialog.addEventListener("close", () => {
+    signal?.removeEventListener("abort", retire);
+    clearInterval(poll);
+    timer.stop();
+    dialog.remove();
+    resolveClosed();
+  }, { once: true });
   document.body.append(dialog); dialog.showModal();
   return closed;
 }
