@@ -307,7 +307,7 @@ def claim_one(store, cursor, candidate, ledger, serving, connections):
         ledger,
         ticket,
         serving,
-        ledger.control if ledger else store.factory,
+        store.factory,
     )
     claim.guard(cursor)
     claim.pin(cursor)

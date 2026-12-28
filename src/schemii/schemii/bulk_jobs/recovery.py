@@ -7,6 +7,7 @@ import logging
 
 from psycopg.errors import LockNotAvailable
 
+from . import claims
 from .claims import changed, coordinates, single
 from .repository import _interrupt
 
@@ -45,11 +46,11 @@ class Recovery:
         next_scan = 0.0
         while not self.closed.wait(0.25):
             with self.service.lock:
-                watched = tuple(
-                    key
-                    for key, signal in self.service.active.items()
+                watched = {
+                    key: claim
+                    for key, (signal, claim) in self.service.active.items()
                     if not signal.is_set()
-                )
+                }
             try:
                 self.deliver(watched)
             except Exception as error:
@@ -71,6 +72,7 @@ class Recovery:
     def deliver(self, watched):
         """Batch this incarnation's active IDs. Persisted Stop is level-triggered."""
         active = {UUID(key[2]): key for key in watched}
+        due = []
         if not active:
             return
         with self.store._cursor(self.control) as cursor:
@@ -78,7 +80,9 @@ class Recovery:
             owner = self.ledger.ref.incarnation if self.ledger else None
             cursor.execute(
                 """
-                SELECT c.attempt FROM schemii.bulk_claims c
+                SELECT c.attempt,
+                       c.expires_at<=clock_timestamp()+make_interval(secs=>%s) AS due
+                FROM schemii.bulk_claims c
                 JOIN schemii.bulk_jobs j ON c.job_id=j.id
                 LEFT JOIN metadata.permit_grants g ON g.generation=c.generation AND g.operation=c.attempt
                 WHERE c.attempt=ANY(%s) AND c.expires_at>clock_timestamp()
@@ -86,11 +90,25 @@ class Recovery:
                   AND ((c.generation IS NULL AND %s::uuid IS NULL)
                        OR (g.incarnation=%s AND g.lane='bulk' AND NOT g.blocked))
             """,
-                (list(active), owner, owner),
+                (claims.LEASE_SECONDS * 2 / 3, list(active), owner, owner),
             )
             for row in cursor.fetchall():
-                active.pop(row["attempt"], None)
+                key = active.pop(row["attempt"])
+                if row["due"]:
+                    due.append(key)
         for key in active.values():
+            self.service.interrupt(key)
+        # One watcher per worker pool. Close the observation transaction
+        # before renewing, so Stop and the watcher never contend with their
+        # own per-batch work for reserved metadata slots.
+        for key in due:
+            try:
+                if self.service.renew(watched[key]):
+                    continue
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "Bulk heartbeat unavailable (%s)", type(error).__name__
+                )
             self.service.interrupt(key)
 
     def sweep(self):

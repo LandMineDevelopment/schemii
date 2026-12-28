@@ -1,5 +1,6 @@
 """Dedicated --owners N --bulk. Real owner processes, target transactions and receipts."""
 
+from contextlib import ExitStack
 from pathlib import Path
 from secrets import token_hex
 from time import monotonic, sleep, time_ns
@@ -69,6 +70,7 @@ def stop(state):
     state.bulk.close()
     state.console.close()
     state.control.close()
+    assert state.control.admission_snapshot().rejected == 0
 
 
 def key():
@@ -119,6 +121,17 @@ def submit(state, index, *statements):
 
 
 def hold(state, identifier):
+    # Keep every writer in a real query until concurrency and renewal have
+    # both been observed. The wait ends by explicit rollback, never a timer.
+    actor, profile = state.observer
+    state.barrier = ExitStack()
+    use = state.barrier.enter_context(
+        state.access.use_operation(actor, profile, Op.BULK_IMPORT)
+    )
+    session = state.barrier.enter_context(use.adapter.session("public"))
+    tx = session.bulk_transaction(session.bulk_identity())
+    state.barrier.callback(tx.rollback)
+    tx.execute((Statement("SELECT pg_advisory_xact_lock(101)"),))
     state.held = state.metadata.connection_factory()
     assert state.held.execute(
         "SELECT id FROM schemii.bulk_jobs WHERE id=%s FOR UPDATE", (identifier,)
@@ -146,12 +159,16 @@ def wait_until(check, seconds=6):
         sleep(0.04)
 
 
-def observe(state, width):
+def release(state):
+    state.barrier.close()
+
+
+def observe(state, width, event="PgSleep"):
     wait_until(
         lambda: (
             scalar(
                 state,
-                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user AND state='active' AND wait_event='PgSleep' AND backend_xid IS NOT NULL",
+                f"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user AND state='active' AND wait_event='{event}' AND backend_xid IS NOT NULL",
             )
             == width
         )
@@ -225,17 +242,17 @@ def exercise_bulk(report, stage, owners, members, joined, profile, contract, enr
             call(
                 submit,
                 11 + i,
-                f"INSERT INTO notes(id,title) VALUES ({11 + i},'once'); SELECT pg_sleep(2.8)",
+                f"INSERT INTO notes(id,title) VALUES ({11 + i},'once'); SELECT pg_advisory_xact_lock_shared(101)",
             )
             for i in range(n)
         ]
         call(hold, held[-1])
     with stage("bulk-scale"):
         call(start)
-        first = call(observe, 1)[0]
+        first = call(observe, 1, "advisory")[0]
         if n > 1:
             owners.call(members[1:], start)
-        running = call(observe, n)
+        running = call(observe, n, "advisory")
         assert first["attempt"] in {r["attempt"] for r in running}
         call(policy, 2, n, 1)
         call(unlock)
@@ -250,6 +267,7 @@ def exercise_bulk(report, stage, owners, members, joined, profile, contract, enr
                 )
             )
         call(heartbeat, first)
+        call(release)
         report["simultaneous"] = n
     with stage("bulk-shrink"):
         assert call(complete, [held, *jobs], n, True) == len(jobs) + 1

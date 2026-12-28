@@ -268,11 +268,12 @@ class Evidence(TestCase):
 
             sent = Event()
             with cancellable_query(sent.set):
-                service.active[current] = Event()
+                signal = Event()
+                service.active[current] = (signal, None)
                 service.interrupt(old)
-                assert not sent.is_set() and not service.active[current].is_set()
+                assert not sent.is_set() and not signal.is_set()
                 service.interrupt(current)
-                assert sent.is_set() and service.active[current].is_set()
+                assert sent.is_set() and signal.is_set()
             service.active.pop(current)
 
     def test_restart_preserves_committed_prefix_without_retrying_any_suffix(self):

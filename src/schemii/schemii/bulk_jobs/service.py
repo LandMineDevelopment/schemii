@@ -4,7 +4,6 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import secrets
 import threading
-import logging
 from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.operations import TargetOperation
 from schemii.common.backends import BackendUnavailableError
@@ -168,10 +167,10 @@ class BulkJobService:
 
     def interrupt(self, key):
         with self.lock:
-            stopped = self.active.get(key)
-            if not stopped or stopped.is_set():
+            running = self.active.get(key)
+            if not running or running[0].is_set():
                 return
-            stopped.set()
+            running[0].set()
         self.cancellation.cancel(*key)
 
     def interrupt_all(self):
@@ -300,33 +299,23 @@ class BulkJobService:
                 raise ApiProblem(409, "bulk_job_active", "Wait for the worker to stop before deleting this job.")
         self.repository.delete(owner, workspace, identifier, revision)
 
+    def renew(self, claim):
+        def tick(value):
+            if value["activeSince"]:
+                stop_clock(value)
+                value["activeSince"] = now()
+                value["updatedAt"] = now()
+        return self.repository.change(*claim.key, tick, claim=claim, renew=True) is not None
+
     def run(self, claim):
         owner, workspace, identifier = claim.key
         attempt = claim.attempt.hex
         key = (owner, identifier, attempt)
+        stopped = threading.Event()
         with self.lock:
-            stopped = self.active[key] = threading.Event()
+            self.active[key] = (stopped, claim)
             if self.closed:
                 stopped.set()
-        heartbeat_stop = threading.Event()
-        def heartbeat():
-            while not heartbeat_stop.wait(claims.LEASE_SECONDS / 3):
-                try:
-                    def tick(value):
-                        _claim(value, attempt)
-                        if value["activeSince"]:
-                            stop_clock(value)
-                            value["activeSince"] = now()
-                            value["updatedAt"] = now()
-                    if self.repository.change(owner, workspace, identifier, tick, claim=claim, renew=True) is None:
-                        self.interrupt(key)
-                        return
-                except Exception:
-                    logging.getLogger(__name__).exception("Bulk job heartbeat failed")
-                    self.interrupt(key)
-                    return
-        heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
-        heartbeat_thread.start()
         try:
             with self.cancellation.scope(*key, lambda: not stopped.is_set()):
                 self._run_batches(claim, stopped)
@@ -342,8 +331,6 @@ class BulkJobService:
                 touch(value)
             self.repository.change(owner, workspace, identifier, interrupted, claim=claim)
         finally:
-            heartbeat_stop.set()
-            heartbeat_thread.join(timeout=2)
             with self.lock:
                 self.active.pop(key, None)
 

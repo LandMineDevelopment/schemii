@@ -40,7 +40,7 @@ def late_renewal(state, job):
     attempt = UUID(saved["attempt"])
     ticket = Ticket(state.permits.ref, attempt, UUID(saved["permitGeneration"]))
     claim = Claim(job, attempt, state.permits, ticket, None)
-    assert state.jobs.change(*job, lambda _: None, claim=claim, renew=True) is None
+    assert not state.bulk.renew(claim)
     assert state.jobs.get(*job) == saved
     verify_capacity(state, blocked=False)
 

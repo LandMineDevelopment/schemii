@@ -34,12 +34,12 @@ class JobRepository:
             yield cursor
 
     @contextmanager
-    def _write(self, owner, workspace, claim=None, *, recovery=None):
+    def _write(self, owner, workspace, claim=None, *, recovery=None, renew=False):
         """Order workspace, owner, job. Never acquire a target under these locks."""
         if self.factory:
-            with self._cursor(
-                claim.control if claim else recovery.control if recovery else None
-            ) as cursor:
+            # Per-batch work cannot consume the reserved control lane.
+            control = recovery.control if recovery else claim.control if renew else None
+            with self._cursor(control) as cursor:
                 if recovery:
                     recovery.guard(cursor, role="api", existing=True)
                 if claim:
@@ -314,7 +314,10 @@ class JobRepository:
         renew=False,
         recovery=None,
     ):
-        with self._write(owner, workspace, claim, recovery=recovery) as (cursor, _):
+        with self._write(owner, workspace, claim, recovery=recovery, renew=renew) as (
+            cursor,
+            _,
+        ):
             value = self._read(cursor, owner, workspace, identifier, lock=True)
             # Take the permit after the job lock. An overlapping heartbeat
             # must not hold a shared permit while completion tries to retire it.
