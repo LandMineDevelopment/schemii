@@ -214,7 +214,7 @@ SCHEMII_PI_PROTOTYPE_URL=http://ai-prototype-runtime:4097
 usage() {
   printf 'Usage: %s [--port N] [--demo | --prepare-testing | --reset-testing SPACE | --check-testing-reset SPACE | --verify-testing [SPACE] | --prepare-testing-writable ACCOUNT | --reset-testing-writable ACCOUNT | --verify-testing-writable ACCOUNT | --backup [NEW_DIRECTORY] | --verify-backup DIRECTORY | --restore-backup-new DIRECTORY | --ai-prototype | --reset-demo [SCENARIO] | --reset-migration-demo | --list-demo-scenarios | --logs SERVICE | --test-ai-prototype | --test-ai-metadata | --remove-legacy-ai-data]\n' "$0"
   printf '  Isolated start: [--port N|auto] [--name NAME] [--no-auto-admin] [--duckdb-directory ABSOLUTE_DIR (requires --name)]\n'
-  printf '  Verification: --prepare-adapters | --check-adapters | --test-adapters [--managed | --recovery | --assistant | --owners N [--files | --bulk | --bulk-recovery]] | --prepare-artisan [--base REF] | --test-artisan\n'
+  printf '  Verification: --prepare-adapters | --check-adapters | --test-adapters [--managed | --recovery | --assistant | --owners N [--files | --bulk | --bulk-recovery | --controls]] | --prepare-artisan [--base REF] | --test-artisan\n'
   printf '  Manage: --name NAME [--logs SERVICE | --stop [--destroy-data --yes]]\n'
   printf '  Token: --name NAME [--show-setup-token | --rotate-setup-token | --show-admin-credentials]\n'
   printf '  Inventory: --list. --port overrides SCHEMII_TEST_APP_PORT (default %s).\n' "$CANONICAL_PORT"
