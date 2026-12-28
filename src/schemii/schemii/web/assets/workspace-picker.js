@@ -55,6 +55,7 @@ export function createWorkspacePicker({
   let submitting = false;
   let sources = { loading: true };
   let selectedProfile = null;
+  let needsDefaultSchema = true;
 
   function refreshSources() {
     const discovery = loadConnections();
@@ -253,13 +254,16 @@ export function createWorkspacePicker({
   async function loadSchemas() {
     const request = schemas.begin();
     const selected = profile(connection.value);
+    if (selected?.id !== selectedProfile?.id || selected?.revision !== selectedProfile?.revision) {
+      schema.setValue("");
+      schema.setOptions([]);
+      needsDefaultSchema = true;
+    }
     selectedProfile = selected;
-    const previous = schema.getValue();
     replace(status);
     byId("workspace-profile-name").textContent = selected ? sourceLabels(state.connections)(selected) : "Select a connection";
     byId("workspace-database").textContent = selected ? `Database · ${selected.database} · ${selected.username}@${selected.host}:${selected.port}` : "";
     schema.setDisabled(true);
-    schema.setOptions([]);
     schema.input.placeholder = selected ? "Loading schemas…" : "Select a connection first";
     syncSubmit();
     try {
@@ -278,10 +282,12 @@ export function createWorkspacePicker({
       schema.setOptions(options);
       schema.input.placeholder = options.length ? "Find a schema" : "No visible schemas";
       schema.setDisabled(!options.length);
-      const preferred = options.find(item => item.value === previous)
-        || options.find(item => item.value === "public")
-        || options.find(item => item.group === "Available schemas");
-      if (preferred) schema.setValue(preferred.value);
+      if (needsDefaultSchema && options.length) {
+        const preferred = options.find(item => item.value === "public")
+          || options.find(item => item.group === "Available schemas");
+        if (preferred) schema.setValue(preferred.value);
+        needsDefaultSchema = false;
+      }
     } catch (error) {
       if (!request.isCurrent()) return;
       schema.input.placeholder = "Schemas unavailable";
@@ -415,7 +421,7 @@ export function createWorkspacePicker({
   manage.addEventListener("click", openConnections);
   byId("workspace-mode").addEventListener("change", chooseSource);
   nameInput.addEventListener("input", () => nameInput.setCustomValidity(""));
-  connection.addEventListener("change", () => { schema.setValue(""); void loadSchemas(); });
+  connection.addEventListener("change", loadSchemas);
   schema.input.addEventListener("change", syncSubmit);
   form.addEventListener("submit", createWorkspace);
 

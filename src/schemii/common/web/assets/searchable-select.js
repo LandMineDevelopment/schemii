@@ -413,7 +413,7 @@ export function createSearchableSelect({
     setDisabled(disabled) {
       input.disabled = Boolean(disabled);
       toggle.disabled = Boolean(disabled);
-      if (disabled) close({ restore: true });
+      if (disabled) close({ restore: !preserveInvalidInput });
     },
     destroy() {
       if (destroyed) return;
@@ -423,9 +423,11 @@ export function createSearchableSelect({
     },
     setOptions(nextOptions) {
       available = normalizeSearchableSelectOptions(nextOptions);
-      const exact = matchingSearchableSelectOption(available, committed);
+      // For editable drafts revalidate the visible text, even if an old
+      // selection disappeared while the list was being refreshed.
+      const exact = preserveInvalidInput ? matchingInput() : matchingSearchableSelectOption(available, committed);
       committed = exact?.value ?? "";
-      if (!open || !searching) input.value = displayValue();
+      if ((!open || !searching) && (!preserveInvalidInput || exact)) input.value = displayValue();
       setValidity();
       if (!available.length && !onOpen && !searching) close();
       else if (open && !refreshPromise) show({ showAll: !searching, activeValue: filtered[activeIndex]?.value });

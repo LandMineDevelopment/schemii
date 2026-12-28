@@ -102,6 +102,13 @@ test("an unmatched schema cannot submit the default or last explicit selection",
     input.dispatchEvent(new Event("change"));
     assert.equal(input.value, "unknown_core_xyz");
     assert.equal(input.validationMessage, "Choose a listed value for PostgreSQL schema.");
+    // Returning to this tab refreshes discovery before the next submission.
+    controller.renderWorkspaceConnectionOptions({ loading: true });
+    controller.renderWorkspaceConnectionOptions({});
+    await Promise.resolve();
+    assert.equal(input.value, "unknown_core_xyz");
+    assert.ok(input.validationMessage);
+    assert.equal(get("create-workspace-button").disabled, true);
     get("workspace-form").dispatchEvent(new Event("submit"));
     await Promise.resolve();
     assert.deepEqual(opened, []);
