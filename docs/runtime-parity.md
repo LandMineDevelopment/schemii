@@ -147,11 +147,25 @@ The [report limit](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.htm
 keeps long requests within the old best-case ceiling of 128 proxy pairs. It
 counts requests after headers are read, across all clients of the listener.
 It covers Schemer queries, plans, dashboard context, selectors, executions and
-tiles including exports. Static files, authentication, cancellation, cleanup
-and readiness do not compete for that counter. Excess report requests get an
+tiles including exports. Opaque owner dispatches share that same listener
+counter because the payload can contain a full report. Static files,
+authentication, direct Stop and status requests, private resolution and
+readiness stay independent. Excess long requests get an
 uncached JSON 503 with `ingress_capacity_exceeded`, a request ID and
 `Retry-After: 1`. The proxy does not replay them or replace application errors.
 Application admission, metadata and target SQL limits remain independent.
+
+Only the isolated fleet launcher sets `SCHEMII_PRIVATE_REHEARSAL=1` and
+installs the rehearsal ingress context. Its network contains only the owned
+apps and listeners. Ordinary requests use the private `schemii` alias.
+Every app has one unique `schemii-route-<32 lowercase hex digits>` alias.
+The app checks this address belongs to itself and verifies the exact current
+`schemii-ingress` listeners at startup and during readiness and handoff.
+Discovery uses a separate worker. DNS changes can require a fresh operation
+after a refusal. A new incarnation cannot accept its predecessor's requests.
+The dedicated POST dispatch suffix `/upload` keeps COPY streaming uncapped.
+The owner must verify a matching upload ticket before consuming the body.
+This private DNS trust boundary is specific to the disposable rehearsal.
 
 Idle TLS sockets expire after 10 seconds. A connection serves at most 256
 requests before recycling. These [reuse limits](https://nginx.org/en/docs/http/ngx_http_core_module.html#keepalive_requests)

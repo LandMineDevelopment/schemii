@@ -24,7 +24,7 @@ from schemii.common.metadata.routing import Dispatch, ReservationConflict
 
 from .errors import ApiProblem
 from .models import ApiModel
-from .owner_ingress import Forward, Ingress
+from .owner_ingress import Forward, Ingress, Peers
 
 router = APIRouter(prefix="/common", tags=["runtime"])
 
@@ -64,7 +64,7 @@ class OwnerRequests(Ingress):
         self,
         directory: Directory,
         resolve: Resolve,
-        peers: frozenset[str],
+        peers: Peers,
         *,
         concurrency: int,
     ):
@@ -132,6 +132,7 @@ async def place(
         raise ApiProblem(404, "route_unavailable", "Owner routing is unavailable.")
     session = WriteSession(request.app.state.auth, request.cookies.get(COOKIE))
     try:
+        await ingress.verify_peer(request)
         return await anyio.to_thread.run_sync(
             ingress.reserve_intent,
             principal.user_id,

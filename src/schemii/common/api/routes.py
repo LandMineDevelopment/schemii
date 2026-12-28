@@ -33,6 +33,7 @@ class ReadinessResponse(ApiModel):
             "starting",
             "draining",
             "owner_lost",
+            "ingress_unavailable",
             "metadata_busy",
             "metadata_unavailable",
         ]
@@ -54,6 +55,14 @@ def session(
     )
 
 
+async def _routing_ready(request: Request) -> bool:
+    ingress = getattr(request.app.state, "owner_ingress", None)
+    try:
+        return ingress is None or bool(await ingress.addresses())
+    except MetadataStorageUnavailableError:
+        return False
+
+
 @router.get(
     "/readiness",
     response_model=ReadinessResponse,
@@ -65,7 +74,9 @@ def session(
         }
     },
 )
-def readiness(request: Request, response: Response) -> ReadinessResponse:
+def readiness(
+    request: Request, response: Response, routing: bool = Depends(_routing_ready)
+) -> ReadinessResponse:
     """Report whether this process can currently serve API requests."""
 
     state = request.app.state
@@ -86,6 +97,8 @@ def readiness(request: Request, response: Response) -> ReadinessResponse:
         result.reason = "owner_lost"
     elif not state.accepting:
         result.reason = "draining"
+    elif not routing:
+        result.reason = "ingress_unavailable"
     if result.reason:
         result.ready = False
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
