@@ -3,11 +3,17 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from secrets import token_hex
+from contextlib import closing
+from pathlib import Path
+from threading import Event
 from threading import Barrier
 from time import time_ns
 from unittest import TestCase
 
 from schemii.common.api.errors import ApiProblem
+from schemii.schemii.bulk_jobs.service import BulkJobService
+from schemii.schemii.console.service import ConsoleService
+from schemii.schemii.console.repository import InMemoryConsoleRepository
 from schemii.schemii.bulk_jobs.models import JobCreate, ResumeCommand
 from schemii.schemii.bulk_jobs.repository import JobRepository
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
@@ -182,7 +188,7 @@ def exercise(workspaces, factory=None, serving=None):
     jobs.change(
         *args,
         lambda value: value.update(
-            status="running", batches=[{"status": "committing"}]
+            status="running", batches=[{"status": "committing", "sql": "private"}]
         ),
     )
     jobs.recover(serving)
@@ -190,8 +196,15 @@ def exercise(workspaces, factory=None, serving=None):
     assert uncertain["status"] == "reconciliation_required"
     assert uncertain["batches"][0]["status"] == "uncertain"
     denied("bulk_job_active", jobs.delete, *args, uncertain["revision"])
+    jobs.change(*args, lambda job: job.update(status="archived"), uncertain["revision"])
+    jobs.delete(*args, uncertain["revision"])
+    workspaces.delete("other", other, 1)
     if factory:
         with factory() as db:
+            archived = db.execute(
+                "SELECT checkpoint FROM schemii.bulk_archives WHERE job_id=%s",
+                (args[-1],),
+            ).fetchone()["checkpoint"]
             assert (
                 db.execute(
                     "SELECT count(*) AS n FROM schemii.bulk_submissions WHERE workspace_id=%s",
@@ -199,6 +212,124 @@ def exercise(workspaces, factory=None, serving=None):
                 ).fetchone()["n"]
                 == 3
             )
+
+    else:
+        archived = jobs.archives[args[-1]]
+    assert archived["status"] == "reconciliation_required"
+    assert archived["batches"] == [{"status": "uncertain"}]
+
+
+class LostPublication(JobRepository):
+    """Deliver the database COMMIT, then drop the metadata publication."""
+
+    def __init__(self, factory, workspaces):
+        super().__init__(factory, workspaces)
+        self.done = Event()
+
+    def change(self, *args, **kwargs):
+        owner, workspace, identifier, update, *rest = args
+
+        def interrupt(job):
+            update(job)
+            if (
+                job["status"] == "running"
+                and job["batches"][0]["status"] == "committed"
+            ):
+                raise ConnectionError("publication lost")
+
+        result = super().change(
+            owner, workspace, identifier, interrupt, *rest, **kwargs
+        )
+        if result["status"] == "reconciliation_required":
+            self.done.set()
+        return result
+
+
+def provider_evidence(state, factory, workspaces):
+    """Actual writer on conformance, receipts on claims. No access to raw or DDL sessions."""
+    from schemii.common.backends import TargetOperation as Op
+    from schemii.common.backends.results import Statement
+    from schemii.common.connections.models import PostgresConnectionCreate
+    from schemii.common.connections.operations import TargetChangedError
+
+    owner = "bulk_writer"
+    profile = state.connections.create(
+        owner,
+        PostgresConnectionCreate(
+            name="Bulk proof",
+            host="127.0.0.1",
+            database="conformance",
+            username="writer",
+            ssl_mode="disable",
+            password=Path("/run/logins").read_text().splitlines()[0],
+        ),
+    )
+    work = workspaces.create(
+        owner,
+        WorkspaceCreateRecord(
+            connection_id=profile.id, database=profile.database, namespace="public"
+        ),
+        expected_connection_revision=profile.revision,
+    )
+    access = state.connections.for_product("schemii")
+    with (
+        access.use_operation(owner, profile.id, Op.BULK_IMPORT) as use,
+        use.adapter.session("public") as session,
+    ):
+        identity = session.bulk_identity()
+        with TestCase().assertRaises(TargetChangedError):
+            session.bulk_transaction(identity + "changed")
+        tx = session.bulk_transaction(identity)
+        tx.rollback()
+        aborted = session.bulk_outcome(tx.evidence.transaction_id)
+        assert aborted.evidence == tx.evidence and aborted.status == "aborted"
+
+    jobs = LostPublication(factory, workspaces)
+    console = ConsoleService(
+        repository=InMemoryConsoleRepository(),
+        connection_access=access,
+        backends=state.connections.backends,
+        workspaces=workspaces,
+    )
+    body = JobCreate.model_validate(
+        dict(
+            submissionKey=key(),
+            consoleId="con_" + token_hex(16),
+            name="Commit",
+            expectedWorkspaceRevision=work.revision,
+            expectedSettingsRevision=1,
+            batches=[{"sql": "INSERT INTO notes(id, title) VALUES (21,'once')"}],
+        )
+    )
+    with closing(BulkJobService(jobs, console, access)) as service:
+        submitted = service.submit(owner, work.id, body)
+        assert jobs.done.wait(timeout=5)
+    args = owner, work.id, submitted["id"]
+    with closing(
+        BulkJobService(JobRepository(factory, workspaces), console, access)
+    ) as fresh:
+        saved = fresh.get(*args)
+        assert saved["status"] == "reconciliation_required" and not saved["canResume"]
+        result = fresh.command(*args, saved["revision"], "reconcile")
+        assert result["status"] == "completed" and result["completedBatches"] == 1
+        assert fresh.submit(owner, work.id, body) == result
+        with TestCase().assertRaises(ApiProblem):
+            fresh.command(*args, saved["revision"], "reconcile")
+    console.close()
+    with (
+        access.use_operation(owner, profile.id, Op.CONSOLE_READ) as use,
+        use.adapter.session("public") as session,
+    ):
+        assert session.execute((Statement("SELECT title FROM notes WHERE id=21"),))[
+            0
+        ].rows == (("once",),)
+    with (
+        access.use_operation(owner, profile.id, Op.BULK_IMPORT) as use,
+        use.adapter.session("public") as session,
+    ):
+        with closing(session.bulk_transaction(identity)) as clean:
+            clean.execute((Statement("DELETE FROM notes WHERE id=21"),))
+            clean.commit()
 
 
 class MemoryAdmission(TestCase):
@@ -222,6 +353,9 @@ def durable(state, packages):
                 db.execute("UPDATE schemii.bulk_queue SET depth=1")
             await asyncio.to_thread(
                 exercise, PostgresWorkspaceRepository(factory), factory, serving
+            )
+            await asyncio.to_thread(
+                provider_evidence, state, factory, PostgresWorkspaceRepository(factory)
             )
             with factory() as db:
                 db.execute("UPDATE schemii.bulk_queue SET depth=256")

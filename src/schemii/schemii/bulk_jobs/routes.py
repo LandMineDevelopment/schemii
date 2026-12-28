@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.api.errors import ApiProblem
-from .models import JobCreate, JobCommand, ReconcileCommand, ResumeCommand, SubmissionKey
+from .models import JobCreate, JobCommand, ResumeCommand, SubmissionKey
 from .service import BulkJobService
 from contextlib import contextmanager
 
@@ -59,9 +59,15 @@ def resume_job(workspace_id: str, job_id: str, body: ResumeCommand, request: Req
 
 
 @router.post("/{job_id}/reconcile")
-def reconcile_job(workspace_id: str, job_id: str, body: ReconcileCommand, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
+def reconcile_job(workspace_id: str, job_id: str, body: JobCommand, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     with map_errors():
-        return service(request).command(principal.user_id, workspace_id, job_id, body.expected_revision, "reconcile", body.outcome)
+        return service(request).command(principal.user_id, workspace_id, job_id, body.expected_revision, "reconcile")
+
+
+@router.post("/{job_id}/archive")
+def archive_job(workspace_id: str, job_id: str, body: JobCommand, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
+    with map_errors():
+        return service(request).command(principal.user_id, workspace_id, job_id, body.expected_revision, "archive")
 
 
 @router.delete("/{job_id}", status_code=204)

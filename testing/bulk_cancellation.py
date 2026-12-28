@@ -63,6 +63,11 @@ def check_bulk_stop(api, user, session, writer):
     assert stopped["status"] == "paused" and stopped["completedBatches"] == 1
     assert [b["status"] for b in stopped["batches"]] == ["committed", "failed"]
 
+    assert not {"target", "physicalTarget", "attempt"}.intersection(stopped)
+    assert all("proof" not in batch for batch in stopped["batches"])
+    for outcome in ("committed", "rolled_back"):
+        api(user, "POST", path + "/reconcile", dict(expectedRevision=stopped["revision"], outcome=outcome), 422)
+
     # A separate read-only role sees only the earlier commit.
     changes = Statement("SELECT id, title FROM notes WHERE id IN (4, 5) ORDER BY id")
     with session() as reader:
