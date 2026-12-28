@@ -38,7 +38,8 @@ _AUTHOR = """
 # The outer join distinguishes a revoked session/product from a missing
 # connection. Match ProductConnectionAccess.get's private-first resolution.
 _SOURCE = """
-    , to_jsonb(c) AS source_grant
+    , to_jsonb(c) AS source_grant,
+      metadata.grant_revision(%(actor)s, CASE WHEN p.owner_id = %(pool)s THEN p.id END) AS grant_revision
     FROM authorized
     LEFT JOIN LATERAL (
         SELECT g.* FROM roles r
@@ -293,7 +294,7 @@ _DECISION = """
                  (can_export::int + can_drill::int) DESC, role_id LIMIT 1
     )
     SELECT flags.*,
-           g.*,
+           g.*, metadata.grant_revision(%(actor)s, g.connection_id, %(dashboard)s) AS grant_revision,
            d.revision AS dashboard_revision, m.id AS model_id, m.revision AS model_revision,
            m.database AS model_database,
            to_jsonb(p) AS profile, to_jsonb(source) AS source

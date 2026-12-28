@@ -105,9 +105,12 @@ class _ReportTarget:
     check_contributors = None
     permissions = None
 
-    def _check_grant(self, observe, profile, grant):
-        permissions = (TargetPermissions.from_grant(profile.id, grant, report_only=self.report_only)
-                       if profile.ownership == "schemii" else TargetPermissions())
+    def _check_grant(self, observe, profile, grant, revision):
+        if profile.ownership == "schemii":
+            permissions = TargetPermissions.from_grant(
+                profile.id, dict(grant, grant_revision=revision) if grant else None, report_only=self.report_only)
+        else:
+            permissions = TargetPermissions(grant_revision=revision)
         if observe is not None:
             try:
                 permissions = observe(permissions, self.grant if self.report_only else None)
@@ -189,7 +192,7 @@ class ReportAccess(_ReportTarget):
         grant = dict(row["source_grant"], can_export=row["can_export"])
         if grant["role_id"] != self.grant["role_id"]:
             raise _forbidden()
-        self._check_grant(self._observe, profile, grant)
+        self._check_grant(self._observe, profile, grant, row.get("grant_revision", 0))
         binding = self._bind(profile, grant, operation, expected)
         return _match_source(self.services.connections, source, binding)
 
@@ -440,6 +443,7 @@ class OwnerReportAccess(_ReportTarget):
     def _profile(self, actor, connection_id, *, identity_only=False, ai=False):
         observe = self.auth.store.observe_grants(actor, self.product, connection_id) if self.auth else None
         row = self._authorize(actor, connection_id, identity_only=identity_only)
+        revision = row.pop("grant_revision") if row is not None else 0
         if row is not None:
             grant = row.pop("source_grant")
             profile = PostgresConnectionRepository.profile_from_row(row)
@@ -449,7 +453,7 @@ class OwnerReportAccess(_ReportTarget):
             if profile.ownership == "schemii" and self.auth:
                 required = ("allow_ai",) if is_file_id(connection_id) and (ai or self.check_contributors) else ()
                 grant = self.auth.connection_access(actor, connection_id, self.product, required=required)
-        self._check_grant(observe, profile, grant)
+        self._check_grant(observe, profile, grant, revision)
         return profile, grant
 
     def get(self, actor, connection_id):

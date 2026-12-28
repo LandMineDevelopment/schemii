@@ -14,6 +14,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_file_id, is_working_id
 from schemii.common.backends.budgets import ReadBudget
 from . import sessions
+from .versions import CAPABILITIES_FROM, private_revision
 from .sessions import public_user, SESSION_SECONDS as SESSION_SECONDS
 from .store import (AuthStore, FILE_FLAGS, PRODUCT_CAPABILITIES, SCHEMER_AUTHOR,
                     WORKING_FLAGS, authoring_query, memory_authoring_grants)
@@ -23,12 +24,6 @@ PROVISIONER_ROLE_ID = 'role_application_provisioners'
 BOOTSTRAP_PRODUCTS_ROLE_ID = 'role_bootstrap_products'
 DIRECT_ROLE_PREFIX = 'role_personal_'
 PROVISION_CAPABILITY = 'accounts:provision'
-_CAPABILITIES_QUERY = """
-    SELECT r.capabilities FROM metadata.auth_roles r
-    JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
-    JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
-    WHERE ur.user_id=%s AND NOT a.disabled
-"""
 
 
 def password_hash(password):
@@ -268,22 +263,19 @@ class AuthService:
     def capabilities(self, user_id):
         if not self.enabled: return sorted((*PRODUCT_CAPABILITIES, SCHEMER_AUTHOR, PROVISION_CAPABILITY))
         if self.store.factory:
-            rows=self.store.query(_CAPABILITIES_QUERY, (user_id,))
+            rows=self.store.query("SELECT r.capabilities " + CAPABILITIES_FROM, (user_id,))
             return sorted({c for row in rows for c in row['capabilities']})
         return self.store.memory_capabilities(user_id)
 
+    def capability_revision(self, user_id, required, *, cursor=None):
+        return private_revision(self.store, user_id, required, cursor)
+
     def has_capabilities(self, user_id, required):
-        if self.store.factory:
-            return bool(self.store.query(_CAPABILITIES_QUERY + ' AND r.capabilities ?& %s LIMIT 1',
-                                         (user_id, list(required))))
-        return any(set(required) <= set(r['capabilities']) for r in self.store.memory_actor_roles(user_id).values())
+        return self.capability_revision(user_id, required) is not None
 
     @staticmethod
     def lock_capability(cursor, user_id, capability, *additional):
-        """Hold one qualifying account membership through the caller's write."""
-        cursor.execute(_CAPABILITIES_QUERY + ' AND r.capabilities ?& %s LIMIT 1 FOR SHARE',
-                       (user_id, [capability, *additional]))
-        return cursor.fetchone() is not None
+        return private_revision(None, user_id, (capability, *additional), cursor) is not None
 
     @staticmethod
     def lock_authoring_grant(cursor, user_id, connection_id, product, *, required=(), role_id=None):

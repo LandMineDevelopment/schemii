@@ -18,7 +18,7 @@ from schemii.common.backends.files import SnapshotError, SnapshotReadError, Work
 from schemii.common.backends.registry import dialect, file_namespace
 from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.models import ManagedProfile, is_sqlite_id
-from schemii.common.connections.operations import TargetBinding, TargetChangedError
+from schemii.common.connections.operations import TargetBinding, TargetChangedError, TargetPermissions
 from schemii.common.connections.service import ProductConnectionAccess
 
 from .snapshot_models import (
@@ -245,12 +245,14 @@ class SnapshotWorkspaceService:
             ],
         )
 
-    def authorize(self, binding: TargetBinding) -> None:
+    def authorize(
+        self, binding: TargetBinding, permissions: TargetPermissions | None = None
+    ) -> None:
         """Store callback. Never acquire a file or a second target lock here."""
         if not valid_diagram_binding(self.actor, binding):
             raise WorkspaceNotFoundError("Snapshot workspace was not found")
         self.connections.workspace_profile(
-            self.actor, binding.identity.profile_id, expected=binding
+            self.actor, binding.identity.profile_id, expected=binding, expected_permissions=permissions
         )
 
     @contextmanager
