@@ -2,7 +2,7 @@ import { element, emptyPanel, formatTimestamp, replace } from "#common/dom.js";
 import { bindCanvasControls } from "./canvas-controls.js";
 import { CatalogCanvas } from "./canvas.js";
 import { coverageWarnings } from "./snapshot-coverage.js";
-import { DockPane } from "./ui.js";
+import { DockPane } from "#common/ui.js";
 import { createTableBrowser } from "./workspace-browser.js";
 import { catalogTableId } from "./workspace-state.js";
 

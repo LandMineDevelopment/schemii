@@ -1,4 +1,4 @@
-import { createIconElement } from "./ui.js";
+import { createIconElement } from "#common/ui.js";
 import { createStatementIndex, sqlForRun } from "./sql-statements.js";
 import { element } from "#common/dom.js";
 

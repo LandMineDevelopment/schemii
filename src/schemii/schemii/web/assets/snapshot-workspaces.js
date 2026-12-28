@@ -7,7 +7,7 @@ import { bindWorkingChanges, workspaceReview } from "./working-changes.js";
 import { createSnapshotDiagram } from "./snapshot-diagram.js";
 import { bindSnapshotDesign, createSnapshotDesign } from "./snapshot-design.js";
 import { bindSnapshotReads } from "./snapshot-reads.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 
 const comparisonLabels = new Map([
   ["current", "Saved schema matches the current source."],

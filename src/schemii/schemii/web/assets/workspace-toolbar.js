@@ -1,4 +1,4 @@
-import { decorateIconControl, installOverflowDisclosure } from "./ui.js";
+import { decorateIconControl, installOverflowDisclosure } from "#common/ui.js";
 
 export function workspaceStatus(state) {
   if (state.runtimeError) return ["error", "Active server check failed"];

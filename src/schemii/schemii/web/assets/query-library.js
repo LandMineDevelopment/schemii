@@ -2,7 +2,7 @@ import { confirmAction } from "#common/confirmation.js";
 import { ApiError } from "#common/http.js";
 import { element, replace } from "#common/dom.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 
 function historyLabel(source) {
   const first = source.split(/\r?\n/).map(line => line.trim()).find(Boolean) || "SQL query";

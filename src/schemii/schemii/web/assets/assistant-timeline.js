@@ -1,11 +1,10 @@
 import { designExportReceipt, workspaceReceiptUrl } from "./ai-app-receipts.js";
-import { downloadContent, createIconElement } from "#common/ui.js";
+import { downloadContent, createIconElement, createIconButton } from "#common/ui.js";
 import { validateCopyHandoff, openCopyHandoff } from "./ai-copy-handoff.js";
 import { element } from "#common/dom.js";
 import { createMessageNode, formatDate } from "#common/ai-presentation.js";
 import { renderAiActivity, updateElapsed } from "#common/ai-activity.js";
 import { nearBottom, placeTurnActivity } from "#common/ai-timeline.js";
-import { createIconButton } from "./ui.js";
 
 export function hasProposalDetails({ actionType, details }) {
   const record = value => value !== null && typeof value === "object" && !Array.isArray(value);

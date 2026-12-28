@@ -1,7 +1,7 @@
 import { createQueryStoryRenderer } from "/assets/common/query-story.js";
 
 import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
-import { installOverflowDisclosure } from "./ui.js";
+import { installOverflowDisclosure } from "#common/ui.js";
 
 const { renderQueryStory } = createQueryStoryRenderer({
   element,

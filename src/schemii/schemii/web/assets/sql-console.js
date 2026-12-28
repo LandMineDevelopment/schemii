@@ -8,7 +8,7 @@ import { createConsolePaging } from "./console-paging.js";
 import { serializeCsv } from "#common/csv.js";
 import { element } from "#common/dom.js";
 import { formatDataCell } from "#common/data-grid.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 import { copyUploadTab } from "./console-copy.js";
 import { createConsoleActivity } from "./console-activity.js";
 import { createConsoleRun } from "./console-run.js";

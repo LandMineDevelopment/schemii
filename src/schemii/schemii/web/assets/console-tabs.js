@@ -1,5 +1,5 @@
 import { element, replace } from "#common/dom.js";
-import { createIconButton, decorateIconControl } from "./ui.js";
+import { createIconButton, decorateIconControl } from "#common/ui.js";
 
 export function browserIdentifier(prefix, size = 12) {
   const bytes = new Uint8Array(size);

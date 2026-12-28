@@ -3,7 +3,7 @@ import {
   badge, migrationConfirmation, migrationDestination, migrationReceipt, renderExecution,
   renderOverview, reviewSection, sentence, updateOverview,
 } from "./migration-status.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 
 const RUNNING_EXECUTION_STATUSES = new Set(["reserved", "applying"]);
 const RECOVERABLE_EXECUTION_STATUSES = new Set(["uncertain", "reconciliation_required"]);

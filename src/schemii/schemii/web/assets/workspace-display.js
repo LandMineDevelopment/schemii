@@ -1,6 +1,6 @@
 import { element, errorPanel, replace } from "#common/dom.js";
 import { byId } from "./workspace-elements.js";
-import { createStatePanel, closeDetailsMenus, downloadContent } from "./ui.js";
+import { createStatePanel, closeDetailsMenus, downloadContent } from "#common/ui.js";
 import { syncWorkspaceToolbar } from "./workspace-toolbar.js";
 import { catalogTableId, catalogViewId, selectedCatalogTable } from "./workspace-state.js";
 import { renderCatalogStats } from "./catalog.js";

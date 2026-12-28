@@ -1,5 +1,5 @@
 import { ApiError } from "#common/http.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 import { rawSessionId, storeRawSessionId } from "./console-storage.js";
 import { canStartCopy, openConsoleCopy, sessionSettled } from "./console-copy.js";
 import { openBulkJobs } from "./bulk-jobs.js";

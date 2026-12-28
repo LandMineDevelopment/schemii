@@ -1,7 +1,7 @@
 import { requestJson } from "#common/http.js";
 import { formatDate } from "#common/ai-presentation.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { createIconButton } from "./ui.js";
+import { createIconButton } from "#common/ui.js";
 
 export async function listConversations(workspace, signal) {
   const { chats } = await requestJson(`/api/v1/schemii/ai/chats?workspaceId=${encodeURIComponent(workspace)}`, { signal });
