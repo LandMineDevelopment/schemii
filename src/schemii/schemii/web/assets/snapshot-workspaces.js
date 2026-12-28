@@ -13,7 +13,7 @@ const comparisonLabels = new Map([
   ["current", "Saved schema matches the current source."],
   ["changed", "Schema changed. Inspect the profile again to save a separate diagram."],
   ["retired", "Source retired. The saved diagram is preserved."],
-  ["unavailable", "Current source unavailable. Showing the saved diagram."],
+  ["unavailable", "Source unavailable. Showing the saved diagram. Reload to reconnect."],
 ]);
 
 export function snapshotReadGranted({ live, view }, action = "canQuery") {
@@ -223,7 +223,7 @@ export function snapshotStatus(state) {
   if (!state.view && !state.profiles.length && !state.workspaces.length) return "No diagrams available.";
   if (!state.view) return state.profiles.length
     ? "Open a saved diagram or inspect a profile to save its schema."
-    : "No live profiles available. You can still open saved diagrams.";
+    : "No live profiles available. Open a saved diagram or reload to reconnect.";
   const warnings = state.view.catalog.warnings?.length;
   const status = comparisonLabels.get(state.comparison) || (!state.live
     ? comparisonLabels.get("unavailable") : "Saved diagram · Current schema not checked.");

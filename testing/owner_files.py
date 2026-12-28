@@ -231,6 +231,11 @@ def reports(state, profile):
             action = client.resolve(cursor, ACTOR, state.file_session, Intent("model." + purpose, model.id))
             assert (action.method, action.path) == (verb, f"/api/v1/schemoo/models/{model.id}{suffix}")
             assert action.revisions == (model.id, model.revision)
+        tile = Intent("tile.plan", saved.id, "orders.by-day é%")
+        action = client.resolve(cursor, ACTOR, state.file_session, tile)
+        assert action.path.endswith("/tiles/orders.by-day é%/plan")
+        for item in ("..", "other/tiles", "x" * 101):
+            refused(PermissionError, client.resolve, cursor, ACTOR, state.file_session, replace(tile, item=item))
 
     def authorize_at(member, actor, session):
         return lambda c, op, *, locked: member.place(c, actor, op, locked=locked, session=session)

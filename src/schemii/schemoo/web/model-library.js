@@ -111,8 +111,9 @@ export async function openModelLibrary(onOpen, options = {}) {
     }
 
     function modelRow(model) {
-      const source = connections.find(item => item.profile.id === model.connectionId && item.database === model.database);
-      const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${sourceLabel(source, model)} · revision ${model.revision}` })]);
+      const source = discovery.connections.find(item => item.profile.id === model.connectionId && item.database === model.database);
+      const state = !source ? "" : !source.available ? " · Unavailable" : modelSource(source) ? "" : " · Preview unsupported";
+      const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${sourceLabel(source, model)} · revision ${model.revision}${state}` })]);
       const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete danger" });
       remove.title = `Delete model ${model.name}`;
       const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
@@ -178,7 +179,14 @@ export async function openModelLibrary(onOpen, options = {}) {
       for (const model of models) list.append(modelRow(model));
       saved.append(heading, list);
     } else saved.append(heading, element("p", { className: "hint", text: "No saved models yet. Creating a model leaves the source database unchanged." }));
-    if (!connections.length) { content.append(element("p", { text: "No sources available for modeling. Add a connection in Schemii or ask for access." }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status); return; }
+    if (!connections.length) {
+      const message = discovery.connections.some(item => !item.available)
+        ? "Your saved sources are unavailable. Reopen Models to reconnect."
+        : discovery.connections.length ? "These sources do not support modeling with your current access."
+        : "No sources available for modeling. Add a connection in Schemii or ask for access.";
+      content.append(element("p", { text: message }), element("a", { text: "Open Schemii", attrs: { href: "/" } }), status);
+      return;
+    }
     if (!models.length && onAssistant) void offerAssistant(saved, () => { dialog.close(); onAssistant(); }, signal);
     const form = element("form", { className: "model-create-form" });
     const name = element("input", { attrs: { "aria-label": "Model name", maxlength: "128", required: "", placeholder: "Organization model" } });

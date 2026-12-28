@@ -1,4 +1,12 @@
 import { loginUrl } from './login-return.js';
+import { observeRouting, placement } from './placement.js';
+
+export function ownerAction(path, method, body, signal, fetcher = globalThis.fetch) {
+  return placement(path, method, body, intent => requestJson('/api/v1/common/placements', {
+    method: 'POST', body: intent, signal, fetcher,
+  }));
+}
+
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
 export class ApiError extends Error {
@@ -37,14 +45,17 @@ export async function requestJson(path, {
     : null;
 
   try {
-    const response = await fetcher(path, {
-      method,
+    const dispatch = await ownerAction(path, method, body, controller.signal, fetcher);
+    controller.signal.throwIfAborted();
+    const response = await fetcher(dispatch || path, {
+      method: dispatch ? "POST" : method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
       signal: controller.signal,
     });
+    observeRouting(response);
     if (response.status === 204) return null;
     let document = null;
     try {
@@ -64,7 +75,12 @@ export async function requestJson(path, {
         globalThis.location?.replace(loginUrl());
       }
       const envelope = document?.error;
-      throw new ApiError(envelope?.message || "The request could not be completed", {
+      const guidance = {
+        owner_unavailable: "The database owner is unavailable. Refresh the source to reconnect.",
+        route_conflict: "The request expired or was already received. Check its status before starting another.",
+        target_operation_unsupported: "This database does not support this action.",
+      }[envelope?.code];
+      throw new ApiError(guidance || envelope?.message || "The request could not be completed", {
         status: response.status,
         code: envelope?.code || "request_failed",
         requestId: envelope?.requestId || response.headers.get("x-request-id"),
@@ -91,5 +107,15 @@ export async function requestJson(path, {
   } finally {
     if (timeout !== null) globalThis.clearTimeout(timeout);
     signal?.removeEventListener("abort", cancel);
+  }
+}
+
+// Keep profile verification outside the mutable account request. The server
+// consumes fresh proofs only when rights increase and can always revoke offline.
+export async function verifyFileGrants(ids, signal) {
+  for (const id of ids) {
+    signal.throwIfAborted();
+    const action = await ownerAction('/api/v1/common/verify-grant', 'POST', { id }, signal);
+    if (action) await requestJson(action, { method: 'POST', signal });
   }
 }

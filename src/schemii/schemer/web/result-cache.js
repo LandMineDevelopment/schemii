@@ -1,3 +1,5 @@
+import { ownerAction } from '#common/http.js';
+
 // HTTP errors arrive before admission. An error frame belongs to a stream that
 // has already started, even when it precedes the first row.
 export function lostAccess(error) {
@@ -19,7 +21,9 @@ async function streamFailure(response) {
   const document = await response.json().catch(() => null);
   const problem = document?.error || document?.detail || document;
   const busy = response.status === 503 && problem?.code === 'report_capacity_exceeded';
-  const message = typeof problem === 'string' ? problem : problem?.message;
+  const message = problem?.code === 'owner_unavailable'
+    ? 'The database owner is unavailable. Refresh the report to reconnect.'
+    : typeof problem === 'string' ? problem : problem?.message;
   return Object.assign(new Error(message || `Report request failed (HTTP ${response.status}).`), {
     status: response.status, code: problem?.code, retryable: !!problem?.retryable,
     busy, retryAfterMs: busy ? retryDelay(response.headers.get('Retry-After')) : 0,
@@ -28,7 +32,9 @@ async function streamFailure(response) {
 
 /** Parse NDJSON incrementally, including split UTF-8 characters and partial lines. */
 export async function readResultStream(url, body, onFrame, signal, fetcher = fetch) {
-  const response = await fetcher(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(body), signal });
+  const action = await ownerAction(url, 'POST', body, signal, fetcher);
+  signal?.throwIfAborted();
+  const response = await fetcher(action || url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' }, body: JSON.stringify(body), signal });
   if (!response.ok) throw await streamFailure(response);
   if (!response.body) throw new Error('Streaming responses are unavailable in this browser.');
   const reader = response.body.getReader(), decoder = new TextDecoder(); let buffer = '', ended = false;

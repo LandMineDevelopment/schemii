@@ -1,15 +1,20 @@
 import { CacheBudget, DashboardResultGroup, ResultCache, lostAccess, readResultStream } from './result-cache.js';
 import { sameQuery, sourceChanged } from './dashboard-refresh.js';
+import { ownerAction } from '#common/http.js';
 
 const MAX_DRILLS = 16;
 const tileUrl = (view, id) => `${view.url}/tiles/${encodeURIComponent(id)}`;
 
-function exportRows(view, id, selection) {
+async function exportRows(view, id, selection, signal, current) {
+  const url = `${tileUrl(view, id)}/export`, payload = { ...view.body, selection };
+  const action = await ownerAction(url, 'POST', payload, signal);
+  signal?.throwIfAborted();
+  if (!current()) return;
   const form = document.createElement('form');
-  form.method = 'POST'; form.action = `${tileUrl(view, id)}/export`; form.target = '_blank';
+  form.method = 'POST'; form.action = action || url; form.target = '_blank';
   const input = document.createElement('input');
   input.type = 'hidden'; input.name = 'payload';
-  input.value = JSON.stringify({ ...view.body, selection });
+  input.value = JSON.stringify(payload);
   form.append(input); document.body.append(form); form.submit(); form.remove();
 }
 
@@ -138,8 +143,11 @@ export class DashboardStreams {
       },
     });
     cache.tileId = id;
-    if (view.permissions.export) cache.download = () => {
-      if (!cache.disposed && this.view?.permissions.export) exportRows(this.view, id, selection);
+    if (view.permissions.export) cache.download = signal => {
+      // A title-only save can keep this preview while changing the dashboard revision.
+      const requested = this.view;
+      const current = () => !cache.disposed && this.view === requested && requested?.permissions.export;
+      if (current()) return exportRows(requested, id, selection, signal, current);
     };
     return cache;
   }

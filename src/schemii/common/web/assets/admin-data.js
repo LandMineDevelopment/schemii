@@ -35,10 +35,10 @@ export function missingProfileLabel(id, sources) {
   return `${sources ? 'Unavailable profile' : 'Profile status unknown'} · …${id.slice(-8)}`;
 }
 
-export function sourceLabel({ profile, mode, generation }) {
+export function sourceLabel({ profile, mode, generation, available }) {
   const type = mode === 'server' ? profile.username : mode === 'read_write' ? 'Working copy'
     : generation ? `Read-only · generation ${generation}` : 'Read-only';
-  return [profile.name, type, `…${profile.id.slice(-8)}`].filter(Boolean).join(' · ');
+  return [profile.name, type, `…${profile.id.slice(-8)}`, available === false && 'Unavailable'].filter(Boolean).join(' · ');
 }
 
 // Copy only grant fields, never credentials or derived rights.
@@ -79,6 +79,32 @@ function sameSet(left, right) {
 }
 
 const sameAccess = (a, b) => ['capabilities', 'connections', 'dashboards'].every(key => sameSet(a[key], b[key]));
+
+// A strict reduction is safe offline. The server still checks the exact
+// previous rights under the writer lock. Renaming a role is a regular save.
+export function needsGrantCheck(previous, next) {
+  if (!next) return false;
+  if (!previous) return true;
+  const names = role => ['user_ids', 'capabilities'].flatMap(key =>
+    (role[key] || []).map(value => JSON.stringify([key, value])));
+  const rights = role => {
+    const result = new Set(names(role));
+    for (const key of ['connections', 'dashboards']) {
+      for (const grant of role[key]) {
+        const identity = Object.values(grant).filter(value => typeof value === 'string');
+        result.add(JSON.stringify([key, ...identity]));
+        for (const [flag, value] of Object.entries(grant)) {
+          if (value === true) result.add(JSON.stringify([flag, ...identity]));
+        }
+      }
+    }
+    return result;
+  };
+  const before = rights(previous);
+  const after = rights(next);
+  return [...after].some(right => !before.has(right))
+    || (after.size === before.size && previous.name !== next.name);
+}
 
 export function accountPatch(expected, next) {
   const patch = { expected };
