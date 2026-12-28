@@ -45,6 +45,20 @@ relevant check and record its result and elapsed time.
   prepared images. Check for a passed `working-assistant` report with
   `review`, `approval` and `revocation` timings. Both launchers must exit
   successfully and report cleanup. Reuse matching CI adapter results.
+- For shared metadata and process lifetimes, use the prepared adapter
+  images and run `./start.sh --test-adapters --owners 5`. Choose a positive
+  worker count that fits the disposable database and host. The fixture grows
+  through 1, 3 and the requested count, omitting larger and duplicate sizes.
+  One real serving lifespan first refuses a competing process. The remaining
+  checks use independent repository workers, without starting a server or
+  publishing a port. They exercise a shared saved target, a forced exit
+  inside a transaction, surviving readers, replacement and controlled event
+  expiry. This is not a cluster deployment or a lease failover test.
+  Require exit zero, one passed `owner-processes` report with the requested
+  cohorts, distinct process identities, first and repeat timings, loss and
+  replacement evidence and `workers_reaped: true`, then the separate cleanup
+  record. Progress and failure stages go to standard error. For the offline
+  process and timeout controls run `python testing/test_owner_processes.py`.
 - For the offline viewer drill, run
   `node --test --test-reporter=tap testing/schemer-drill.test.js`.
 - For query plan normalization, run `node --test testing/query-plan.test.js`.
@@ -83,7 +97,7 @@ adapter suite. Each registered engine must report the same 40–60 distinct
 cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
-The paired, managed-file, recovery and assistant suites each have a
+The paired, managed-file, recovery, assistant and owner suites each have a
 27-second runner limit. The shared edit case covers a denied unclaimed
 write, a durable save, replay and a stale edit.
 The paired review and apply cases check SQLite grants, reject unsafe
