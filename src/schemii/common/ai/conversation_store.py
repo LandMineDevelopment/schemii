@@ -6,13 +6,17 @@ import json
 from threading import RLock
 
 from psycopg.types.json import Jsonb
+from schemii.common.ai.turns import Attempt, TurnOwners, current_attempt
 from schemii.common.api.errors import ApiProblem
+from schemii.common.metadata.permits import PermitBusy
+from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.metadata.users import ensure_local_metadata_user
 
 
 class ConversationStore:
-    def __init__(self, factory, policy, product, subject_key="modelId"):
+    def __init__(self, factory, policy, product, subject_key="modelId", *, turns=None):
+        self.turns = turns or TurnOwners(policy, factory)
         self.factory, self.policy, self.product, self.subject_key = factory, policy, product, subject_key
         self.lock = RLock()
         self.memory, self.preferences = {}, {}
@@ -76,7 +80,7 @@ class ConversationStore:
             stored = self.memory.get((owner, chat_id))
             value = deepcopy(stored) if stored and stored["updatedAt"] >= cutoff else None
         else:
-            cursor.execute("SELECT document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s AND updated_at >= %s",
+            cursor.execute("SELECT document FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s AND updated_at >= %s FOR UPDATE",
                            (owner, self.product, chat_id, cutoff))
             row = cursor.fetchone(); value = row["document"] if row else None
         if value is None: raise ApiProblem(404,"ai_chat_not_found","This conversation is unavailable or has expired.")
@@ -85,7 +89,7 @@ class ConversationStore:
     def get(self, owner, chat_id):
         with self.session(owner) as cursor: return self._get(cursor,owner,chat_id)
 
-    def _save(self, cursor, owner, value):
+    def _trim(self, value):
         value["messages"] = value["messages"][-self.policy.message_history_limit:]
         value["activity"] = value["activity"][-self.policy.activity_history_limit:]
         limit = self.policy.context_bytes + self.policy.proposal_bytes_per_turn
@@ -105,6 +109,11 @@ class ConversationStore:
         if observed > limit:
             raise ApiProblem(413,"ai_chat_size_limit","This conversation exceeds the configured chat size budget. Start a new chat or reduce the action batch.",
                 limit_event=LimitEventNotice(f"{self.product}_ai_chat", "ai.context_bytes + ai.proposal_bytes_per_turn", limit, observed))
+
+    def _save(self, cursor, owner, value, *, start=False):
+        self._trim(value)
+        if start:
+            self._start(cursor, owner, value)
         if cursor is None: self.memory[owner,value["id"]] = deepcopy(value)
         else:
             cursor.execute("INSERT INTO metadata.ai_conversations(id,owner_id,product,subject_id,document,updated_at) VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(id) DO UPDATE SET subject_id=excluded.subject_id,document=excluded.document,updated_at=excluded.updated_at", (value["id"],owner,self.product,value[self.subject_key],Jsonb(value),value["updatedAt"]))
@@ -124,15 +133,49 @@ class ConversationStore:
             self._save(cursor,owner,value)
         return value
 
-    def update(self, owner, chat_id, change, expected=None):
+    def _start(self, cursor, owner, value):
+        attempt = Attempt.message(self.product, owner, value["id"], value["turnId"])
+        try:
+            self.turns.reserve(cursor, attempt, value["providerId"])
+        except PermitBusy as error:
+            limit = "maximum_concurrent_turns_per_user" if error.kind == "actor" else "maximum_concurrent_turns"
+            raise ApiProblem(429, "ai_busy", "Assistant capacity is in use. Wait for another turn to finish.",
+                retryable=True, limit_event=LimitEventNotice(f"{self.product}_ai", f"ai.{limit}", error.limit, error.limit)) from error
+
+    def check_turn(self, owner, chat_id, turn_id, *, include_pending=False):
         with self.session(owner) as cursor:
+            try:
+                self.turns.check(cursor, Attempt.message(self.product, owner, chat_id, turn_id))
+            except MembershipLost:
+                return False
+            if cursor is None:
+                stored = self.memory.get((owner,chat_id), {})
+            else:
+                cursor.execute("""
+                    SELECT document->>'status' AS status, document->>'turnId' AS "turnId"
+                      FROM metadata.ai_conversations WHERE product=%s AND owner_id=%s AND id=%s
+                """, (self.product, owner, chat_id))
+                stored = cursor.fetchone() or {}
+            return stored.get("turnId") == turn_id and (
+                stored.get("status") == "working" or include_pending and stored.get("status") == "waiting_approval"
+            )
+
+    def update(self, owner, chat_id, change, expected=None, *, start=False):
+        with self.session(owner) as cursor:
+            key=current_attempt.get()
+            if key is not None:
+                self.turns.require(cursor,self.product,owner,chat_id,key.turn)
             value = self._get(cursor,owner,chat_id)
             if expected is not None and value["revision"] != expected:
                 raise ApiProblem(409,"ai_chat_revision_conflict","This chat changed. Refresh before trying again.")
+            if key is not None:
+                key.match(self.product,owner,chat_id,value.get("turnId"))
+                if value["status"] not in {"working","waiting_approval"}:
+                    raise ApiProblem(409, "ai_chat_changed", "This assistant turn has ended.")
             change(value)
             value["revision"] += 1
             value["updatedAt"] = datetime.now(timezone.utc).isoformat()
-            self._save(cursor,owner,value)
+            self._save(cursor,owner,value,start=start)
             return deepcopy(value)
 
     def delete(self, owner, chat_id):
@@ -142,6 +185,7 @@ class ConversationStore:
             else: cursor.execute("DELETE FROM metadata.ai_conversations WHERE owner_id=%s AND product=%s AND id=%s", (owner,self.product,chat_id))
 
     def prune(self, recover=False):
+        self.turns.settle_pending()
         cutoff = self._cutoff()
         with self.lock:
             if self.factory is None:
@@ -152,9 +196,32 @@ class ConversationStore:
                 with self.factory() as connection, connection.cursor() as cursor:
                     cursor.execute("DELETE FROM metadata.ai_conversations WHERE product=%s AND updated_at < %s", (self.product,cutoff))
                     if recover:
-                        cursor.execute("SELECT owner_id,document FROM metadata.ai_conversations WHERE product=%s AND document->>'status'='working'", (self.product,))
+                        stale = self.turns.interrupted(cursor, self.product)
+                        cluster = self.turns.permits is not None
+                        for item in stale:
+                            self.interrupt(cursor, item)
+                        if cluster:
+                            return
+                        cursor.execute("SELECT owner_id,document FROM metadata.ai_conversations WHERE product=%s AND document->>'status'='working' FOR UPDATE", (self.product,))
                         for row in cursor.fetchall():
                             value=row["document"]; self._recover(value); self._save(cursor,row["owner_id"],value)
+
+    def interrupt(self, cursor, key):
+        if cursor is None:
+            with self.lock:
+                value = self.memory.get((key.actor, key.chat))
+                if value and value.get("turnId") == key.turn:
+                    self._recover(value)
+            return
+        cursor.execute("""
+            SELECT document FROM metadata.ai_conversations
+            WHERE product=%s AND owner_id=%s AND id=%s
+              AND document->>'turnId'=%s AND document->>'status'='working' FOR UPDATE
+        """,(key.product,key.actor,key.chat,key.turn))
+        row = cursor.fetchone()
+        if row:
+            self._recover(row["document"])
+            self._save(cursor,key.actor,row["document"])
 
     @staticmethod
     def _recover(value):

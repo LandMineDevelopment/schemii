@@ -13,6 +13,9 @@ from typing import Any, Callable, Iterator, Protocol
 from pydantic import Field
 
 from schemii.common.admin_config import AiPolicy
+from schemii.common.ai.turns import Attempt, TurnOwners, current_attempt
+from schemii.common.metadata.permits import PermitBusy
+from .turns import QueuedTurn, interrupted, recover_single
 
 from .models import (
     AiCapabilities,
@@ -73,18 +76,15 @@ class AiCapacityError(AiRepositoryError):
         super().__init__(message)
 
 
-def _check_resume_capacity(policy: AiPolicy, turn_id: str, total: int, owner_total: int) -> None:
-    if total >= policy.maximum_concurrent_turns:
-        raise AiCapacityError(
-            "Assistant turn capacity is currently full; retry continuing this request",
-            turn_id=turn_id, configured_limit=policy.maximum_concurrent_turns, observed_value=total,
-        )
-    if owner_total >= policy.maximum_concurrent_turns_per_user:
-        raise AiCapacityError(
-            "Your assistant turn capacity is currently full; retry continuing this request",
-            turn_id=turn_id, limit_name="maximum_concurrent_turns_per_user",
-            configured_limit=policy.maximum_concurrent_turns_per_user, observed_value=owner_total,
-        )
+def _queue(turns, cursor, actor, chat, turn, provider):
+    key = Attempt("schemii", actor, chat, turn.id)
+    try:
+        turns.reserve(cursor, key, provider)
+    except PermitBusy as error:
+        name = "maximum_concurrent_turns_per_user" if error.kind == "actor" else "maximum_concurrent_turns"
+        raise AiCapacityError("Assistant turn capacity is currently full", limit_name=name, turn_id=turn.id,
+                              configured_limit=error.limit, observed_value=error.limit) from error
+    return QueuedTurn(**turn.model_dump(), admission=key)
 
 
 _ROW_VALUE_KEYS = {"rows", "records", "cells", "rowvalues", "resultrows"}
@@ -103,6 +103,8 @@ def _require_row_free_metadata(value: Any) -> None:
 
 
 class AiRepository(Protocol):
+    turns: TurnOwners
+    def interrupt(self, cursor: Any, key: Attempt) -> None: ...
     def settings(self, owner_id: str) -> SchemiiAiSettings: ...
     def update_settings(self, owner_id: str, expected_revision: int, enabled: bool, provider_id: str | None, model_id: str | None, capabilities: AiCapabilities, reasoning_effort: str | None = None) -> SchemiiAiSettings: ...
     def save_preferences(self, owner_id: str, chat_id: str, expected_settings_revision: int, expected_chat_revision: int, provider_id: str, model_id: str, capabilities: AiCapabilities, reasoning_effort: str | None = None) -> tuple[SchemiiAiSettings, SchemiiChat, bool]: ...
@@ -118,12 +120,12 @@ class AiRepository(Protocol):
     def progress(self, owner_id: str, chat_id: str, after: int, revision: int | None, snapshot: bool, history_limit: int, executing_id: str | None = None) -> SchemiiProgress: ...
     def external_session_id(self, owner_id: str, chat_id: str) -> str | None: ...
     def list_messages(self, owner_id: str, chat_id: str, limit: int) -> list[SchemiiMessage]: ...
-    def create_turn(self, owner_id: str, chat_id: str, text: str, result_context_operation_id: str | None, maximum_total: int, maximum_per_owner: int, history_limit: int) -> tuple[SchemiiTurn, SchemiiMessage]: ...
+    def create_turn(self, owner_id: str, chat_id: str, text: str, result_context_operation_id: str | None, history_limit: int) -> tuple[QueuedTurn, SchemiiMessage]: ...
     def get_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn: ...
     def mutation_current(self, owner_id: str, chat_id: str, turn_id: str, revision: int, *, cursor: Any | None) -> bool: ...
     def claim_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn | None: ...
     def pause_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn: ...
-    def resume_turn(self, owner_id: str, chat_id: str, turn_id: str) -> SchemiiTurn | None: ...
+    def resume_turn(self, owner_id: str, chat_id: str, turn_id: str) -> QueuedTurn | None: ...
     def save_continuation(self, owner_id: str, chat_id: str, turn_id: str, state: dict[str, Any]) -> None: ...
     def continuation(self, owner_id: str, chat_id: str, turn_id: str) -> dict[str, Any] | None: ...
     def create_read_run(self, owner_id: str, chat_id: str, turn_id: str, operation_id: str, sql: str, label: str, execution_id: str, result_id: str, row_count: int | None, has_more: bool, rerun_of: str | None = None) -> SchemiiReadRun: ...
@@ -139,9 +141,7 @@ class AiRepository(Protocol):
     def proposals_by_id(self, owner_id: str, chat_id: str, ids: set[str]) -> list[SchemiiProposal]: ...
     def get_proposal(self, owner_id: str, chat_id: str, proposal_id: str) -> SchemiiProposal: ...
     def proposal_action(self, owner_id: str, chat_id: str, proposal_id: str) -> dict[str, Any]: ...
-    def claim_proposal(self, owner_id: str, chat_id: str, proposal_id: str, revision: int, digest: str, now: datetime) -> tuple[SchemiiProposal, dict[str, Any]]: ...
     def dismiss_proposal(self, owner_id: str, chat_id: str, proposal_id: str) -> SchemiiProposal: ...
-    def create_operation(self, owner_id: str, chat_id: str, proposal_id: str, kind: str) -> SchemiiAiOperation: ...
     def begin_operation(self, owner_id: str, chat_id: str, proposal_id: str, proposal_revision: int, digest: str, chat_revision: int, capability: str, now: datetime, *, required_actions) -> tuple[SchemiiAiOperation, SchemiiProposal, dict[str, Any]]: ...
     def finish_operation(self, owner_id: str, chat_id: str, operation_id: str, *, status: str, resource_kind: str | None = None, resource_id: str | None = None, result_summary: dict[str, Any] | None = None, error_code: str | None = None, error_message: str | None = None) -> SchemiiAiOperation: ...
     def get_operation(self, owner_id: str, chat_id: str, operation_id: str) -> SchemiiAiOperation: ...
@@ -195,6 +195,7 @@ class InMemoryAiRepository:
     def __init__(self, policy: AiPolicy | None = None) -> None:
         self._lock = threading.RLock()
         self._policy = policy or AiPolicy()
+        self.turns = TurnOwners(self._policy)
         self._settings: dict[str, SchemiiAiSettings] = {}
         self._chats: dict[str, tuple[str, SchemiiChat, str | None]] = {}
         self._messages: dict[str, list[SchemiiMessage]] = {}
@@ -366,25 +367,20 @@ class InMemoryAiRepository:
         self.get_chat(owner_id, chat_id)
         with self._lock: return [message.model_copy(deep=True) for message in self._messages.get(chat_id, [])[-limit:]]
 
-    def create_turn(self, owner_id, chat_id, text, result_context_operation_id, maximum_total, maximum_per_owner, history_limit):
+    def create_turn(self, owner_id, chat_id, text, result_context_operation_id, history_limit):
         with self._lock:
             chat = self.get_chat(owner_id, chat_id)
             if chat.status == "waiting_approval":
                 raise AiConflictError("Approve or dismiss the pending read before sending another message")
-            active = [(owner, turn) for owner, turn in self._turns.values() if turn.status in {"queued", "running"}]
-            owner_active = sum(owner == owner_id for owner, _ in active)
-            if len(active) >= maximum_total:
-                raise AiCapacityError("Assistant turn capacity is currently full", configured_limit=maximum_total, observed_value=len(active))
-            if owner_active >= maximum_per_owner:
-                raise AiCapacityError("Your assistant turn capacity is currently full", limit_name="maximum_concurrent_turns_per_user", configured_limit=maximum_per_owner, observed_value=owner_active)
-            if any(turn.chat_id == chat_id for _, turn in active): raise AiConflictError("This chat already has an active turn")
+            if chat.status == "working": raise AiConflictError("This chat already has an active turn")
             now = _now(); turn = SchemiiTurn(id=f"turn_{secrets.token_hex(16)}", chat_id=chat_id, status="queued", result_context_operation_id=result_context_operation_id, created_at=now)
             sequence = self._messages[chat_id][-1].sequence + 1 if self._messages[chat_id] else 1
             message = SchemiiMessage(id=f"msg_{secrets.token_hex(16)}", chat_id=chat_id, turn_id=turn.id, sequence=sequence, role="user", text=text, created_at=now)
-            self._turns[turn.id] = (owner_id, turn); self._messages[chat_id].append(message)
+            queued = _queue(self.turns, None, owner_id, chat_id, turn, chat.provider_id)
+            self._turns[turn.id] = (owner_id, queued.model_copy(deep=True)); self._messages[chat_id].append(message)
             self._prune_history_locked(chat_id, history_limit)
             self._replace_chat(owner_id, chat_id, chat.model_copy(update={"status": "working", "updated_at": now}))
-            return turn.model_copy(deep=True), message.model_copy(deep=True)
+            return queued, message.model_copy(deep=True)
 
     def get_turn(self, owner_id, chat_id, turn_id):
         self.get_chat(owner_id, chat_id)
@@ -424,13 +420,17 @@ class InMemoryAiRepository:
                 return None
             if any(other.chat_id == chat_id and other.id != turn_id and other.status in {"queued", "running", "waiting_approval"} for _, other in self._turns.values()):
                 return None
-            active = [(owner, other) for owner, other in self._turns.values() if other.status in {"queued", "running"}]
-            owner_active = sum(owner == owner_id for owner, _ in active)
-            _check_resume_capacity(self._policy, turn_id, len(active), owner_active)
             turn = turn.model_copy(update={"status": "queued"})
-            self._turns[turn_id] = (owner_id, turn)
+            queued = _queue(self.turns, None, owner_id, chat_id, turn, self.get_chat(owner_id,chat_id).provider_id)
+            self._turns[turn_id] = (owner_id, queued.model_copy(deep=True))
             self.set_chat_runtime(owner_id, chat_id, status="working")
-            return turn.model_copy(deep=True)
+            return queued
+
+    def interrupt(self, cursor, key):
+        with self._lock:
+            item = self._turns.get(key.turn)
+            if item and isinstance(item[1], QueuedTurn) and item[1].admission == key and item[1].status in {"queued","running"}:
+                self.fail_turn(key.actor,key.chat,key.turn,"ai_server_restarted","This assistant turn was interrupted.")
 
     def save_continuation(self, owner_id, chat_id, turn_id, state):
         _require_row_free_metadata(state)
@@ -728,6 +728,9 @@ class PostgresAiRepository:
     def __init__(self, connection_factory: Callable[[], Any], policy: AiPolicy | None = None) -> None:
         self._connection_factory = connection_factory
         self._policy = policy or AiPolicy()
+        self.turns = TurnOwners(self._policy,connection_factory)
+
+    interrupt = staticmethod(interrupted)
 
     @contextmanager
     def _transaction(self) -> Iterator[Any]:
@@ -880,6 +883,7 @@ class PostgresAiRepository:
         # Take the same chat lock as cancellation and replacement. Check the
         # turn in the next statement so a lock wait cannot leave a stale view.
         with self._transaction() as connection, connection.cursor() as cursor:
+            self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("""
                 SELECT id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s
                 AND status='working' AND revision=%s FOR UPDATE
@@ -897,6 +901,8 @@ class PostgresAiRepository:
 
     def clear_chat_runtime(self, owner_id, chat_id, session_id):
         with self._transaction() as connection, connection.cursor() as cursor:
+            if key := current_attempt.get():
+                self.turns.require(cursor,"schemii",owner_id,chat_id,key.turn)
             cursor.execute(
                 "UPDATE schemii.ai_chats SET external_session_id=NULL WHERE owner_id=%s AND id=%s AND status NOT IN ('working','deleted') AND external_session_id=%s",
                 (owner_id, chat_id, session_id),
@@ -915,26 +921,22 @@ class PostgresAiRepository:
         """, (chat_id, limit))
         return [self._message(row) for row in cursor.fetchall()]
 
-    def create_turn(self, owner_id, chat_id, text, result_context_operation_id, maximum_total, maximum_per_owner, history_limit):
+    def create_turn(self, owner_id, chat_id, text, result_context_operation_id, history_limit):
         turn_id=f"turn_{secrets.token_hex(16)}"; message_id=f"msg_{secrets.token_hex(16)}"; now=_now()
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('ai-turn-capacity', 0))")
             cursor.execute("SELECT * FROM schemii.ai_chats WHERE owner_id=%s AND id=%s AND status<>'deleted' FOR UPDATE",(owner_id,chat_id)); chat=cursor.fetchone()
             if chat is None: raise AiNotFoundError("Chat was not found")
             if chat["status"] == "waiting_approval":
                 raise AiConflictError("Approve or dismiss the pending read before sending another message")
-            cursor.execute("SELECT count(*) AS total, count(*) FILTER (WHERE owner_id=%s) AS owner_total FROM schemii.ai_turns WHERE status IN ('queued','running')",(owner_id,)); counts=cursor.fetchone()
-            if counts["total"] >= maximum_total:
-                raise AiCapacityError("Assistant turn capacity is currently full", configured_limit=maximum_total, observed_value=counts["total"])
-            if counts["owner_total"] >= maximum_per_owner:
-                raise AiCapacityError("Your assistant turn capacity is currently full", limit_name="maximum_concurrent_turns_per_user", configured_limit=maximum_per_owner, observed_value=counts["owner_total"])
             cursor.execute("SELECT 1 FROM schemii.ai_turns WHERE chat_id=%s AND status IN ('queued','running','waiting_approval')",(chat_id,))
             if cursor.fetchone(): raise AiConflictError("This chat already has an active turn")
             cursor.execute("INSERT INTO schemii.ai_turns (id,chat_id,owner_id,status,result_context_operation_id) VALUES (%s,%s,%s,'queued',%s) RETURNING *",(turn_id,chat_id,owner_id,result_context_operation_id)); turn=self._turn(cursor.fetchone())
             cursor.execute("SELECT COALESCE(max(sequence),0)+1 AS next FROM schemii.ai_messages WHERE chat_id=%s",(chat_id,)); sequence=cursor.fetchone()["next"]
             cursor.execute("INSERT INTO schemii.ai_messages (id,chat_id,turn_id,sequence,role,text) VALUES (%s,%s,%s,%s,'user',%s) RETURNING id,chat_id,turn_id,sequence,role,text,created_at",(message_id,chat_id,turn_id,sequence,text)); message=self._message(cursor.fetchone())
             cursor.execute("UPDATE schemii.ai_chats SET status='working',updated_at=clock_timestamp() WHERE id=%s",(chat_id,)); self._prune_messages(cursor,chat_id,history_limit)
-            return turn,message
+            queued = _queue(self.turns, cursor, owner_id, chat_id, turn, chat["provider_id"])
+            cursor.execute("UPDATE schemii.ai_turns SET attempt=%s WHERE id=%s",(queued.admission.id,turn_id))
+            return queued,message
 
     def get_turn(self, owner_id, chat_id, turn_id):
         with self._transaction() as connection, connection.cursor() as cursor:
@@ -946,6 +948,7 @@ class PostgresAiRepository:
         """Check the approved turn on the metadata writer's existing checkout."""
         if cursor is None:
             return False
+        self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
         cursor.execute(
             """
             SELECT 1 FROM schemii.ai_chats c
@@ -959,14 +962,16 @@ class PostgresAiRepository:
 
     def claim_turn(self, owner_id, chat_id, turn_id):
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("UPDATE schemii.ai_turns SET status='running',started_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND status='queued' RETURNING *",(owner_id,chat_id,turn_id)); row=cursor.fetchone(); return self._turn(row) if row else None
+            attempt=self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
+            cursor.execute("UPDATE schemii.ai_turns SET status='running',started_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND attempt=%s AND status='queued' RETURNING *",(owner_id,chat_id,turn_id,attempt.id)); row=cursor.fetchone(); return self._turn(row) if row else None
 
     def pause_turn(self, owner_id, chat_id, turn_id):
         with self._transaction() as connection, connection.cursor() as cursor:
+            attempt=self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("SELECT id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s AND status<>'deleted' FOR UPDATE", (owner_id, chat_id))
             if cursor.fetchone() is None:
                 raise AiNotFoundError("Chat was not found")
-            cursor.execute("UPDATE schemii.ai_turns SET status='waiting_approval' WHERE owner_id=%s AND chat_id=%s AND id=%s AND status='running' RETURNING *", (owner_id, chat_id, turn_id))
+            cursor.execute("UPDATE schemii.ai_turns SET status='waiting_approval' WHERE owner_id=%s AND chat_id=%s AND id=%s AND attempt=%s AND status='running' RETURNING *", (owner_id, chat_id, turn_id,attempt.id))
             row = cursor.fetchone()
             if row is None:
                 raise AiConflictError("Turn is no longer running")
@@ -975,9 +980,9 @@ class PostgresAiRepository:
 
     def resume_turn(self, owner_id, chat_id, turn_id):
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('ai-turn-capacity', 0))")
-            cursor.execute("SELECT id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s AND status<>'deleted' FOR UPDATE", (owner_id, chat_id))
-            if cursor.fetchone() is None:
+            cursor.execute("SELECT provider_id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s AND status<>'deleted' FOR UPDATE", (owner_id, chat_id))
+            chat=cursor.fetchone()
+            if chat is None:
                 raise AiNotFoundError("Chat was not found")
             cursor.execute("SELECT 1 FROM schemii.ai_turns WHERE chat_id=%s AND id<>%s AND status IN ('queued','running','waiting_approval')", (chat_id, turn_id))
             if cursor.fetchone():
@@ -986,19 +991,19 @@ class PostgresAiRepository:
             turn = cursor.fetchone()
             if turn is None or turn["status"] != "waiting_approval":
                 return None
-            cursor.execute("SELECT count(*) AS total, count(*) FILTER (WHERE owner_id=%s) AS owner_total FROM schemii.ai_turns WHERE status IN ('queued','running')", (owner_id,))
-            counts = cursor.fetchone()
-            _check_resume_capacity(self._policy, turn_id, counts["total"], counts["owner_total"])
             cursor.execute("UPDATE schemii.ai_turns SET status='queued' WHERE owner_id=%s AND chat_id=%s AND id=%s AND status='waiting_approval' RETURNING *", (owner_id, chat_id, turn_id))
             row = cursor.fetchone()
             if row is None:
                 return None
             cursor.execute("UPDATE schemii.ai_chats SET status='working',updated_at=clock_timestamp() WHERE id=%s", (chat_id,))
-            return self._turn(row)
+            queued=_queue(self.turns,cursor,owner_id,chat_id,self._turn(row),chat["provider_id"])
+            cursor.execute("UPDATE schemii.ai_turns SET attempt=%s WHERE id=%s",(queued.admission.id,turn_id))
+            return queued
 
     def save_continuation(self, owner_id, chat_id, turn_id, state):
         _require_row_free_metadata(state)
         with self._transaction() as connection, connection.cursor() as cursor:
+            self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("INSERT INTO schemii.ai_turn_continuations(turn_id,state) SELECT turn.id,%s::jsonb FROM schemii.ai_turns turn JOIN schemii.ai_chats chat ON chat.id=turn.chat_id WHERE turn.owner_id=%s AND turn.chat_id=%s AND turn.id=%s AND chat.status<>'deleted' ON CONFLICT(turn_id) DO UPDATE SET state=EXCLUDED.state,updated_at=clock_timestamp() RETURNING turn_id", (json.dumps(state), owner_id, chat_id, turn_id))
             if cursor.fetchone() is None:
                 raise AiNotFoundError("Turn was not found")
@@ -1016,6 +1021,7 @@ class PostgresAiRepository:
         if rerun_of is not None:
             self.get_read_run(owner_id, chat_id, rerun_of)
         with self._transaction() as connection, connection.cursor() as cursor:
+            self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("INSERT INTO schemii.ai_read_runs(id,chat_id,turn_id,operation_id,sql,label,execution_id,result_id,row_count,has_more,rerun_of) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *", (f"arr_{secrets.token_hex(16)}", chat_id, turn_id, operation_id, sql, label, execution_id, result_id, row_count, has_more, rerun_of))
             return SchemiiReadRun.model_validate(cursor.fetchone())
 
@@ -1036,16 +1042,18 @@ class PostgresAiRepository:
 
     def finish_turn(self, owner_id, chat_id, turn_id, text, *, rerun=False, history_limit=200):
         with self._transaction() as connection, connection.cursor() as cursor:
+            attempt=self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("SELECT id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s FOR UPDATE", (owner_id, chat_id))
-            cursor.execute("UPDATE schemii.ai_turns SET status='succeeded',result_context_rerun=%s,completed_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND status='running' RETURNING *",(rerun,owner_id,chat_id,turn_id)); row=cursor.fetchone()
+            cursor.execute("UPDATE schemii.ai_turns SET status='succeeded',result_context_rerun=%s,completed_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND attempt=%s AND status='running' RETURNING *",(rerun,owner_id,chat_id,turn_id,attempt.id)); row=cursor.fetchone()
             if row is None: raise AiConflictError("Turn is no longer running")
             cursor.execute("SELECT COALESCE(max(sequence),0)+1 AS next FROM schemii.ai_messages WHERE chat_id=%s",(chat_id,)); sequence=cursor.fetchone()["next"]
             cursor.execute("INSERT INTO schemii.ai_messages (id,chat_id,turn_id,sequence,role,text) VALUES (%s,%s,%s,%s,'assistant',%s)",(f"msg_{secrets.token_hex(16)}",chat_id,turn_id,sequence,text)); cursor.execute("UPDATE schemii.ai_chats SET status='idle',updated_at=clock_timestamp() WHERE owner_id=%s AND id=%s",(owner_id,chat_id)); self._prune_messages(cursor,chat_id,history_limit); return self._turn(row)
 
     def fail_turn(self, owner_id, chat_id, turn_id, code, message):
         with self._transaction() as connection, connection.cursor() as cursor:
+            attempt=self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("SELECT id FROM schemii.ai_chats WHERE owner_id=%s AND id=%s FOR UPDATE", (owner_id, chat_id))
-            cursor.execute("UPDATE schemii.ai_turns SET status='failed',error_code=%s,error_message=%s,completed_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND status IN ('queued','running') RETURNING *",(code,message,owner_id,chat_id,turn_id)); row=cursor.fetchone()
+            cursor.execute("UPDATE schemii.ai_turns SET status='failed',error_code=%s,error_message=%s,completed_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND attempt=%s AND status IN ('queued','running') RETURNING *",(code,message,owner_id,chat_id,turn_id,attempt.id)); row=cursor.fetchone()
             if row is None: raise AiConflictError("Turn is no longer active")
             cursor.execute("UPDATE schemii.ai_chats SET status='failed',updated_at=clock_timestamp() WHERE owner_id=%s AND id=%s",(owner_id,chat_id)); return self._turn(row)
 
@@ -1104,6 +1112,8 @@ class PostgresAiRepository:
     def add_event(self, owner_id, chat_id, kind, payload):
         _require_row_free_metadata(payload)
         with self._transaction() as connection, connection.cursor() as cursor:
+            if key := current_attempt.get():
+                self.turns.require(cursor,"schemii",owner_id,chat_id,key.turn)
             cursor.execute("INSERT INTO schemii.ai_activity_events (chat_id,owner_id,kind,payload) SELECT %s,%s,%s,%s::jsonb WHERE EXISTS (SELECT 1 FROM schemii.ai_chats WHERE id=%s AND owner_id=%s AND status<>'deleted') RETURNING id,kind,payload,created_at",(chat_id,owner_id,kind,json.dumps(payload),chat_id,owner_id)); row=cursor.fetchone()
             if row is None: raise AiNotFoundError("Chat was not found")
             cursor.execute(
@@ -1165,6 +1175,7 @@ class PostgresAiRepository:
     def create_proposal(self, owner_id, chat_id, turn_id, capability, action_type, summary, action, digest, workspace_revision, design_revision, destructive, expires_at, chat_revision=None, *, source_evidence=()):
         proposal_id=f"prop_{secrets.token_hex(16)}"
         with self._transaction() as connection, connection.cursor() as cursor:
+            self.turns.require(cursor,"schemii",owner_id,chat_id,turn_id)
             cursor.execute("SELECT revision,capabilities FROM schemii.ai_chats WHERE owner_id=%s AND id=%s AND status<>'deleted' FOR UPDATE", (owner_id, chat_id))
             chat = cursor.fetchone()
             if chat is None:
@@ -1217,22 +1228,11 @@ class PostgresAiRepository:
             if row is None: raise AiNotFoundError("Proposal was not found")
             return _action_payload(row["action"])
 
-    def claim_proposal(self, owner_id, chat_id, proposal_id, revision, digest, now):
-        with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("UPDATE schemii.ai_proposals SET revision=revision+1,status=CASE WHEN expires_at<=%s THEN 'expired' ELSE 'executing' END WHERE owner_id=%s AND chat_id=%s AND id=%s AND revision=%s AND digest=%s AND status='pending' RETURNING *",(now,owner_id,chat_id,proposal_id,revision,digest)); row=cursor.fetchone()
-            if row is None or row["status"]=="expired": raise AiConflictError("Proposal changed, expired, or was already used")
-            return self._proposal(row),_action_payload(row["action"])
-
     def dismiss_proposal(self, owner_id, chat_id, proposal_id):
         with self._transaction() as connection, connection.cursor() as cursor:
             cursor.execute("UPDATE schemii.ai_proposals SET revision=revision+1,status='dismissed' WHERE owner_id=%s AND chat_id=%s AND id=%s AND status='pending' RETURNING *",(owner_id,chat_id,proposal_id)); row=cursor.fetchone()
             if row is None: raise AiConflictError("Proposal is no longer pending")
             return self._proposal(row)
-
-    def create_operation(self, owner_id, chat_id, proposal_id, kind):
-        operation_id=f"aop_{secrets.token_hex(16)}"
-        with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("INSERT INTO schemii.ai_operations (id,proposal_id,chat_id,owner_id,kind,status) VALUES (%s,%s,%s,%s,%s,'running') RETURNING *",(operation_id,proposal_id,chat_id,owner_id,kind)); return self._operation(cursor.fetchone())
 
     def begin_operation(self, owner_id, chat_id, proposal_id, proposal_revision, digest, chat_revision, capability, now, *, required_actions):
         operation_id = f"aop_{secrets.token_hex(16)}"
@@ -1277,20 +1277,26 @@ class PostgresAiRepository:
                 raise AiConflictError(
                     "Proposal changed, expired, was already used, or its required permission is no longer enabled"
                 )
+            attempt = self.turns.require(cursor,"schemii",owner_id,chat_id,proposal_row["turn_id"])
+            if attempt.approval and attempt.approval != proposal_id:
+                raise AiConflictError("Approval changed")
             from .action_policy import action_modes
             modes = action_modes(AiCapabilities.model_validate(chat["capabilities"]))
             if any(modes.get(key, "disabled") == "disabled" for key in required_actions):
                 raise AiConflictError("A required action permission is disabled; review Assistant permissions")
             cursor.execute(
-                "INSERT INTO schemii.ai_operations (id,proposal_id,chat_id,owner_id,kind,status) VALUES (%s,%s,%s,%s,%s,'running') RETURNING *",
-                (operation_id, proposal_id, chat_id, owner_id, proposal_row["action_type"]),
+                "INSERT INTO schemii.ai_operations (id,proposal_id,chat_id,owner_id,kind,status,attempt) VALUES (%s,%s,%s,%s,%s,'running',%s) RETURNING *",
+                (operation_id, proposal_id, chat_id, owner_id, proposal_row["action_type"], attempt.id),
             )
             return self._operation(cursor.fetchone()), self._proposal(proposal_row), _action_payload(proposal_row["action"])
 
     def finish_operation(self, owner_id, chat_id, operation_id, **changes):
         _require_row_free_metadata(changes.get("result_summary"))
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute("UPDATE schemii.ai_operations SET revision=revision+1,status=%s,resource_kind=%s,resource_id=%s,result_summary=%s::jsonb,error_code=%s,error_message=%s,updated_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s RETURNING *",(changes["status"],changes.get("resource_kind"),changes.get("resource_id"),__import__('json').dumps(changes.get("result_summary")) if changes.get("result_summary") is not None else None,changes.get("error_code"),changes.get("error_message"),owner_id,chat_id,operation_id)); row=cursor.fetchone()
+            attempt=current_attempt.get()
+            if attempt:
+                self.turns.require(cursor,"schemii",owner_id,chat_id,attempt.turn)
+            cursor.execute("UPDATE schemii.ai_operations SET revision=revision+1,status=%s,resource_kind=%s,resource_id=%s,result_summary=%s::jsonb,error_code=%s,error_message=%s,updated_at=clock_timestamp() WHERE owner_id=%s AND chat_id=%s AND id=%s AND ((status='running' AND attempt=%s) OR (status='succeeded' AND kind='data_read' AND %s='succeeded')) RETURNING *",(changes["status"],changes.get("resource_kind"),changes.get("resource_id"),__import__('json').dumps(changes.get("result_summary")) if changes.get("result_summary") is not None else None,changes.get("error_code"),changes.get("error_message"),owner_id,chat_id,operation_id,attempt.id if attempt else None,changes["status"])); row=cursor.fetchone()
             if row is None: raise AiNotFoundError("Operation was not found")
             cursor.execute("UPDATE schemii.ai_proposals SET revision=revision+1,status=%s WHERE id=%s",("succeeded" if changes["status"]=="succeeded" else "failed",row["proposal_id"])); return self._operation(row)
 
@@ -1319,28 +1325,12 @@ class PostgresAiRepository:
 
     def recover_interrupted(self):
         with self._transaction() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT owner_id,id,external_session_id FROM schemii.ai_chats WHERE external_session_id IS NOT NULL"
-            )
-            sessions = [
-                (row["owner_id"], row["id"], row["external_session_id"])
-                for row in cursor.fetchall()
-            ]
-            cursor.execute(
-                "UPDATE schemii.ai_turns SET status='failed',error_code='ai_server_restarted',error_message='The assistant server restarted before this turn completed',completed_at=clock_timestamp() WHERE status IN ('queued','running')"
-            )
-            cursor.execute(
-                "UPDATE schemii.ai_operations SET revision=revision+1,status='uncertain',error_code='ai_server_restarted',error_message='The server restarted while this operation was running',updated_at=clock_timestamp() WHERE status='running'"
-            )
-            cursor.execute(
-                "UPDATE schemii.ai_proposals SET revision=revision+1,status='failed' WHERE status='executing'"
-            )
-            cursor.execute(
-                "UPDATE schemii.ai_proposals SET revision=revision+1,status='expired' WHERE status='pending' AND expires_at<=clock_timestamp()"
-            )
-            cursor.execute(
-                "UPDATE schemii.ai_chats SET status='failed',updated_at=clock_timestamp() WHERE status='working'"
-            )
+            stale = self.turns.interrupted(cursor,"schemii")
+            if self.turns.permits:
+                for key in stale:
+                    self.interrupt(cursor,key)
+                return []
+            sessions = recover_single(cursor)
             self._cleanup(cursor)
             return sessions
 

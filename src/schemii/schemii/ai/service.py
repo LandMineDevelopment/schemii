@@ -43,10 +43,12 @@ from .models import (
     SchemiiAiPreferencesResult,
     SchemiiProgress,
     SchemiiQueryResult,
-    SchemiiStreamDelta,
     SchemiiTransientResponse,
 )
 from .repository import AiRepository, AiNotFoundError, stored_action
+from .turns import TurnStream, recover_runtime
+from schemii.common.ai.turns import Attempt, current_attempt
+from schemii.common.metadata.permits import PermitBusy
 from .read_workflow import run_read_workflow
 from .prompt import system_prompt
 from .action_context import action_context, intent_key, object_ids
@@ -102,28 +104,6 @@ _TABLE_MEMBER_MODELS = {
 
 
 @dataclass
-class _Stream:
-    turn_id: str
-    revision: int
-    # Approval can restart the same turn with entirely different text.
-    stream_id: str = field(default_factory=lambda: secrets.token_hex(12))
-    data: bytearray = field(default_factory=bytearray)
-    truncated: bool = False
-    binding: TargetBinding | None = None
-    attached: working.WorkingSource | None = None
-    sources: set[InventoryBinding | ActionReference | LiveSource | ApprovedSource] = field(default_factory=set)
-
-    def delta(self, stream_id: str | None, offset: int) -> SchemiiStreamDelta:
-        if (stream_id != self.stream_id or offset > len(self.data)
-                or (offset < len(self.data) and self.data[offset] & 0xC0 == 0x80)):
-            offset = 0
-        return SchemiiStreamDelta(
-            turn_id=self.turn_id, stream_id=self.stream_id, start=offset,
-            offset=len(self.data), text=self.data[offset:].decode(),
-        )
-
-
-@dataclass
 class _ApprovalActivity:
     requests: dict[object, tuple[str, ...]] = field(default_factory=dict)
     readers: dict[object, set[str]] = field(default_factory=dict)
@@ -146,7 +126,7 @@ class AiService:
         )
         self.raw_console = None
         self.policy = services.admin_config.ai
-        self._streams: dict[tuple[str, str, str], _Stream] = {}
+        self._streams: dict[tuple[str, str, str], TurnStream] = {}
         self._stream_bytes = 0
         self._transient_lock = threading.RLock()
         self._approvals: dict[tuple[str, str], _ApprovalActivity] = {}
@@ -162,7 +142,7 @@ class AiService:
             return {"enabled": self.policy.enabled, "healthy": False, "providers": []}
         return self.runtime.status(owner, refresh=True) if refresh else self.runtime.status(owner)
 
-    def stream(self, owner: str, chat_id: str) -> dict[str, str | None]:
+    def stream(self, owner: str, chat_id: str) -> dict[str, str]:
         chat = self.repository.get_chat(owner, chat_id)
         turn_id = self.repository.external_session_id(owner, chat_id)
         if chat.status != "working" or not turn_id:
@@ -178,7 +158,7 @@ class AiService:
             self._check_delivery(current.binding)
         if not self._delivery_allowed(owner, chat_id, sources, current.binding):
             return {}
-        return result
+        return result if self._stream_active(current.admission) else {}
 
     def _delivery_allowed(self, owner, chat_id, sources, binding, *, capture=None, grants=()):
         required = set(sources)
@@ -331,7 +311,19 @@ class AiService:
         operations = self.repository.list_operations(owner, chat_id) if needs_workspace else ()
         return historical_messages(messages, proposals, operations)
 
-    def _discard_stream(self, key: tuple[str, str, str], expected: _Stream | None = None) -> None:
+    def _stream_active(self, attempt):
+        if not self.repository.turns.active(attempt):
+            return False
+        with self._transient_lock:
+            stream = self._streams.get((attempt.actor, attempt.chat, attempt.turn))
+            return stream is not None and stream.admission == attempt
+
+    def _pause_turn(self, owner, chat_id, turn_id):
+        # Retire local bytes before any node can resume this logical turn.
+        self._discard_stream((owner, chat_id, turn_id))
+        self.repository.pause_turn(owner, chat_id, turn_id)
+
+    def _discard_stream(self, key: tuple[str, str, str], expected: TurnStream | None = None) -> None:
         with self._transient_lock:
             stream = self._streams.get(key)
             if stream and (expected is None or stream is expected):
@@ -388,16 +380,15 @@ class AiService:
                 p.turn_id == page.turn_id and (p.status == "executing" or p.id in observed)
                 for p in page.proposals
             )
-        responses = []
-        if page.messages is not None:
-            answered = {item.turn_id for item in page.messages if item.role == "assistant"}
-            responses = self._response_candidates(owner, chat_id, answered)
+        responses = self._response_candidates(owner, chat_id, page.messages) if page.messages is not None else []
         stream_sources = set()
+        stream_attempt = None
         if page.status == "working" and page.turn_status == "running" and page.turn_id:
             with self._transient_lock:
                 current = self._streams.get((owner, chat_id, page.turn_id))
                 if current and current.revision == (page.chat.revision if page.chat else revision):
                     page.stream = current.delta(stream_id, offset)
+                    stream_attempt = current.admission
                     stream_sources.update(current.sources)
                     if current.binding is not None:
                         stream_sources.add(current.binding)
@@ -405,26 +396,14 @@ class AiService:
         allowed = self._current_sources(owner, chat_id, evidence, page.proposals or ())
         if page.messages is not None:
             page.responses = [response for response, sources in responses if sources <= allowed]
-        if not stream_sources <= allowed:
+        if page.stream and (not stream_sources <= allowed or not self._stream_active(stream_attempt)):
             page.stream = None
         if page.proposals is not None:
             page.proposals, page.operations = self._project_history(page.proposals, page.operations, allowed)
         return page
 
     def recover_interrupted(self) -> None:
-        """Resolve durable work that could not survive a process restart."""
-
-        sessions = self.repository.recover_interrupted()
-        if self.runtime is None:
-            return
-        for owner, chat_id, session_id in sessions:
-            try:
-                self.runtime.cancel(owner, session_id)
-                self.repository.clear_chat_runtime(owner, chat_id, session_id)
-            except PiError:
-                continue
-            except Exception:
-                continue
+        recover_runtime(self.repository,self.runtime)
 
     def cancel_turn(self, owner: str, chat_id: str, turn_id: str) -> Any:
         turn, session_id = self.repository.cancel_turn(owner, chat_id, turn_id)
@@ -471,8 +450,11 @@ class AiService:
         self._stop_chat_work(owner, chat_id, session_id)
         return updated
 
-    def _query_authorized(self, owner, chat_id, turn_id, revision, required=()):
+    def _query_authorized(self, owner, chat_id, turn_id, revision, required=(), *, admission=None):
         try:
+            if key := admission or current_attempt.get():
+                key.match("schemii", owner, chat_id, turn_id)
+                self.repository.turns.verify(key)
             chat = self.repository.get_chat(owner, chat_id)
             modes = action_modes(chat.capabilities) if required else {}
             return (chat.revision == revision
@@ -482,18 +464,19 @@ class AiService:
             return False
 
     def transient_responses(self, owner: str, chat_id: str) -> list[SchemiiTransientResponse]:
-        self.repository.get_chat(owner, chat_id)
-        responses = self._response_candidates(owner, chat_id)
+        messages = self.repository.list_messages(owner, chat_id, self.policy.message_history_limit)
+        responses = self._response_candidates(owner, chat_id, messages)
         evidence = {item for _, sources in responses for item in sources}
         current = self._current_sources(owner, chat_id, evidence)
         return [response for response, sources in responses if sources <= current]
 
-    def _response_candidates(self, owner, chat_id, answered=None):
+    def _response_candidates(self, owner, chat_id, messages):
+        answered = {item.turn_id for item in messages if item.role == "assistant"}
         with self._transient_lock:
             self._prune_transient_locked()
             responses = [(response, binding, sources)
                          for (actor, chat, turn), (response, _, binding, sources) in self._transient_responses.items()
-                         if actor == owner and chat == chat_id and (answered is None or turn in answered)]
+                         if actor == owner and chat == chat_id and turn in answered]
         unavailable = set()
         for binding in {binding for _, binding, sources in responses if not sources}:
             try:
@@ -711,28 +694,37 @@ class AiService:
                    check_source(self.connection_access, owner, workspace) if workspace.connection_id else None)
         turn, message = self.repository.create_turn(
             owner, chat_id, body.text, body.result_context_operation_id,
-            self.policy.maximum_concurrent_turns,
-            self.policy.maximum_concurrent_turns_per_user,
             self.policy.message_history_limit,
         )
-        # Background dispatch can wait after send. Keep only the comparison
-        # binding in the same transient entry used for the turn's stream.
+        # Keep the source binding across background dispatch waits.
         with self._transient_lock:
-            self._streams[owner, chat_id, turn.id] = _Stream(turn.id, chat.revision, binding=binding, attached=attached)
+            self._streams[owner, chat_id, turn.id] = TurnStream(turn.id, chat.revision, admission=turn.admission, binding=binding, attached=attached)
         return turn, message
 
-    def run_turn(self, owner: str, chat_id: str, turn_id: str) -> None:
+    def run_turn(self, owner: str, chat_id: str, admission: Attempt) -> None:
+        admission.match("schemii", owner, chat_id, admission.turn)
+        key = owner, chat_id, admission.turn
+        with self.repository.turns.callback(admission):
+            try:
+                with self.repository.turns.run(admission, self.repository.interrupt):
+                    self._run_admitted(admission)
+            finally:
+                with self._transient_lock:
+                    stream = self._streams.get(key)
+                    if stream and stream.admission == admission:
+                        self._discard_stream(key, stream)
+
+    def _run_admitted(self, admission: Attempt) -> None:
+        owner, chat_id, turn_id = admission.actor, admission.chat, admission.turn
         try:
             revision = self.repository.get_chat(owner, chat_id).revision
         except AiNotFoundError:
-            self._discard_stream((owner, chat_id, turn_id))
             return  # Chat deletion won the race with background dispatch.
         try:
             with self._query_cancellation.scope(owner, chat_id, turn_id,
-                    is_authorized=lambda: self._query_authorized(owner, chat_id, turn_id, revision)):
+                    is_authorized=lambda: self._query_authorized(owner, chat_id, turn_id, revision, admission=admission)):
                 return self._run_turn(owner, chat_id, turn_id)
         except ConsoleCancelledError:
-            self._discard_stream((owner, chat_id, turn_id))
             # Stop may race background dispatch, before _run_turn claims work.
             try:
                 self.repository.fail_turn(owner, chat_id, turn_id, "ai_request_cancelled", "The request was stopped before database work started.")
@@ -746,6 +738,9 @@ class AiService:
         key = (owner, chat_id, turn_id)
         with self._transient_lock:
             stream = self._streams.get(key)
+            if stream and stream.admission != current_attempt.get():
+                self._discard_stream(key, stream)
+                stream = None
         rerun = False
         def record_stage(stage: str, state: str, label: str) -> None:
             self.repository.add_event(owner, chat_id, "status", {
@@ -777,7 +772,7 @@ class AiService:
             turn = self.repository.get_turn(owner, chat_id, turn_id)
             request_message = next(message for message in messages if message.turn_id == turn_id and message.role == "user")
             result_context = None
-            stream = stream or _Stream(turn_id, chat.revision, binding=binding)
+            stream = stream or TurnStream(turn_id, chat.revision, current_attempt.get(), binding=binding)
             if turn.result_context_operation_id:
                 if file_target(binding):
                     raise AiServiceError(403, "ai_action_forbidden", "Only catalog inspection is available for this source.")
@@ -863,6 +858,8 @@ class AiService:
                     except (ApiProblem, WorkspaceNotFoundError):
                         return False
                 current = self.repository.get_chat(owner, chat_id)
+                if not self.repository.turns.active(stream.admission):
+                    return False
                 return (current.revision == chat.revision and current.status == "working"
                         and self.repository.get_turn(owner, chat_id, turn_id).status == "running")
             system = ("Inspect the selected catalog. Use only advertised tools. Rebuilds require human confirmation. "
@@ -946,8 +943,6 @@ class AiService:
             except Exception:
                 pass
         finally:
-            if stream is not None:
-                self._discard_stream(key, stream)
             if session_id is not None and self.runtime is not None:
                 try:
                     self.repository.clear_chat_runtime(owner, chat_id, session_id)
@@ -1303,8 +1298,11 @@ class AiService:
             self._require_instance_access(owner, chat.provider_id, chat.model_id,
                                           chat.reasoning_effort, chat.workspace_id)
 
+        invocation = Attempt("schemii", owner, chat_id, proposal.turn_id, proposal_id)
+        admission = current_attempt.get() or invocation
         def authorized(*, delivery=False):
-            if not self._query_authorized(owner, chat_id, proposal.turn_id, chat.revision, required):
+            if not self._query_authorized(owner, chat_id, proposal.turn_id, chat.revision, required,
+                                          admission=None if delivery else admission):
                 return False
             if cleanup:
                 return True
@@ -1331,7 +1329,8 @@ class AiService:
             return True
 
         try:
-            with self._query_cancellation.scope(owner, chat_id, proposal.turn_id, is_authorized=authorized):
+            with (self.repository.turns.run(invocation, self.repository.interrupt, provider=chat.provider_id),
+                  self._query_cancellation.scope(owner, chat_id, proposal.turn_id, is_authorized=authorized)):
                 result = self._dispatch(owner, chat, workspace, proposal, body, authorized_action,
                                         design, candidate, binding, authorized, approved, required, _budget)
             # An automatic tool's result stays in memory across provider rounds.
@@ -1344,6 +1343,8 @@ class AiService:
                     and not authorized(delivery=True)):
                 return historical_operation(result, authorized=False)
             return result
+        except PermitBusy as error:
+            raise AiServiceError(429, "ai_capacity_reached", "Assistant capacity is currently full.") from error
         except ConsoleCancelledError as error:
             raise AiServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed. Remaining queries were not run.") from error
 
@@ -1371,8 +1372,7 @@ class AiService:
             resource_kind = None
             resource_id = None
             summary = None
-            if (binding is not None or proposal.action_type == "app_action"
-                    or getattr(proposal, "source_evidence", ())) and not authorized():
+            if not authorized():
                 raise AiServiceError(409, "ai_request_cancelled", "The request was stopped or its permissions changed")
             if proposal.action_type == "raw_console":
                 from .raw_actions import execute as execute_raw

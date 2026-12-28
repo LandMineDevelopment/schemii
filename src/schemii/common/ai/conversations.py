@@ -17,6 +17,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.limit_events import LimitEventNotice
 from schemii.common.ai.inventory import InventoryEntry, TurnInventory, covers, requirements
 from schemii.common.ai.models import AiChatCancellation
+from schemii.common.ai.turns import Attempt
 from schemii.common.ai.pi import PiError
 from schemii.common.ai.reviews import (
     allowed_actions, bind_sources, check_review, file_target, prompt, query_targets, review_digests,
@@ -246,6 +247,8 @@ class Conversations:
         with self.lock:
             self._prune_transient()
             state=self.active.get((owner,chat_id))
+            if state and (value["status"] != "working" or state["turnId"] != value.get("turnId") or not self.store.check_turn(owner,chat_id,state["turnId"])):
+                state = None
             value["stream"] = state["stream"].getvalue() if state else ""
             targets = set(state["targets"]) if value["stream"] else set()
             stream_inventory = dict(state["inventory"].entries) if value["stream"] else {}
@@ -368,16 +371,6 @@ class Conversations:
     def _limit(self, owner, code, name, limit, message):
         raise ApiProblem(413,code,message,limit_event=LimitEventNotice(f"{self.product}_ai",name,limit))
 
-    def _require_capacity(self, owner):
-        for name, observed, message in (
-            ("maximum_concurrent_turns", len(self.active), "AI capacity is in use. Wait for another turn to finish."),
-            ("maximum_concurrent_turns_per_user", sum(key[0] == owner for key in self.active), "Your AI turn capacity is in use. Stop another turn or wait for it to finish."),
-        ):
-            limit = getattr(self.policy, name)
-            if observed >= limit:
-                raise ApiProblem(429, "ai_busy", message, retryable=True,
-                    limit_event=LimitEventNotice(f"{self.product}_ai", f"ai.{name}", limit, observed))
-
     def _require_available(self, owner, chat, scope=None):
         self._require_product_access(owner)
         if not self.policy.enabled or self.runtime is None:
@@ -403,7 +396,6 @@ class Conversations:
         if len(body["text"].encode()) > self.policy.prompt_bytes:
             self._limit(owner,"ai_prompt_limit","ai.prompt_bytes",self.policy.prompt_bytes,"The message exceeds the configured prompt size. Shorten it and retry.")
         with self.lock:
-            self._require_capacity(owner)
             def change(value):
                 if value["status"] in {"working","waiting_approval"}: raise ApiProblem(409,"ai_chat_busy","Finish or cancel the current turn first.")
                 if value["providerId"] == "opencode" and not body.get("acknowledgeProviderDataPolicy"):
@@ -411,7 +403,7 @@ class Conversations:
                 self._message(value,"user",body["text"])
                 if value["title"] == "New conversation": value["title"]=body["text"][:80]
                 value.update(status="working",error=None,pending=None,turnUsedRows=False,turnId=uid("turn"))
-            value=self.store.update(owner,chat_id,change,body["expectedRevision"])
+            value=self.store.update(owner,chat_id,change,body["expectedRevision"],start=True)
             self._start_progress(owner, chat_id, value["turnId"], scope, [binding])
         return self._activity(owner, scope, value)
 
@@ -486,7 +478,6 @@ class Conversations:
         else:
             reviewed = [self._binding(owner, previous, scoped)]
         with self.lock:
-            self._require_capacity(owner)
             cached = self.continuations.get((owner, chat_id))
             prior = cached[1]["targets"] if cached and cached[1]["id"] == pending["id"] else ()
             self._check_delivery(owner, scoped, prior)
@@ -501,7 +492,7 @@ class Conversations:
                         raise ApiProblem(409, "ai_approval_stale", "This review changed. Request a new proposal.")
                     actions.extend(pending["actions"])
                 value.update(status="working",pending=None,turnId=uid("turn"),error=None)
-            value=self.store.update(owner,chat_id,change,body["expectedRevision"])
+            value=self.store.update(owner,chat_id,change,body["expectedRevision"],start=True)
             self._start_progress(owner, chat_id, value["turnId"], scope, reviewed, prior)
             self.active[owner, chat_id]["review"] = pending
         return self._activity(owner, scope, value), actions, not body["approved"]
@@ -524,7 +515,8 @@ class Conversations:
             else:
                 self._require_inventory(owner, state)
             with self.lock:
-                return self.active.get((owner, chat_id)) is state
+                return (self.active.get((owner, chat_id)) is state
+                        and self.store.check_turn(owner,chat_id,turn_id,include_pending=True))
         except Exception:
             return False
 
@@ -534,6 +526,8 @@ class Conversations:
         if state is None or state["turnId"] != turn_id:
             raise PiError("permission_changed")
         self._require_product_access(owner)
+        if not self.store.check_turn(owner, chat_id, turn_id):
+            raise PiError("cancelled")
         chat = self.store.get(owner, chat_id)
         scoped = self._scope(owner, chat[self.subject_key], state.get("scope"))
         subject = state["reviewed"][0]
@@ -620,6 +614,8 @@ class Conversations:
                     checks["check_sources"] = report_check
                     state["report_check"] = report_check
                 try:
+                    if not self.store.check_turn(owner,chat_id,turn_id):
+                        raise PiError("cancelled")
                     result=self.adapter.execute_action(scoped or self.services, owner, chat[self.subject_key],
                                                        action, **checks)
                 finally:
@@ -711,36 +707,40 @@ class Conversations:
         return results,sensitive
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
+        attempt = Attempt.message(self.product, owner, chat_id, turn_id)
+        state = "failed"
+        with self.store.turns.callback(attempt):
+            try:
+                with self.store.turns.run(attempt, self.store.interrupt):
+                    state = self._run_owned(owner, chat_id, turn_id, approved_actions, rejected)
+            finally:
+                with self.lock:
+                    self._release_turn(owner, chat_id, turn_id, state)
+
+    def _run_owned(self, owner, chat_id, turn_id, approved_actions, rejected):
         with self.lock:
             turn = self.active.get((owner, chat_id))
-
         if turn is None or turn["turnId"] != turn_id:
-            return
+            return "cancelled"
         query_authorized = partial(self._authorized, owner, chat_id, turn_id, querying=True)
-        state = "failed"
         try:
-            try:
-                with self._query_cancellation.scope(owner, chat_id, turn_id, is_authorized=query_authorized):
-                    self._run(owner, chat_id, turn_id, approved_actions, rejected)
-            except ConsoleCancelledError:
-                # Authority can be revoked before the query scope even opens.
-                pass
-            state = self._terminal_state(owner, chat_id, turn_id)
-            if state == "failed" and turn.get("joined"):
-                # Receipt persistence and provider admission can both wait
-                # after Console returns. A provider failure alone must not
-                # invalidate a read whose own contributors are still current.
-                reads = turn["joined"]
-                keys = requirements(*reads.values())
-                current = self._current_inventory(owner, turn["scope"], keys)
-                for execution_id, entries in reads.items():
-                    if not covers(current, entries):
-                        self.services.console.retire_read_target(owner, execution_id)
-        finally:
-            # No storage access here: a failed terminal write must keep its
-            # original exception and leave durable recovery to cancel/restart.
-            with self.lock:
-                self._release_turn(owner, chat_id, turn_id, state)
+            with self._query_cancellation.scope(owner, chat_id, turn_id, is_authorized=query_authorized):
+                self._run(owner, chat_id, turn_id, approved_actions, rejected)
+        except ConsoleCancelledError:
+            # Authority can be revoked before the query scope even opens.
+            pass
+        state = self._terminal_state(owner, chat_id, turn_id)
+        if state == "failed" and turn.get("joined"):
+            # Receipt persistence and provider admission can both wait
+            # after Console returns. A provider failure alone must not
+            # invalidate a read whose own contributors are still current.
+            reads = turn["joined"]
+            keys = requirements(*reads.values())
+            current = self._current_inventory(owner, turn["scope"], keys)
+            for execution_id, entries in reads.items():
+                if not covers(current, entries):
+                    self.services.console.retire_read_target(owner, execution_id)
+        return state
 
     def _terminal_state(self, owner, chat_id, turn_id):
         with self.lock:

@@ -257,7 +257,7 @@ def run_read_workflow(service, owner, chat, turn, system, prompt,
         if attached or primary is not None and any(isinstance(item, LiveSource) for item in sources):
             continuation["liveTarget"] = fingerprint(primary)
         repository.save_continuation(owner, chat.id, turn.id, continuation)
-        repository.pause_turn(owner, chat.id, turn.id)
+        service._pause_turn(owner, chat.id, turn.id)
         record_stage("approval", "running", "Waiting for action approval")
         return ReadWorkflowReply(PiReply("", ()), paused=True, used_rows=used_rows, rerun=rerun)
 
