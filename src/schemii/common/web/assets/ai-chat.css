@@ -1,11 +1,17 @@
 /* The workspace, semantic model and dashboard share one conversation surface. */
 :is(.ai-assistant, .model-ai) {
   --gutter: 18px;
+  --assistant-width: 510px;
   position: fixed;
   z-index: 80;
   inset: auto 0 var(--ui-visual-viewport-bottom) auto;
   display: grid;
-  width: min(510px, 100vw);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  max-width: none;
+  max-height: none;
+  width: min(var(--assistant-width), 100vw);
   height: var(--ui-visual-viewport-height);
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto minmax(0, 1fr) auto;

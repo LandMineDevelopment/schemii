@@ -133,7 +133,7 @@ export function createTableBrowser({ root, panel, toggle, summary, onLocate, pre
   document.addEventListener("keydown", event => {
     if (event.key !== "/" && event.key !== "Escape") return;
     if (panel.hidden || !entries.length || event.defaultPrevented) return;
-    if (dialog ? !dialog.open || !dialog.contains(event.target) : document.querySelector("dialog[open]")) return;
+    if (dialog ? !dialog.open || !dialog.contains(event.target) : document.querySelector("dialog:modal, dialog:focus-within")) return;
     if (event.key === "Escape" && root.contains(event.target)) {
       event.preventDefault();
       if (search.value) {

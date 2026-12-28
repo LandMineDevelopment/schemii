@@ -1,3 +1,4 @@
+import { bindAssistantPanel } from "#common/ai-panel.js";
 import { trackApproval } from "./working-changes.js";
 import { bindWorkingAssistant, workingRecovery, workingReview } from "./ai-working.js";
 import { populateScopedReasoningOptions, reasoningForSelection } from "#common/ai-reasoning.js";
@@ -93,6 +94,9 @@ let elapsedTimer = null;
 let activitySequence = 0;
 let activityRun = null;
 const attachment = bindWorkingAssistant(elements, openAssistant, () => !loading && !sending && !changingModel, setNotice);
+const assistant = bindAssistantPanel(elements.panel, elements.button, elements.close, () => {
+  attachment.clear(); pauseProgress();
+});
 let timelineTurnId = null;
 let timelineMessages = [];
 let timelineProposals = [];
@@ -854,7 +858,11 @@ async function refreshProviderStatus({ refresh = false } = {}) {
   populateScopedReasoningOptions(elements.settingsReasoning, runtime, selectedModel(elements.settingsModel), elements.settingsReasoning.value || chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", chat?.status === "working");
   renderProviders(); updateContextControls();
   const empty = elements.messages.querySelector(".ai-empty-state");
-  if (empty && !loadFailed) empty.replaceWith(emptyTranscript());
+  if (empty && !loadFailed) {
+    const next = emptyTranscript();
+    // Preserve the settings launcher the dialog will restore on dismissal.
+    if (!empty.isEqualNode(next)) empty.replaceWith(next);
+  }
   if (refresh && (runtime.healthy === false || runtime.providers?.some(provider => provider.catalogError))) {
     throw new Error(runtime.message || "Could not check available models. Try again.");
   }
@@ -920,7 +928,7 @@ let progressRead = null;
 let interruptedRefresh = false;
 
 function progressVisible() {
-  return !document.hidden && elements.panel.classList.contains("open");
+  return !document.hidden && elements.panel.open;
 }
 
 function stopProgress() {
@@ -1099,7 +1107,7 @@ function showError(error) {
 }
 
 async function openAssistant() {
-  elements.panel.classList.add("open"); elements.panel.removeAttribute("inert"); elements.panel.setAttribute("aria-hidden", "false"); elements.button.setAttribute("aria-expanded", "true");
+  assistant.open();
   if (loading || sending || changingModel) return;
   elements.messages.querySelector(".ai-empty-state")?.remove();
   loading = true; loadFailed = false;
@@ -1123,18 +1131,11 @@ async function openAssistant() {
   } finally {
     loading = false;
     updateContextControls();
-    if (elements.panel.classList.contains("open")) {
+    if (elements.panel.open) {
       const action = elements.panel.querySelector(".ai-assistant__notice button, .ai-empty-state .primary");
       (action || elements.input).focus({ preventScroll: true });
     }
   }
-}
-
-function closeAssistant() {
-  attachment.clear();
-  if (elements.panel.contains(document.activeElement)) elements.button.focus({ preventScroll: true });
-  elements.panel.classList.remove("open"); elements.panel.setAttribute("aria-hidden", "true"); elements.panel.setAttribute("inert", ""); elements.button.setAttribute("aria-expanded", "false");
-  pauseProgress();
 }
 
 function openDialog(dialog) { if (!dialog.open) dialog.showModal(); }
@@ -1167,10 +1168,12 @@ async function openSettings() {
     if (!settings || !runtime) { showError(error); return; }
     providerError = error;
   }
+  if (!elements.panel.open) return;
   fillSettings();
   const providers = elements.providerList.closest(".ai-provider-settings");
   if (models.length) elements.settingsForm.after(providers);
   else elements.settingsForm.before(providers);
+  if (document.activeElement === document.body) elements.settingsButton.focus();
   openDialog(elements.settingsDialog);
   if (providerError) elements.settingsStatus.textContent = `Provider status could not be refreshed: ${providerError.message}`;
 }
@@ -1322,10 +1325,6 @@ function openConsole(link, operation, proposal) {
 }
 
 elements.button?.addEventListener("click", () => void openAssistant());
-elements.close?.addEventListener("click", closeAssistant);
-elements.panel?.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeAssistant(); }
-});
 elements.input?.addEventListener("input", () => { draftRevision++; updateSend(); });
 elements.settingsButton?.addEventListener("click", () => void openSettings());
 elements.permissions?.addEventListener("click", () => void openSettings());

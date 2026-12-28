@@ -1,4 +1,5 @@
 import { populateScopedReasoningOptions, reasoningForSelection } from "./ai-reasoning.js";
+import { bindAssistantPanel } from "./ai-panel.js";
 import { assistantDownloadLink } from "./ai-download.js";
 import { requestJson } from "./http.js";
 import { element } from "./dom.js";
@@ -38,13 +39,13 @@ export function createProductAssistant({
   allowEmptySubject = false,
 }) {
   let chat = null, settings = null, runtime = null, available = [], pollTimer, loginTimer, login = null;
-  let busy = false, opened = false, contextId = null, generation = 0, loadFailed = false, draftRevision = 0;
+  let busy = false, contextId = null, generation = 0, loadFailed = false, draftRevision = 0;
   let pendingWrite = null, draftTarget = null, streamNode = null;
   let elapsedTimer = null, activityCard = null, activityRun = null, activityChatId = null;
   let modelState = null, operationViews = new Map(), pollRequest = null, providerRequest = 0;
   let snapshotOrder = 0, appliedOrder = 0;
   const revisions = new Map(), observedMutations = new Map();
-  const panel = element("aside", { className: "model-ai", attrs: { id: "model-ai", "aria-label": title, "aria-hidden": "true", inert: "" } });
+  const panel = element("dialog", { className: "model-ai", attrs: { id: "model-ai", "aria-label": title, "aria-hidden": "true", inert: "" } });
   const status = element("span", { className: "model-ai-status", text: "Ready", attrs: { role: "status" } });
   const modelSelect = element("select", { attrs: { "aria-label": "Assistant model" } });
   const sourceSelect = element("select", { attrs: { "aria-label": "Source connection for the first model" } });
@@ -85,7 +86,8 @@ export function createProductAssistant({
   }), "new-chat");
   const retry = button("Refresh", () => void loadCurrentContext());
   const form = element("form", { className: "model-ai-composer" }, [input, element("div", {}, [el("small", "Enter to send · Shift + Enter for a new line"), cancel, send])]);
-  panel.append(element("header", { className: "model-ai-head" }, [element("div", {}, [el("small", `${productLabel.toUpperCase()} / AI`), el("h2", title)]), status, history, fresh, settingsButton, button("Close assistant", close, "close")]), element("div", { className: "model-ai-context" }, [sourceField, element("label", {}, [el("span", "Model"), modelSelect]), element("label", {}, [el("span", "Reasoning"), reasoningSelect]), permissions, disclosure]), notice, scroll, form);
+  const dismiss = createIconButton({ icon: "close", label: "Close assistant" });
+  panel.append(element("header", { className: "model-ai-head" }, [element("div", {}, [el("small", `${productLabel.toUpperCase()} / AI`), el("h2", title)]), status, history, fresh, settingsButton, dismiss]), element("div", { className: "model-ai-context" }, [sourceField, element("label", {}, [el("span", "Model"), modelSelect]), element("label", {}, [el("span", "Reasoning"), reasoningSelect]), permissions, disclosure]), notice, scroll, form);
   document.body.append(panel);
   enhanceModelPicker(modelSelect, { refresh: () => refreshProviders({ refresh: true }) });
   const settingsDialog = dialog("Assistant settings"), historyDialog = dialog("Conversation history");
@@ -96,8 +98,8 @@ export function createProductAssistant({
   settingsBody.append(element("label", { className: "model-ai-reasoning" }, [el("span", "Reasoning level"), settingsReasoning]), el("p", "Higher levels can take longer. Model default keeps the provider’s default behavior.", "model-ai-muted"), el("h3", "Providers"), providers, el("h3", "Action permissions"), el("p", "Permissions apply to this conversation and become defaults for new conversations.", "model-ai-muted"), permissionList, settingsStatus, saveSettings);
   settingsDialog.append(settingsBody);
   const historyBody = el("div", "", "model-ai-history"); historyDialog.append(historyBody);
-  trigger.setAttribute("aria-controls", "model-ai"); trigger.setAttribute("aria-expanded", "false");
-  trigger.onclick = () => opened ? close() : void open();
+  const assistant = bindAssistantPanel(panel, trigger, dismiss, stopPolling);
+  trigger.onclick = () => panel.classList.contains("open") ? assistant.close() : void open();
 
   function tell(text = "", error = false) { notice.replaceChildren(document.createTextNode(text)); notice.hidden = !text; notice.dataset.error = String(error); if (error) notice.append(retry); }
   async function guard(fn) {
@@ -194,7 +196,7 @@ export function createProductAssistant({
       existing: activityCard, workingLabel: `Working with this ${subjectLabel}`,
       showStop: false, // The composer owns Stop, even when the tracker is collapsed.
     });
-    if (opened && !document.hidden && activityRun?.state === "working") {
+    if (panel.open && !document.hidden && activityRun?.state === "working") {
       if (!elapsedTimer) elapsedTimer = setInterval(() => updateElapsed(activityCard, activityRun), 1000);
     } else { clearInterval(elapsedTimer); elapsedTimer = null; }
   }
@@ -301,7 +303,8 @@ export function createProductAssistant({
         onSettings: showSettings, onRetry: () => loadCurrentContext(),
       });
       empty.classList.add("model-ai-empty");
-      content.push(empty);
+      const previous = messages.querySelector(".model-ai-empty");
+      content.push(previous?.isEqualNode(empty) ? previous : empty);
     }
     if (streamNode && chat?.status === "working") content.push(streamNode);
     const retained = new Set(content);
@@ -381,7 +384,7 @@ export function createProductAssistant({
     pollRequest?.abort(); pollRequest = null;
     clearInterval(elapsedTimer); elapsedTimer = null;
   }
-  function canPoll() { return opened && !document.hidden && !busy && chat?.status === "working"; }
+  function canPoll() { return panel.open && !document.hidden && !busy && chat?.status === "working"; }
   function schedule(delay = 900) {
     if (!canPoll()) {
       clearTimeout(pollTimer); pollTimer = null;
@@ -409,7 +412,7 @@ export function createProductAssistant({
   }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopPolling();
-    else if (opened && chat?.status === "working") schedule(0);
+    else if (panel.open && chat?.status === "working") schedule(0);
   });
   function invalidateEditor(message) {
     editorRequest++;
@@ -493,9 +496,9 @@ export function createProductAssistant({
     if (failure) throw failure.reason;
   }
   async function open() {
-    opened = true; panel.classList.add("open"); panel.inert = false; panel.setAttribute("aria-hidden", "false"); trigger.setAttribute("aria-expanded", "true");
+    assistant.open();
     await loadCurrentContext();
-    if (opened) (messages.querySelector(".model-ai-empty .primary") || input).focus();
+    if (panel.open) (messages.querySelector(".model-ai-empty .primary") || input).focus();
   }
   async function loadCurrentContext(owner = () => true) {
     // Reopening or refreshing during a write must not replace its result
@@ -517,9 +520,6 @@ export function createProductAssistant({
       finishChange(ticket, chat ? controls : render);
     }
   }
-  function close() {
-    opened = false; stopPolling(); trigger.focus(); panel.inert = true; panel.classList.remove("open"); panel.setAttribute("aria-hidden", "true"); trigger.setAttribute("aria-expanded", "false");
-  }
   async function act(action, body) {
     if (!chat || busy) return;
     const id = chat.id, ticket = beginChange({ write: true });
@@ -532,7 +532,6 @@ export function createProductAssistant({
   }
   input.addEventListener("input", () => { draftRevision++; updateSend(); });
   input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
-  panel.addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); close(); } });
   form.onsubmit = async event => {
     event.preventDefault(); const text = input.value.trim(); if (!text || send.disabled) return;
     const providerId = chat?.providerId || selected().providerId;
@@ -774,7 +773,7 @@ export function createProductAssistant({
       messages.replaceChildren(); operationViews.clear();
       if (settingsDialog.open) settingsDialog.close();
       if (historyDialog.open) historyDialog.close();
-      if (opened) await loadCurrentContext();
+      if (panel.open) await loadCurrentContext();
     },
   };
 }

@@ -188,7 +188,7 @@ export function createDialogFocusController(documentRef = document) {
     if (target.closest?.("[hidden], [inert]")) return false;
     const containingDialog = target.closest?.("dialog");
     if (containingDialog && !containingDialog.open) return false;
-    const openDialogs = [...documentRef.querySelectorAll("dialog[open]")];
+    const openDialogs = [...documentRef.querySelectorAll("dialog:modal")];
     return openDialogs.length === 0 || openDialogs.some(dialog => dialog.contains(target));
   };
 
