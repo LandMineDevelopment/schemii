@@ -242,7 +242,7 @@ export function createDesignEditorControllers({ api, state, elements, helpers })
       });
       if (!design) return;
       finishSavedDraft("view", submittedDraft, result.view.id);
-      state.selectedViewOutputOrdinal = null;
+      helpers.resetViewOutput();
       syncWorkspaceNavigation("replace");
       showToast(`${editing ? "Updated" : "Created"} ${result.view.name} in design revision ${design.revision}.`);
     } catch (error) {
