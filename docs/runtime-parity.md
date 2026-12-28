@@ -49,6 +49,29 @@ separately.
 | Dashboard preview | 50,000 rows, 32 MiB |
 | Preview stream and export deadlines | 120 and 900 seconds respectively |
 
+## HTTPS origins
+
+The launcher accepts localhost and 127.0.0.1 on the selected port. Only the
+canonical deployment adds the tailnet preview. To serve another HTTPS name
+through a trusted reverse proxy, set the same comma-separated list on every
+launch, for example
+`SCHEMII_PUBLIC_ORIGINS=https://reports.example.test,https://data.example.test:9443`.
+Use ASCII DNS names or IPv4 addresses with no paths, credentials or wildcards.
+Default port 443 is equivalent to no port. Each other port is distinct.
+
+The listener stays on loopback with its local certificate. The external proxy
+must terminate HTTPS with a certificate for its public name, connect over
+HTTPS to the local listener and preserve the original Host including any
+non-default port. Adding a name does not publish a listener, create DNS,
+change the certificate or grant database access.
+
+The launcher generates the ingress map and application origins together.
+Ingress rejects unlisted authorities, rebuilds forwarding headers and never
+retries an upstream write. The application checks Host again, generates HTTPS
+redirects and checks mutations against the same HTTPS origin. The private
+loopback readiness probe is independent. Drain streams before replacing
+ingress and the application together when changing names.
+
 ## HTTPS socket budget
 
 The shared Compose ingress stays at one nginx worker, 0.5 CPU and 128 MiB.

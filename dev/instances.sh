@@ -1,4 +1,47 @@
-# Sourced by start.sh only for isolated desktop instances.
+# Desktop launch helpers. Only start.sh assigns the port and canonical preview.
+
+# Generate both consumers from one set. Only DNS labels, dots and numeric ports
+# can reach the nginx map, which is read as configuration, not request data.
+instance_public_origins() {
+  local LC_ALL=C origin host authority port
+  local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  local -a origins=("$SCHEMII_STACK_ORIGIN" "https://127.0.0.1:$SCHEMII_TEST_APP_PORT") extra=()
+  local -A seen=()
+  if [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" ]]; then
+    origins+=("$CANONICAL_PREVIEW_ORIGIN")
+  fi
+  if [[ -n ${SCHEMII_PUBLIC_ORIGINS-} ]]; then
+    [[ "$SCHEMII_PUBLIC_ORIGINS" != *$'\n'* && "$SCHEMII_PUBLIC_ORIGINS" != *, ]] ||
+      fail "SCHEMII_PUBLIC_ORIGINS requires exact comma-separated HTTPS origins"
+    IFS=, read -r -a extra <<< "$SCHEMII_PUBLIC_ORIGINS"
+    origins+=("${extra[@]}")
+  fi
+  SCHEMII_STACK_TRUSTED_ORIGINS=
+  SCHEMII_STACK_AUTHORITY_MAP=
+  for origin in "${origins[@]}"; do
+    [[ "${origin,,}" =~ ^https://($label\.)*$label(:[1-9][0-9]{0,4})?$ ]] ||
+      fail "expected an exact HTTPS origin without a path or credentials"
+    authority="${origin,,}"
+    authority="${authority#https://}"
+    host="${authority%%:*}"
+    port=443
+    if [[ $authority == *:* ]]; then port="${authority##*:}"; fi
+    (( port <= 65535 && ${#host} <= 253 )) || fail "invalid HTTPS host or port"
+    if [[ "$host" == localhost || "$host" == 127.0.0.1 ]]; then
+      [[ "$port" == "$SCHEMII_TEST_APP_PORT" ]] || fail "local HTTPS origins must use the selected port"
+    elif [[ "https://$host" == "$CANONICAL_PREVIEW_ORIGIN" ]]; then
+      [[ "$SCHEMII_TEST_APP_PORT" == "$CANONICAL_PORT" && "$port" == 443 ]] ||
+        fail "the preview origin is reserved for the canonical stack"
+    fi
+    authority="${authority%:443}"
+    [[ -z "${seen[$authority]-}" ]] || continue
+    seen[$authority]=1
+    SCHEMII_STACK_TRUSTED_ORIGINS+="${SCHEMII_STACK_TRUSTED_ORIGINS:+,}https://$authority"
+    SCHEMII_STACK_AUTHORITY_MAP+="https://$authority $authority; "
+    if [[ $port == 443 ]]; then SCHEMII_STACK_AUTHORITY_MAP+="https://$authority:443 $authority; "; fi
+  done
+  export SCHEMII_STACK_TRUSTED_ORIGINS SCHEMII_STACK_AUTHORITY_MAP
+}
 
 instance_root() {
   local common primary

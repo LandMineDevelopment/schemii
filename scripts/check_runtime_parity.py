@@ -86,6 +86,13 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         in service,
         "ingress resource budget drift",
     )
+    require(
+        environment(service).get("SCHEMII_AUTHORITY_MAP")
+        == "${SCHEMII_STACK_AUTHORITY_MAP:-}"
+        and '"$$SCHEMII_AUTHORITY_MAP" > /tmp/authorities.conf' in service
+        and '"Host: localhost:${SCHEMII_TEST_APP_PORT:-8001}"' in service,
+        "ingress authority map or readiness Host drift",
+    )
     lines = [line.strip() for line in nginx.splitlines()]
     for directive in (
         "worker_processes 1;",
@@ -94,6 +101,16 @@ def check_ingress(service: str, nginx: str, budget: dict) -> None:
         f"keepalive_requests {budget['keepalive_requests']};",
         "limit_conn_zone $server_port zone=reports:64k;",
         f"limit_conn reports {reports};",
+        'map "https://$http_host" $public_authority {',
+        "include /tmp/authorities.conf;",
+        'if ($public_authority = "") { return 400; }',
+        "proxy_set_header Host $public_authority;",
+        "proxy_set_header X-Forwarded-Host $public_authority;",
+        "proxy_set_header X-Forwarded-Proto $scheme;",
+        "proxy_set_header X-Forwarded-For $remote_addr;",
+        "proxy_next_upstream off;",
+        "proxy_buffering off;",
+        "proxy_request_buffering off;",
     ):
         require(lines.count(directive) == 1, f"ingress directive drift: {directive}")
 
@@ -172,6 +189,10 @@ def check(root: Path = ROOT) -> dict:
         profile["ingress"],
     )
     actual = environment(compose["schemii"])
+    require(
+        actual.get("SCHEMII_TRUSTED_ORIGINS") == "${SCHEMII_STACK_TRUSTED_ORIGINS:-}",
+        "application HTTPS origin source drift",
+    )
     expected = contract["shared_environment"] | profile["environment"]
     for key, value in expected.items():
         require(actual.get(key) == value, f"Docker setting drift: {key}")

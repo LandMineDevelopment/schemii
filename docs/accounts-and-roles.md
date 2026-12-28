@@ -20,8 +20,8 @@ exposed, so shared data cannot be cascaded away accidentally.
 
 Sessions use hashed, expiring server-side tokens and Secure, HttpOnly, SameSite
 cookies. Passwords use salted scrypt hashes. Mutations must originate from the
-app's HTTPS origin; configured exact trusted origins support the tailnet proxy.
-Never put a wildcard in `SCHEMII_TRUSTED_ORIGINS`.
+same HTTPS host and port as the request, even when several names are
+[configured for the deployment](runtime-parity.md#https-origins).
 
 ## Product and database roles
 

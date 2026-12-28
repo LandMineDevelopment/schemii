@@ -9,7 +9,6 @@ import time
 from fastapi import FastAPI, Request
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .observability import (
     REQUEST_ID_PATTERN,
@@ -17,20 +16,14 @@ from .observability import (
     log_safe_exception,
     request_log_fields,
 )
+from .origins import PublicOriginMiddleware, public_authorities
 
 
-LOCAL_PROTOTYPE_HOSTS = ("127.0.0.1", "localhost")
 FRONTEND_DOCUMENT_PATHS = frozenset(("/", "/api-map", "/db-map", "/system-map", "/ai-prototype", "/schemoo", "/schemer", "/login", "/account", "/admin"))
 LOGGER = logging.getLogger("schemii.http")
 
 
 def install_api_middleware(application: FastAPI, *, import_maps: tuple[str, ...]) -> None:
-    application.add_middleware(
-        TrustedHostMiddleware,
-        allowed_hosts=LOCAL_PROTOTYPE_HOSTS,
-        www_redirect=False,
-    )
-
     script_sources = ["'self'"]
     for import_map in import_maps:
         digest = base64.b64encode(hashlib.sha256(import_map.encode()).digest()).decode()
@@ -48,6 +41,7 @@ def install_api_middleware(application: FastAPI, *, import_maps: tuple[str, ...]
         "style-src 'self' 'unsafe-inline'"
     )
     application.add_middleware(RequestContextMiddleware, content_security_policy=policy)
+    application.add_middleware(PublicOriginMiddleware, authorities=public_authorities())
 
 
 class RequestContextMiddleware:
