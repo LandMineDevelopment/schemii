@@ -15,7 +15,7 @@ async function verify(browser, width) {
   const page = await browser.newPage({ offline: true, viewport: { width, height: width === 390 ? 844 : 900 } });
   page.setDefaultTimeout(2000);
   const errors = [], reservations = new Map(), requests = [], stops = [];
-  let releasePage, confirm;
+  let releasePage, confirm, holdSettings, releaseSettings;
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', e => {
     if (e.type() === 'error' && !(e.text().includes('409') && e.location().url.endsWith(pages + 'second'))) errors.push(e.text());
@@ -47,7 +47,10 @@ async function verify(browser, width) {
     }
     if (method === 'GET') {
       if (path === run + '/run') return ok({ id: 'run', status: 'succeeded', results });
-      if (path === '/api/v1/schemii/console/settings') return ok({ revision: 1 });
+      if (path === '/api/v1/schemii/console/settings') {
+        if (holdSettings) await new Promise(resolve => { releaseSettings = resolve; });
+        return ok({ revision: 1 });
+      }
       if (path === '/api/v1/common/query-executions/run/activity') return ok({ phase: 'fetching' });
       if (path === base + '/sessions') return ok({ sessions: [] });
       if ([base + '/history', base + '/saved-queries'].includes(path)) return ok({ queries: [] });
@@ -80,6 +83,18 @@ async function verify(browser, width) {
   const toast = page.locator('#toast'), body = page.locator('#sql-results'), tabs = page.locator('#sql-result-tabs [role="tab"]');
   const capture = name => process.argv[2] && page.screenshot({ path: process.argv[2] + '/' + width + '-' + name + '.png', animations: 'disabled' });
   await page.locator('#sql-draft').fill(sql);
+  holdSettings = true;
+  await launch.click();
+  await expect.poll(() => !!releaseSettings).toBe(true);
+  await stop.press('Enter');
+  await expect(toast).toHaveText('Stop confirmed.');
+  await expect(launch).toBeFocused({ timeout: 1500 });
+  await expect(page.locator('#sql-draft')).toHaveValue(sql);
+  assert.equal(reservations.size, 0);
+  assert.equal(requests.length, 0);
+  await capture('settings');
+  holdSettings = false;
+  releaseSettings();
   await launch.click();
   await expect.poll(() => !!releasePage).toBe(true);
   await expect(stop).toBeFocused();

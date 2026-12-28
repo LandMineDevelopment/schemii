@@ -15,7 +15,7 @@ export function createConsoleRun({
   let consoleId = consoleIdForWorkspace(null);
   let execution = null;
   let busy = false;
-  let cancelling = false, command = null;
+  let cancelling = false, command = null, settingsRead = null;
   let operationExecutionId = null;
   let activityMonitor = null;
   let cancelPoll = null;
@@ -262,8 +262,10 @@ export function createConsoleRun({
     updateControls();
     renderStatus("submitting");
     try {
-      const policy = await api.getConsoleSettings({ signal: reads.signal });
+      settingsRead = new AbortController();
+      const policy = await api.getConsoleSettings({ signal: settingsRead.signal });
       if (owner.generation !== generation) return;
+      settingsRead = null;
       command?.ensureActive();
       const binding = { consoleId, expectedWorkspaceRevision: current.revision, expectedSettingsRevision: policy.revision };
       let submitted;
@@ -288,6 +290,7 @@ export function createConsoleRun({
       schedulePoll(0, owner);
     } catch (error) {
       if (owner.generation !== generation) return;
+      settingsRead = null;
       const stopping = command?.stopping;
       command = null;
       if (stopping) {
@@ -329,6 +332,7 @@ export function createConsoleRun({
       const stop = local && (local.booking || !operationExecutionId) ? local.stop()
         : execution?.sessionId && execution.id === id ? api.cancelRawSession(current.id, execution.sessionId).then(() => "requested")
         : api.cancelConsoleExecution(current.id, id).then(receiptState);
+      settingsRead?.abort();
       if (info) info.stopped = stop.then(state => state === "confirmed", () => false);
       showToast(stopText("requested"));
       const state = await stop;
@@ -370,6 +374,8 @@ export function createConsoleRun({
     ++generation;
     if (command) void command.stop();
     command = null;
+    settingsRead?.abort();
+    settingsRead = null;
     reads.abort();
     reads = new AbortController();
     cancelPoll?.();
