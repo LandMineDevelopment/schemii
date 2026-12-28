@@ -5,6 +5,7 @@ profile is resolved as another owner, through a bounded internal capability.
 """
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import BackendUnavailableError
@@ -18,6 +19,9 @@ from .admission import admit_source
 from .dashboard_models import Dashboard
 from .dashboard_store import DashboardNotFoundError
 from .report_decision import inventory_decision, read_author, read_decision, read_owned_dashboard
+
+if TYPE_CHECKING:
+    from schemii.services import ApplicationServices
 
 
 def _enabled(request):
@@ -98,6 +102,7 @@ def _match_source(connections, source, binding):
 class _ReportTarget:
     """One report request. Never retain a resolved connection or authorize by binding alone."""
 
+    services: "ApplicationServices"
     product = "schemer"
     report_only = False
     supports_export = False
