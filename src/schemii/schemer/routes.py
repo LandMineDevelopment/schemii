@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from pydantic import Field
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.connections.models import is_file_id
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.domain import ParameterValuesRequest
@@ -197,15 +198,17 @@ def dashboard_context(dashboard_id: str, request: Request,
                       principal: Principal = Depends(get_current_principal),
                       include_dashboard: Annotated[bool, Query(alias="includeDashboard")] = False) -> dict:
     """Optionally include the selected dashboard using this context's authorization and catalog."""
-    from schemii.schemoo.service import load_model, model_catalog, document
+    from schemii.schemoo.service import load_model_with_profile, model_catalog, document
     with dashboard_errors():
         dashboard, services, permissions = prepare_dashboard(request, principal.user_id, dashboard_id)
         # Context is a read of the current model so Schemer can offer an explicit
         # dashboard update when its saved model revision is stale.
-        model = load_model(services, principal.user_id, dashboard.model_id)
+        model, profile = load_model_with_profile(services, principal.user_id, dashboard.model_id)
         catalog = model_catalog(services, principal.user_id, model, fresh=True)
         if permissions["edit"]:
             source = document(model)
+            if is_file_id(profile.id):
+                source["connectionName"] = profile.name
             permissions["export"] = services.report_access.supports_export
         else:
             source = model.model_dump(include={"id", "name", "database", "namespace", "revision"})

@@ -62,7 +62,8 @@ button:disabled { cursor: default; }
 }
 #library-notice { font-size: 13px; }
 #library-notice:not(:has(button)) { border-color: var(--accent); color: var(--muted); }
-#library-notice button, #notice :is(button,a) { margin-left: 12px; }
+#library-notice:not(:empty), #notice:not(:empty) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#library-notice button, #notice :is(button,a) { flex: none; }
 .model-update strong, .busy-note, .filter-summary-pending, #slicer-status { color: var(--warning); }
 .model-update p { margin-top: 4px; color: var(--muted); }
 .model-update-actions { flex: none; }
@@ -239,6 +240,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .field-section { margin: 16px 0 20px; }
 .field-section h3 { margin-bottom: 8px; }
 .field-output { display: grid; grid-template-columns: minmax(0,1fr) minmax(130px,.65fr) auto; gap: 10px; padding: 9px 0; align-items: center; border-bottom: 1px solid var(--line); }
+.tile-basics input::placeholder { color: var(--faint); opacity: 1; }
+.field-output:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .field-output > span { font-size: 12px; overflow-wrap: anywhere; }
 .field-output:not(:has(.ui-searchable-select)) { grid-template-columns: minmax(0,1fr) auto; }
 .mf-label, .mf-help, .mf-parameter-block > strong, .mf-caption { font-size: 12px; }
@@ -286,7 +289,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .cell-dialog textarea { display: block; width: calc(100% - 32px); min-height: 260px; margin: 16px; font: 13px/1.5 var(--font-mono); }
 
 @media (max-width: 1050px) {
-  .dashboard-shell { grid-template-columns: minmax(0,1fr); }
+  .dashboard-shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto 1fr; }
   .dashboard-library { position: static; height: auto; padding: 6px 12px; flex-direction: row; align-items: center; gap: 10px; border: 0; border-bottom: 1px solid var(--line); }
   .dashboard-library > header { gap: 6px; padding: 0; }
   .dashboard-library .model-link { display: none; }
@@ -313,7 +316,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .dashboard-tools .ui-button, .filter-bar .ui-button, .slicer-panel .ui-button, .dashboard-link { min-height: 40px; }
   .filter-bar { gap: 12px; margin-bottom: 12px; }
   .filter-summary { gap: 2px 8px; }
-  .filter-summary-chip + .filter-summary-chip { padding: 0; border: none; }
+  .filter-summary-chip + .filter-summary-chip { padding-left: 8px; }
   .slicer-panel > header .hint { display: block; margin-left: 0; }
   .tile-grid { display: flex; flex-direction: column; gap: 12px; }
   .analytics-tile { height: 362px; }
@@ -335,7 +338,8 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .ui-dialog__actions .error-message { flex-basis: 100%; }
   .tile-editor .ui-dialog__actions > .ui-button { flex: 1; }
   .field-output { grid-template-columns: minmax(0,1fr) minmax(176px,.6fr); }
-  .field-output > .actions { grid-column: 1/-1; justify-content: end; }
+  .field-output:has(.ui-searchable-select):has(.actions > :only-child) { grid-template-columns: minmax(0,1fr) minmax(120px,.85fr) auto; }
+  .field-output > .actions:not(:has(:only-child)) { grid-column: 1/-1; justify-content: end; }
   .expanded-dialog { inset: 6px; width: calc(100vw - 12px); height: calc(100dvh - 12px); }
   .expanded-pane-header { padding: 10px; gap: 6px; }
   .expanded-pane-header .actions { gap: 0; flex: none; }

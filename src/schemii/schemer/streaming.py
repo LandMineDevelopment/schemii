@@ -111,7 +111,7 @@ def _failure(error, tile_id):
     return {"type": "error", "tileId": tile_id,
             "code": error.code if isinstance(error, ApiProblem) else "report_stream_failed",
             "message": error.message if isinstance(error, ApiProblem) else
-                "The report stream stopped. Refresh to try again."}
+                "The report stream stopped."}
 
 
 async def events(services, owner, model, tiles, errors=(), *, export=False):
@@ -161,7 +161,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
         execution = await run_native(console.get_owned, owner, receipt.id)
         if execution.status != "succeeded":
             raise ApiProblem(422, execution.error_code or "report_query_failed",
-                             "The report query did not complete. Refresh to try again.")
+                             "The report query did not complete.")
         if len(execution.results) != len(tiles):
             raise ApiProblem(502, "report_result_missing", "The report did not return all result sets.")
         for index, (tile, result) in enumerate(zip(tiles, execution.results)):

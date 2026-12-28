@@ -1,3 +1,5 @@
+import { createDashboardLibrary } from './dashboard-library.js';
+import { lockForSave } from './save-dialog.js';
 import { sourceChanged, verifyReportContext, summaryOf, refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
 import { DashboardStreams } from './dashboard-streams.js';
 import { createTileGrid } from './tile-grid.js';
@@ -5,7 +7,7 @@ import { lostAccess, retryDelay } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
 import { currentAccount, canAccessProduct, canAuthor } from '#common/accounts-session.js';
-import { initializeUi, createIconButton, createIconElement } from '#common/ui.js';
+import { initializeUi, createIconButton } from '#common/ui.js';
 import { installProductNavigation } from '#common/product-navigation.js';
 import { confirmAction } from '#common/confirmation.js';
 import { createProductAssistant } from '#common/model-assistant.js';
@@ -191,46 +193,17 @@ async function update(patch) {
     return await persistDashboard(original, source, patch);
   } finally { setSaving(false); }
 }
-function renderLibrary() {
-  const host = $('dashboard-list');
-  const previous = [...host.children];
-  const buttons = new Map(previous.map(button => [button.dataset.id, button]));
-  let reveal;
-  const ids = new Set(library.map(item => item.id));
-  for (const [id, button] of buttons) if (!ids.has(id)) button.remove();
-  library.forEach(({ id, name, tileCount }, index) => {
-    let button = buttons.get(id);
-    if (!button) {
-      button = element('button', { type: 'button', className: 'dashboard-link', dataset: { id } },
-        [createIconElement('schemer'), element('span', {}, [element('strong'), element('small')])]);
-      button.onclick = () => { if (!saving && checkLeave()) void openDashboard(id); };
-    }
-    const title = button.querySelector('strong'), count = button.querySelector('small');
-    const text = `${tileCount} tile${tileCount === 1 ? '' : 's'}`;
-    const renamed = title.textContent !== name;
-    if (renamed) title.textContent = name;
-    if (count.textContent !== text) count.textContent = text;
-    if (id === dashboard?.id) {
-      if (renamed || previous[index] !== button || !button.hasAttribute('aria-current')) reveal = button;
-      button.setAttribute('aria-current', 'page');
-    } else button.removeAttribute('aria-current');
-    button.disabled = Date.now() < retryAt;
-    if (host.children[index] !== button) host.insertBefore(button, host.children[index] || null);
-  });
-  if (!library.length) host.append(element('p', { className: 'hint', text: author ? 'Your saved dashboards appear here.' : 'No reports have been shared with you yet.' }));
-  // Move only the library. Refreshes must preserve manual browsing and page position.
-  if (reveal) {
-    const link = reveal.getBoundingClientRect(), list = host.getBoundingClientRect();
-    const inset = parseFloat(getComputedStyle(host).paddingLeft);
-    const offset = (start, end) => Math.min(0, link[start] - list[start] - inset)
-      || Math.max(0, link[end] - list[end] + inset);
-    host.scrollBy(offset('left', 'right'), offset('top', 'bottom'));
-  }
+const updateLibrary = createDashboardLibrary($('dashboard-list'), id => {
+  if (!saving && checkLeave()) void openDashboard(id);
+});
+function renderLibrary(selected = dashboard?.id) {
+  updateLibrary(library, selected, author, Date.now() < retryAt);
 }
 function renderHeading() {
   renderAccess();
   $('dashboard-name').textContent = dashboard.name;
-  $('dashboard-source').textContent = model ? `${model.name} · ${model.database}.${model.namespace}` : 'Model unavailable';
+  $('dashboard-source').textContent = model ? `${model.name} · ${model.connectionName || model.database}.${model.namespace}` : 'Model unavailable';
+  $('dashboard-source').title = model?.connectionName ? `${model.database}.${model.namespace}` : '';
   $('dashboard-status').textContent = `${dashboard.tiles.length} ${dashboard.tiles.length === 1 ? 'tile' : 'tiles'} · ${permissions.edit ? 'Editing' : 'View only'}`;
 }
 function modelNeedsUpdate() { return !!model && model.revision !== dashboard?.modelRevision; }
@@ -462,6 +435,7 @@ function clearView() {
   $('filter-summary').replaceChildren();
   $('filter-summary').hidden = $('slicer-panel').hidden = $('dashboard-content').hidden = true;
   $('toggle-dashboard-filters').setAttribute('aria-expanded', 'false');
+  $('dashboard-source').removeAttribute('title');
   $('dashboard-name').textContent = $('dashboard-source').textContent = $('dashboard-status').textContent = '';
   $('tile-grid').inert = $('slicers').inert = false;
   setSaving(false);
@@ -485,17 +459,20 @@ function revoke(error, id = dashboard?.id) {
   } else if (id && ['report_source_mismatch', 'report_connection_changed', 'model_source_changed'].includes(error.code)) {
     retryMessage('Report access or its data source changed. Reload to continue.', () => openDashboard(id));
   } else if (error.code === 'report_access_ambiguous') message(error.message);
-  else message(error.status === 404 ? 'Dashboard not found. It may have been removed.'
-    : 'This dashboard is no longer available to your account. Ask your administrator to check your access.');
+  else retryMessage('This dashboard is unavailable. Ask your administrator to check your access.', () => {
+    message('');
+    void readLibrary(true);
+  }, $('notice'), 'Refresh library');
 }
 
-async function openDashboard(id, refresh = false) {
+async function openDashboard(id, refresh = false, savedName = '') {
   if (session.signal.aborted || (contextRequest?.dashboardId === id && !contextRequest.signal.aborted)) return;
+  const confirmation = savedName ? `Saved “${savedName}”. ` : '';
   if (Date.now() < retryAt) {
-    retryMessage('Reports are busy. Try again shortly.', () => openDashboard(id, refresh));
+    retryMessage(confirmation + 'Reports are busy. Try again shortly.', () => openDashboard(id, refresh, savedName));
     return;
   }
-  if (document.hidden && !refresh) { deferredOpen = id; return; }
+  if (document.hidden && !refresh) { deferredOpen = { id, savedName }; return; }
   const origin = dashboard, previousModel = model, wasViewer = !permissions.edit;
   if (refresh) {
     stopRuns({ keepCache: true });
@@ -506,8 +483,8 @@ async function openDashboard(id, refresh = false) {
     $('empty-dashboard').hidden = true;
   }
   const controller = contextRequest = new AbortController();
-  controller.dashboardId = id;
-  message(refresh ? 'Refreshing dashboard…' : 'Loading dashboard…');
+  controller.dashboardId = id; controller.savedName = savedName;
+  message(refresh ? 'Refreshing dashboard…' : confirmation + 'Loading dashboard…');
   try {
     const context = await reportRead(contextUrl(id), { signal: controller.signal });
     if (controller.signal.aborted || contextRequest !== controller || (refresh && dashboard !== origin)) return;
@@ -534,9 +511,9 @@ async function openDashboard(id, refresh = false) {
     if (lostAccess(error)) { revoke(error, id); return; }
     const text = error.busy ? 'Reports are busy. Try again shortly.'
       : refresh ? error.message : `The source model could not be loaded. ${error.message}`;
-    retryMessage(text, () => {
+    retryMessage(confirmation + text, () => {
       if (refresh) { if (dashboard === origin) void refreshDashboard(); }
-      else if (!dashboard) void openDashboard(id);
+      else if (!dashboard) void openDashboard(id, false, savedName);
     });
   } finally {
     if (contextRequest === controller) {
@@ -579,7 +556,8 @@ async function dashboardDialog(mode = 'create') {
   const submit = element('button', { type: 'button', className: 'ui-button primary', text: mode === 'rename' ? 'Save name' : title });
   submit.onclick = async () => {
     if (pending || !validate()) return;
-    pending = true; submit.disabled = true;
+    pending = true;
+    const unlock = lockForSave(dialog, submit);
     try {
       let saved;
       if (mode === 'rename') {
@@ -593,11 +571,13 @@ async function dashboardDialog(mode = 'create') {
           selections: mode === 'duplicate' ? dashboard.selections : requiredSelections(source, source.explore?.selections),
           tiles: mode === 'duplicate' ? dashboard.tiles : [] } });
         if (session.signal.aborted || !dialog.open) return;
+        if (libraryRequest) void readLibrary();
         library.push(summaryOf(saved));
+        renderLibrary(saved.id);
       }
-      dialog.close(); if (mode !== 'rename') await openDashboard(saved.id);
+      dialog.close(); if (mode !== 'rename') await openDashboard(saved.id, false, saved.name);
     } catch (failure) { error.textContent = failure.message; }
-    finally { pending = false; submit.disabled = false; }
+    finally { pending = false; unlock(); }
   };
   dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: title }), icon('close', 'Close dashboard dialog', () => { if (!pending) dialog.close(); })]), body, element('footer', { className: 'ui-dialog__actions' }, [error, submit]));
   dialog.oncancel = event => { if (pending) event.preventDefault(); };
@@ -625,7 +605,8 @@ function manageDashboardFilters() {
   save.onclick = async () => {
     if (pending || saving) return;
     if (dashboard !== origin || model !== source) { error.textContent = 'This dashboard changed. Close this dialog and reopen its filters.'; return; }
-    pending = true; setSaving(true); save.disabled = true; body.inert = true; error.textContent = '';
+    pending = true; setSaving(true); error.textContent = '';
+    const unlock = lockForSave(dialog, save);
     let saved;
     try {
       const optionalFilters = available.map(scope => scope.id).filter(id => selected.has(id));
@@ -638,7 +619,7 @@ function manageDashboardFilters() {
       if (dashboard !== saved || !dialog.open) return;
       slicersDirty = false; renderSlicers(); renderTiles(); dialog.close(); message('Available dashboard filters saved.');
     } catch (failure) { error.textContent = failure.message; }
-    finally { pending = false; setSaving(false); save.disabled = false; body.inert = false; }
+    finally { pending = false; setSaving(false); unlock(); }
     if (saved && dashboard === saved) {
       try { await runAll(); }
       catch (failure) { if (dashboard === saved) message(failure.message); }
@@ -719,15 +700,15 @@ document.addEventListener('visibilitychange', () => {
       contextRequest.abort();
       if (dashboard) {
         retryMessage('Refresh canceled while this tab was hidden.', refreshDashboard);
-      } else deferredOpen = contextRequest.dashboardId;
+      } else deferredOpen = { id: contextRequest.dashboardId, savedName: contextRequest.savedName };
     }
     if (streams.active.size || streams.drills.size) stopRuns({ keepCache: true });
     planRequest?.abort();
     return;
   }
   if (deferredOpen) {
-    const id = deferredOpen; deferredOpen = null;
-    void openDashboard(id);
+    const { id, savedName } = deferredOpen; deferredOpen = null;
+    void openDashboard(id, false, savedName);
   } else if (deferredRun && deferredRun === dashboard) void runAll();
 });
 window.addEventListener('beforeunload', event => { if (slicersDirty) { event.preventDefault(); event.returnValue = ''; } });
@@ -741,7 +722,7 @@ async function readLibrary(selectFirst = false) {
     if (controller.signal.aborted || session.signal.aborted) return;
     host.replaceChildren();
     library = result.dashboards.filter(item => item.id !== controller.revokedId);
-    renderLibrary();
+    renderLibrary(dashboard?.id ?? contextRequest?.dashboardId ?? deferredOpen?.id);
     if (!selectFirst || dashboard || contextRequest || deferredOpen) return result;
     if (library.length) void openDashboard(library[0].id);
     else $('empty-dashboard').hidden = false;
@@ -750,7 +731,7 @@ async function readLibrary(selectFirst = false) {
     if (controller.signal.aborted || session.signal.aborted) return;
     if (error.status === 401) { revoke(error); return; }
     retryMessage(error.busy ? 'Dashboard library is busy.' : 'Could not load dashboards.', () => readLibrary(selectFirst), host);
-  }
+  } finally { if (libraryRequest === controller) libraryRequest = null; }
 }
 async function initialize() {
   try {

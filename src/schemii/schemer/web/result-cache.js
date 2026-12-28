@@ -41,7 +41,7 @@ export async function readResultStream(url, body, onFrame, signal, fetcher = fet
       if (done) break;
     }
     if (buffer.trim()) consume(buffer);
-    if (!ended) throw new Error('The result stream ended unexpectedly. Refresh to run again.');
+    if (!ended) throw new Error('The result stream ended unexpectedly.');
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
@@ -123,7 +123,7 @@ export class ResultCache {
     this.closed = true;
     this.controller.abort();
     if (this.loading) {
-      this.fail(new Error('Query stopped. Refresh to run again.'));
+      this.fail(new Error('Query stopped.'));
       this.notify();
     }
     this.hasMore = false;

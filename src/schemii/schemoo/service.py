@@ -146,7 +146,7 @@ def _source_profile(services, owner, model):
     return profile
 
 
-def _load_with_profile(services, owner, model_id, expected_revision):
+def load_model_with_profile(services, owner, model_id, expected_revision=None):
     model = services.models.get(owner, model_id)
     profile = _source_profile(services, owner, model)
     if expected_revision is not None and model.revision != expected_revision:
@@ -155,7 +155,7 @@ def _load_with_profile(services, owner, model_id, expected_revision):
 
 
 def load_model(services, owner, model_id, expected_revision=None):
-    return _load_with_profile(services, owner, model_id, expected_revision)[0]
+    return load_model_with_profile(services, owner, model_id, expected_revision)[0]
 
 
 def _check_database(model, database):
@@ -204,7 +204,7 @@ def validate_model_definition(catalog, definition):
 def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     """Bind one full replacement to its source and the caller's original revision."""
     assistant = assistant_access(services)
-    current, profile = _load_with_profile(services, owner, model_id, body.expected_revision)
+    current, profile = load_model_with_profile(services, owner, model_id, body.expected_revision)
     approval = model_write_access(services, owner, current)
     _check_database(current, profile.database)
     definition = body.definition
