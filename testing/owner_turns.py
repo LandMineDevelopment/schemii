@@ -302,33 +302,38 @@ def attachment(state, chat, profile, key=None, alias=None, reviewed=False):
 
 
 def preview(access, profile, session, binding):
+    from schemii.common.ai.reviews import inspect_file
     from schemii.common.backends import TargetOperation as Op
     from schemii.common.backends.design import DefinitionEdit
     from schemii.schemii.migrations.working_service import AssistantApproval
 
-    from schemii.common.ai.reviews import inspect_file
-
-    _, readable = inspect_file(access, binding, also=AssistantApproval.operations)
-    with (
-        access.use_operation(
+    def authorized(operation):
+        return access.use_operation(
             ACTOR,
             profile,
-            Op.MIGRATION_REVIEW,
+            operation,
             also=AssistantApproval.operations,
             expected=binding,
             write_session=session,
-        ) as target,
-        target.adapter.session("main") as db,
-    ):
+        )
+
+    # Only the design editor gets native schema evidence. The assistant
+    # compares its readable fingerprint, then rehearses the verified design.
+    with authorized(Op.INSPECT_CATALOG) as target, target.adapter.session("main") as db:
         dialect = target.adapter.dialect
         schema = db.inspect_catalog()
-        assert schema.fingerprint == readable.schema.fingerprint
         edit = DefinitionEdit(
             kind="table",
             name="parts",
             sql="CREATE TABLE parts(id INTEGER PRIMARY KEY, title TEXT NOT NULL, memo TEXT)",
         )
         design = dialect.edit_design(dialect.import_design(schema).document, (edit,))
+    _, readable = inspect_file(access, binding, also=AssistantApproval.operations)
+    assert schema.fingerprint == readable.schema.fingerprint
+    with (
+        authorized(Op.MIGRATION_REVIEW) as target,
+        target.adapter.session("main") as db,
+    ):
         plan = db.plan_rebuild(design, source_fingerprint=schema.fingerprint)
         assert plan.table == "parts" and plan.rows == 2
 
