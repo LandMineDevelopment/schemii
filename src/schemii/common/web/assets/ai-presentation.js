@@ -69,10 +69,10 @@ export function modelIssue(runtime, models, selected) {
     return { status: "Unavailable", title: "Assistant unavailable", description: runtime?.message || "The assistant service is unavailable. Check the connection and try again.", retry: true };
   }
   if (!models.length) {
-    return { status: "Setup needed", title: "No models available", description: "Connect a provider in settings or ask your administrator for model access." };
+    return { status: "Setup needed", title: "No AI models available", description: "Connect a provider in settings or ask your administrator for AI model access." };
   }
   if (!selected) {
-    return { status: "Choose model", title: "Choose an available model", description: "Select a model above to continue. Your conversation and draft will stay here." };
+    return { status: "Choose model", title: "Choose an available AI model", description: "Select an AI model above to continue. Your conversation and draft will stay here." };
   }
   return null;
 }

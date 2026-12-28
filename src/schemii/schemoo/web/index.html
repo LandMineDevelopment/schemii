@@ -28,7 +28,7 @@
         <span id="model-name-display"></span>
       </h1>
     </div>
-    <span id="target">Choose a saved model or create one</span>
+    <span id="target"></span>
     <div class="top-actions" data-ui-tooltip-placement="bottom">
       <button id="quick-start-button" class="ui-button" type="button" data-ui-icon="help" data-quick-start-product="schemoo" aria-label="Quick start guide" title="Quick start guide"></button>
       <div id="product-navigation"></div>
@@ -45,8 +45,8 @@
       <section id="canvas-area" aria-label="Graphical model">
         <div class="canvas-tools">
           <button id="add-table" class="ui-button" type="button" data-ui-icon-leading="add" aria-label="Add table">Add table</button>
-          <button id="draw-connection" type="button" class="ui-button" data-ui-icon-leading="relationship" aria-label="Draw connection" aria-pressed="false" disabled>Connect</button>
-          <span id="graph-status" role="status">Loading relationships…</span>
+          <button id="draw-connection" type="button" class="ui-button" data-ui-icon-leading="relationship" aria-label="Draw connection" aria-pressed="false" disabled><span>Connect</span></button>
+          <span id="graph-status" role="status">Use Open models to choose or create a model.</span>
           <div class="zoom-tools">
             <button id="zoom-out" type="button" class="ui-button" data-ui-icon="zoom-out" aria-label="Zoom out"></button>
             <output id="zoom-level" aria-label="Canvas zoom"></output>
@@ -56,13 +56,14 @@
         </div>
         <div id="canvas-host"></div>
         <div class="canvas-caption">
-          <span class="legend"><i></i>Preview path<i class="disabled-line"></i>Disabled<i class="cycle-line"></i>Cycle</span>
+          <span class="legend"><i></i>Preview path<i class="enabled-line"></i>Enabled<i class="disabled-line"></i>Disabled<i class="cycle-line"></i>Cycle</span>
+          <span class="overview-help" role="status">Overview · Select a card to zoom in and edit fields</span>
           <span class="canvas-help">Drag to pan · Scroll or pinch to zoom · F to fit</span>
         </div>
       </section>
       <aside id="inspector" aria-label="Model inspector">
         <header class="inspector-header">
-          <h2 id="inspector-title">Model</h2>
+          <h2 id="inspector-title" tabindex="-1">Model</h2>
           <button id="close-inspector" class="ui-button" type="button" data-ui-icon="close" aria-label="Close inspector"></button>
         </header>
         <div id="model-pane" class="pane-body">

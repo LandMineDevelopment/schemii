@@ -6,30 +6,98 @@ export function svgNode(tag, attrs = {}) {
   return node;
 }
 
-// Topology changes rebuild the index. Moving a source (or scrolling its ports)
-// only touches the geometry of its adjacent links, including calculated sources.
-export function createLinkLayer({ host, catalog, width, position, port, onSelect }) {
+// A stacked pair needs both ports on the same side. Use the wider of
+// the two clear gutters and stagger nested paths sharing the same port.
+function stackedRoute(a, b, width, boxes, tier) {
+  const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x) + width;
+  let before = 200, after = 200;
+  for (const box of boxes) {
+    if (box.bottom < Math.min(a.y, b.y) || box.top > Math.max(a.y, b.y)) continue;
+    if (box.right <= left) before = Math.min(before, left - box.right);
+    if (box.left >= right) after = Math.min(after, box.left - right);
+  }
+  const side = after >= before ? width : 0;
+  const gap = Math.max(before, after);
+  const x1 = a.x + side, x2 = b.x + side;
+  const offset = Math.min(Math.max(gap / 2, gap - 26), 34 + tier * 24);
+  const x = side ? right + offset : left - offset;
+  if (a.y === b.y) {
+    const control = x + (x - x1) / 3;
+    return { x1, x2, x, y: a.y,
+      d: `M ${x1} ${a.y} C ${control} ${a.y - 55} ${control} ${b.y + 55} ${x2} ${b.y}` };
+  }
+  return { x1, x2, x, y: (a.y + b.y) / 2,
+    d: `M ${x1} ${a.y} H ${x} V ${b.y} H ${x2}` };
+}
+
+// Leave a direct curve between neighboring cards. For a long connection,
+// cross intervening columns in the closest clear gap between their rows.
+function acrossRoute(a, b, width, boxes, lanes) {
+  const forward = a.x < b.x;
+  const x1 = forward ? a.x + width : a.x, x2 = forward ? b.x : b.x + width;
+  const x = (x1 + x2) / 2, y = (a.y + b.y) / 2;
+  const left = Math.min(x1, x2), right = Math.max(x1, x2);
+  const between = boxes.filter(box => box.left >= left && box.right <= right);
+  if (between.some(box => box.top <= Math.max(a.y, b.y) && box.bottom >= Math.min(a.y, b.y))) {
+    const nearby = lanes.filter(lane => lane.left < right && lane.right > left);
+    const rows = [...between, ...nearby].sort((u, v) => u.top - v.top);
+    let above = y, below = y;
+    for (const row of rows) if (row.top - 18 < below && below < row.bottom + 18) below = row.bottom + 18;
+    for (const row of rows.reverse()) if (row.top - 18 < above && above < row.bottom + 18) above = row.top - 18;
+    const lane = y - above <= below - y ? above : below;
+    lanes.push({ left, right, top: lane - 10, bottom: lane + 10 });
+    const exit = left + Math.min(16, (Math.min(...between.map(row => row.left)) - left) / 2);
+    const entry = right - Math.min(16, (right - Math.max(...between.map(row => row.right))) / 2);
+    return { x1, x2, x, y: lane - 4,
+      d: `M ${x1} ${a.y} H ${forward ? exit : entry} V ${lane} H ${forward ? entry : exit} V ${b.y} H ${x2}` };
+  }
+  const bend = Math.sign(x2 - x1) * Math.min(160, Math.abs(x2 - x1) / 2);
+  return { x1, x2, x, y: y - 7, d: `M ${x1} ${a.y} C ${x1 + bend} ${a.y}, ${x2 - bend} ${b.y}, ${x2} ${b.y}` };
+}
+
+// Drag frames move adjacent links only. Drop and Fit recompute the shared gutters.
+export function createLinkLayer({ host, catalog, width, position, height, port, onSelect }) {
   const adjacent = new Map();
   const links = [];
+  let nodes, boxes;
 
-  function move({ source, target, parts, caption }) {
+  function layout() {
+    boxes = [...nodes.values()].map(node => {
+      const { x, y } = position(node);
+      return { left: x, top: y, right: x + width, bottom: y + height(node) };
+    });
+    const lanes = [], extent = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+    for (const link of links) {
+      move(link, lanes);
+      extent.top = Math.min(extent.top, link.captionY - 18);
+      extent.bottom = Math.max(extent.bottom, link.captionY + 18);
+      extent.left = Math.min(extent.left, link.captionX - 30);
+      extent.right = Math.max(extent.right, link.captionX + 30);
+    }
+    return extent;
+  }
+
+  function move(link, lanes = []) {
+    const { source, target, parts, caption } = link;
     const a = position(source), b = position(target);
-    const self = source === target, right = self || b.x >= a.x;
-    const x1 = a.x + (right ? width : 0), x2 = b.x + (right && !self ? 0 : width);
-    const bend = (right ? 1 : -1) * Math.min(160, Math.max(32, Math.abs(x2 - x1) * .5));
+    const stacked = Math.abs(a.x - b.x) < width;
     for (const { sourceColumn, targetColumn, line, hit, start, end } of parts) {
       const y1 = a.y + port(source, sourceColumn), y2 = b.y + port(target, targetColumn);
-      const d = self
-        ? `M ${x1} ${y1} C ${x1 + 115} ${y1 - 65}, ${x2 + 115} ${y2 + 65}, ${x2} ${y2}`
-        : `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
+      const from = { x: a.x, y: y1 }, to = { x: b.x, y: y2 };
+      const tier = stacked ? boxes.filter(box => box.left === a.x && box.top > Math.min(a.y, b.y) && box.top < Math.max(a.y, b.y)).length : 0;
+      const { x1, x2, x, y, d } = stacked
+        ? stackedRoute(from, to, width, boxes, tier)
+        : acrossRoute(from, to, width, boxes, lanes);
       if (line.getAttribute("d") === d) continue;
       line.setAttribute("d", d);
       hit.setAttribute("d", d);
       start.setAttribute("cx", x1); start.setAttribute("cy", y1);
       end.setAttribute("cx", x2); end.setAttribute("cy", y2);
       if (line === parts[0].line) {
-        caption.setAttribute("x", self ? x1 + 76 : (x1 + x2) / 2);
-        caption.setAttribute("y", (y1 + y2) / 2 - 7);
+        link.captionX = x;
+        link.captionY = y;
+        caption.setAttribute("x", x);
+        caption.setAttribute("y", y);
       }
     }
   }
@@ -60,14 +128,13 @@ export function createLinkLayer({ host, catalog, width, position, port, onSelect
       if (!adjacent.has(id)) adjacent.set(id, []);
       adjacent.get(id).push(link);
     }
-    move(link);
   }
 
   function rebuild(draft) {
     adjacent.clear();
     links.length = 0;
     host.replaceChildren();
-    const nodes = new Map(draft.nodes.map(node => [node.id, node]));
+    nodes = new Map(draft.nodes.map(node => [node.id, node]));
     for (const target of draft.nodes) {
       if (!target.derivation) continue;
       const { source, connection } = target.derivation;
@@ -79,6 +146,7 @@ export function createLinkLayer({ host, catalog, width, position, port, onSelect
       const pairs = columnPairs(edgeRelationship(edge, catalog, source, target));
       if (pairs.length) add(source, target, pairs, edge);
     }
+    layout();
   }
 
   function update(cycles, used, changed) {
@@ -106,8 +174,8 @@ export function createLinkLayer({ host, catalog, width, position, port, onSelect
   }
 
   return {
-    rebuild, update,
-    reposition(id) { adjacent.get(id)?.forEach(move); },
+    rebuild, update, layout,
+    reposition(id) { adjacent.get(id)?.forEach(link => move(link)); },
     select(id) {
       for (const { group, edge } of links) group.classList.toggle("sc-selected", Boolean(edge && edge.id === id));
     },

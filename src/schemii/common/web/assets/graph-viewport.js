@@ -15,6 +15,7 @@ export class GraphViewport {
     host,
     stage,
     zoomOutput = null,
+    onZoomChange = null,
     initialView = { x: 0, y: 0, zoom: 1 },
     minZoom = DEFAULT_MIN_ZOOM,
     maxZoom = DEFAULT_MAX_ZOOM,
@@ -26,6 +27,7 @@ export class GraphViewport {
     this.host = host;
     this.stage = stage;
     this.zoomOutput = zoomOutput;
+    this.onZoomChange = onZoomChange;
     this.minZoom = minZoom;
     this.maxZoom = maxZoom;
     this.keyboardPanStep = Number.isFinite(keyboardPanStep) && keyboardPanStep > 0 ? keyboardPanStep : 48;
@@ -159,7 +161,9 @@ export class GraphViewport {
     const { x, y, zoom } = this.view;
     if (this.painted && x === this.painted.x && y === this.painted.y && zoom === this.painted.zoom) return;
     this.stage.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+    const previous = this.painted;
     this.painted = { x, y, zoom };
+    if (previous?.zoom !== zoom) this.onZoomChange?.(zoom);
     if (!this.zoomOutput) return;
     const label = `${Math.round(zoom * 100)}%`;
     if (this.zoomOutput.value !== label) this.zoomOutput.value = label;

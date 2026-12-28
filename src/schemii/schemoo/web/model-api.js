@@ -1,4 +1,5 @@
 import { requestJson } from "#common/http.js";
+import { matchesCatalog, sourceLabel } from "./model-source.js";
 import { MAX_PLAN_NODES } from "#common/query-plan.js";
 import { readExecution } from "#common/query-execution.js";
 import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
@@ -15,22 +16,25 @@ function fetchCatalog({ connectionId, namespace }, signal) {
 }
 
 function previewAccess(description, catalog) {
-  const { profile, available, database, namespace, actions, canAnalyze } = description ?? {};
-  const matched = available === true && typeof profile?.id === "string" && profile.id === catalog.connectionId
-    && profile.revision === catalog.connectionRevision && database === catalog.database
-    && (namespace === catalog.namespace || (namespace === null && description.mode === "server"));
-  const canExplain = matched && Array.isArray(actions) && actions.includes("model_read") && actions.includes("explain");
-  return { canExplain, canAnalyze: canExplain && canAnalyze === true };
+  const actions = description?.actions;
+  const canExplain = matchesCatalog(description, catalog) && Array.isArray(actions) && actions.includes("model_read") && actions.includes("explain");
+  return { canExplain, canAnalyze: canExplain && description.canAnalyze === true };
 }
 
 // Library opens already have the product description. Deep links and reloads
 // need a fresh one. The saved model never stores permissions.
-export async function fetchModel(id, { source, created, signal, description } = {}) {
+export async function fetchModel(id, { source, created, inspected, signal, description } = {}) {
   const fresh = created?.id === id && created.definition ? created : null;
   const hint = fresh || (source?.id === id && source.connectionId && source.namespace ? source : null);
+  // Only the create POST verifies the inspection token and fingerprint together.
+  // Copies, later opens and reloads must always inspect the current source.
+  const verified = fresh && inspected?.sourceToken && fresh.catalogFingerprint
+    && inspected.fingerprint === fresh.catalogFingerprint && inspected.namespace === fresh.namespace
+    && inspected.database === fresh.database && inspected.connectionId === fresh.connectionId
+    && matchesCatalog(description, inspected);
   const [model, pending, discovery] = await Promise.all([
     fresh || requestJson(modelPath(id), { signal }),
-    hint && fetchCatalog(hint, signal),
+    verified ? inspected : hint && fetchCatalog(hint, signal),
     description === undefined && requestJson("/api/v1/connections/discovery?product=schemoo", { signal })
       .catch(error => {
         if (signal?.aborted || error.status === 401) throw error;
@@ -40,8 +44,12 @@ export async function fetchModel(id, { source, created, signal, description } = 
   const matches = hint && hint.connectionId === model.connectionId && hint.namespace === model.namespace;
   const catalog = matches ? pending : await fetchCatalog(model, signal);
   const choice = description ?? discovery?.connections?.find(item => item.profile.id === model.connectionId);
-  if (discovery === null) catalog.notice += " Plan access unavailable. Reload to check again.";
-  return { model, catalog: { ...catalog, previewAccess: previewAccess(choice, catalog) } };
+  const sourceInfo = matchesCatalog(choice, catalog) ? choice : null;
+  const sourceName = sourceLabel(sourceInfo, catalog);
+  const notice = sourceInfo && sourceInfo.mode !== "server"
+    ? `${sourceName} · Model saves never change the file.`
+    : catalog.notice + (discovery === null ? " Plan access unavailable. Reload to check again." : "");
+  return { model, catalog: { ...catalog, sourceName, notice, previewAccess: previewAccess(choice, catalog) } };
 }
 
 export function validateModel(model, draft, signal) {
