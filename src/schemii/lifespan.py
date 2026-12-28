@@ -107,7 +107,6 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
         services.migrations.set_execution_waker(worker.notify)
         cleanup.callback(services.migrations.set_execution_waker, None)
         workers = [
-            worker,
             CredentialExpiryWorker(
                 services.metadata.ai_credentials,
                 enabled=services.admin_config.ai.credential_expiration_enabled,
@@ -118,6 +117,12 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
         for background in workers:
             cleanup.push_async_callback(background.stop)
             await join(asyncio.create_task(background.start()))
+        # Admission can be lost during the initial credential sweep. No
+        # migration may enter the claim loop until all startup awaits finish.
+        if not metadata.serving.live:
+            raise RuntimeError("Lost ownership during startup")
+        cleanup.push_async_callback(worker.stop)
+        await worker.start()
         for work, name in (
             (_maintain(application, stop), "product-chat-maintenance"),
             (state.raw_console.maintain(stop), "raw-console-maintenance"),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Callable
 
 from .execution import MigrationExecutionCoordinator
 from .repository import ExecutionWork
@@ -20,6 +21,7 @@ class MigrationExecutionWorker:
         self,
         coordinator: MigrationExecutionCoordinator,
         *,
+        can_claim: Callable[[], bool],
         poll_interval_seconds: float = 1.0,
         heartbeat_interval_seconds: float | None = None,
     ) -> None:
@@ -30,6 +32,7 @@ class MigrationExecutionWorker:
         if heartbeat <= 0 or heartbeat >= lease_seconds:
             raise ValueError("migration worker heartbeat must be shorter than its lease")
         self._coordinator = coordinator
+        self._can_claim = can_claim
         self._poll_interval_seconds = poll_interval_seconds
         self._heartbeat_interval_seconds = heartbeat
         self._worker_id = f"mls_{secrets.token_hex(16)}"
@@ -72,12 +75,15 @@ class MigrationExecutionWorker:
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(self._wake.set)
 
+    def _claim(self) -> ExecutionWork | None:
+        if self._stop.is_set() or not self._can_claim():
+            return None
+        return self._coordinator.claim_next(self._worker_id)
+
     async def run_once(self) -> bool:
         """Claim and finish at most one durable unit; useful for deterministic tests."""
 
-        work = await asyncio.to_thread(
-            self._coordinator.claim_next, self._worker_id
-        )
+        work = await asyncio.to_thread(self._claim)
         if work is None:
             return False
         await self._process_with_heartbeat(work)

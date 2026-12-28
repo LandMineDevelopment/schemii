@@ -356,6 +356,7 @@ def _bind(application: FastAPI, active_services: ApplicationServices, *, injecte
     assert migrations is not None
     migration_worker = MigrationExecutionWorker(
         migrations.execution_coordinator,
+        can_claim=lambda: active_services.metadata.serving.live,
         poll_interval_seconds=active_services.admin_config.migrations.worker_poll_seconds,
     )
 

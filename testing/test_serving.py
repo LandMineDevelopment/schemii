@@ -10,10 +10,12 @@ from fastapi.testclient import TestClient
 
 from schemii.common.api.models import ApiErrorResponse
 from schemii.common.api.routes import ReadinessResponse
+from schemii.common.ai.credential_lifecycle import CredentialExpiryWorker
 from schemii.common.metadata import serving
 from schemii.common.metadata.config import MetadataConfig
 from schemii.main import create_app
 from schemii.schemer.admission import ReportAdmission
+from schemii.schemii.migrations.execution import MigrationExecutionCoordinator
 from schemii.common.tasks import join
 
 
@@ -30,13 +32,34 @@ class ServingTest(IsolatedAsyncioTestCase):
             self.assertTrue(error.retryable)
             self.assertEqual(error.request_id, response.headers["x-request-id"])
 
+    env = dict(
+        SCHEMII_STORAGE_MODE="memory",
+        SCHEMII_DEPLOYMENT_MODE="local-development",
+        SCHEMII_TARGET_EGRESS_MODE="internal-only",
+        SCHEMII_ALLOWED_TARGET_HOSTS="localhost",
+    )
+
+    async def test_ownership_loss_during_startup_never_admits_migrations(self):
+        app = create_app()
+
+        async def delayed_sweep(worker):
+            await asyncio.sleep(0.03)
+            app.state.services.metadata.serving._deadline = 0
+
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(CredentialExpiryWorker, "start", delayed_sweep),
+            patch.object(
+                MigrationExecutionCoordinator, "claim_next", return_value=None
+            ) as claim,
+            self.assertRaisesRegex(RuntimeError, "Lost ownership during startup"),
+        ):
+            async with app.router.lifespan_context(app):
+                self.fail("admitted a stale process")
+        claim.assert_not_called()
+        self.assertFalse(app.state.accepting)
+
     async def test_no_claims_during_slow_report_drain(self):
-        env = dict(
-            SCHEMII_STORAGE_MODE="memory",
-            SCHEMII_DEPLOYMENT_MODE="local-development",
-            SCHEMII_TARGET_EGRESS_MODE="internal-only",
-            SCHEMII_ALLOWED_TARGET_HOSTS="localhost",
-        )
         waiting, release = asyncio.Event(), asyncio.Event()
 
         async def drain(admission):
@@ -44,7 +67,7 @@ class ServingTest(IsolatedAsyncioTestCase):
             await release.wait()
 
         with (
-            patch.dict(os.environ, env, clear=True),
+            patch.dict(os.environ, self.env, clear=True),
             patch.object(ReportAdmission, "close", drain),
         ):
             app = create_app()
