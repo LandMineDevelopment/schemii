@@ -14,6 +14,7 @@ from schemii.common.backends.design import (
 )
 
 from ..query_analysis import parse_query_definition
+from ..schema_source import SchemaSourceError, expression_column_names, identity_type
 from ..type_analysis import analyze_type_definition
 
 
@@ -46,6 +47,39 @@ def _safe_fragment(value: str, *, category: str) -> None:
             f"{category} contains unsupported SQL statement boundaries",
             details={"category": category},
         )
+
+
+def validate_table_sources(table: DesignTable) -> None:
+    """Verify authored SQL independently of the editor's dependency hints."""
+    available = {column.name for column in table.columns}
+
+    def check(value: str | None, label: str, *, index_keys: bool = False) -> None:
+        if value is None:
+            return
+        _safe_fragment(value, category=label)
+        try:
+            expression_column_names(value, table.name, available, index_keys=index_keys)
+        except SchemaSourceError as error:
+            raise DesignValidationError(
+                f"{error} in {label}",
+                details={"table": table.name, "category": label},
+            ) from error
+
+    for column in table.columns:
+        if column.identity and not identity_type(column.data_type):
+            raise DesignValidationError(
+                f"Identity for {table.name}.{column.name} requires smallint, integer or bigint",
+                details={"table": table.name, "column": column.name},
+            )
+        check(
+            column.generated_expression,
+            f"generated expression for {table.name}.{column.name}",
+        )
+    for constraint in table.checks:
+        check(constraint.expression, f"check constraint {constraint.name}")
+    for index in table.indexes:
+        check(index.expression, f"index expression {index.name}", index_keys=True)
+        check(index.predicate, f"index predicate {index.name}")
 
 
 def design_types_in_dependency_order(content: SchemiiDesignContent) -> list[DesignType]:
@@ -162,10 +196,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                         "Generated expressions cannot be empty",
                         details={"table": table.name, "column": column.name},
                     )
-                _safe_fragment(
-                    column.generated_expression,
-                    category=f"generated expression for {table.name}.{column.name}",
-                )
                 if (
                     len(column.generated_source_column_ids)
                     != len(set(column.generated_source_column_ids))
@@ -220,7 +250,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                     "Check constraint expressions cannot be empty",
                     details={"table": table.name, "constraint": check.name},
                 )
-            _safe_fragment(check.expression, category=f"check constraint {check.name}")
             if (
                 len(check.column_ids) != len(set(check.column_ids))
                 or not set(check.column_ids) <= column_ids
@@ -264,9 +293,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                         "Index expressions cannot be empty",
                         details={"table": table.name, "index": index.name},
                     )
-                _safe_fragment(
-                    index.expression, category=f"index expression {index.name}"
-                )
                 if (
                     len(index.expression_source_column_ids)
                     != len(set(index.expression_source_column_ids))
@@ -287,9 +313,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                         "Index predicates cannot be empty",
                         details={"table": table.name, "index": index.name},
                     )
-                _safe_fragment(
-                    index.predicate, category=f"index predicate {index.name}"
-                )
                 if (
                     len(index.predicate_column_ids)
                     != len(set(index.predicate_column_ids))
@@ -305,6 +328,7 @@ def validate_content(content: SchemiiDesignContent) -> None:
                     details={"table": table.name, "index": index.name},
                 )
             all_ids.append(index.id)
+        validate_table_sources(table)
 
     relationship_names: set[tuple[str, str]] = set()
     for relationship in content.relationships:

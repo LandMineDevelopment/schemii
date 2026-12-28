@@ -8,8 +8,7 @@ from pglast import ast, parse_sql
 from pglast.enums import ConstrType, SortByDir, SortByNulls
 from pglast.parser import ParseError
 from pglast.stream import RawStream
-from sqlglot import exp, parse_one
-from sqlglot.errors import SqlglotError
+from pglast.visitors import Visitor
 
 
 class SchemaSourceError(ValueError):
@@ -30,18 +29,80 @@ class IndexSource:
     predicate: str | None
 
 
-def expression_column_names(expression: str, available: set[str]) -> tuple[str, ...]:
-    """Return referenced local columns in first-use order from a SQL fragment."""
-
+def identity_type(declaration: str) -> bool:
+    """Let PostgreSQL fold aliases and preserve quoted and qualified names."""
     try:
-        statement = parse_one(f"SELECT {expression}", dialect="postgres")
-    except SqlglotError as error:
-        raise SchemaSourceError("The PostgreSQL expression could not be parsed") from error
-    names: list[str] = []
-    for column in statement.find_all(exp.Column):
-        if column.name in available and column.name not in names:
-            names.append(column.name)
-    return tuple(names)
+        statements = parse_sql(f"CREATE TABLE t (c {declaration})")
+    except ParseError:
+        return False
+    if len(statements) != 1 or len(statements[0].stmt.tableElts or ()) != 1:
+        return False
+    column = statements[0].stmt.tableElts[0]
+    kind = column.typeName
+    names = tuple(part.sval for part in kind.names or ())
+    return bool(
+        names
+        and names[:-1] in ((), ("pg_catalog",))
+        and names[-1] in {"int2", "int4", "int8"}
+        and not (kind.arrayBounds or kind.typmods or kind.setof or column.constraints)
+    )
+
+
+class _ExpressionColumns(Visitor):
+    def __init__(self, table: str, available: set[str]) -> None:
+        self.table = table
+        self.available = available
+        self.names: set[str] = set()
+
+    def _add(self, name: str) -> None:
+        if name not in self.available:
+            raise SchemaSourceError(f'Unknown column "{name}" on table "{self.table}"')
+        self.names.add(name)
+
+    def visit_ColumnRef(self, ancestors, node):
+        *qualifiers, column = node.fields
+        if qualifiers and qualifiers[-1].sval != self.table:
+            raise SchemaSourceError(
+                f'Unknown table "{qualifiers[-1].sval}" in expression'
+            )
+        if isinstance(column, ast.A_Star):
+            return
+        # A bare relation name can denote the whole row. PostgreSQL also
+        # permits its tableoid system column in CHECK and generated expressions.
+        if column.sval == "tableoid" or (
+            not qualifiers
+            and column.sval == self.table
+            and self.table not in self.available
+        ):
+            return
+        self._add(column.sval)
+
+    def visit_IndexElem(self, ancestors, node):
+        if node.name:
+            self._add(node.name)
+
+    def visit_SubLink(self, ancestors, node):
+        raise SchemaSourceError("Subqueries are not allowed in table expressions")
+
+
+def expression_column_names(
+    expression: str, table: str, available: set[str], *, index_keys: bool = False
+) -> set[str]:
+    """Resolve source columns, including ordered keys and operator classes."""
+    source = (
+        f"CREATE INDEX ON t ({expression})" if index_keys else f"SELECT ({expression})"
+    )
+    try:
+        statements = parse_sql(source)
+    except ParseError as error:
+        raise SchemaSourceError(
+            "The PostgreSQL expression could not be parsed"
+        ) from error
+    if len(statements) != 1:
+        raise SchemaSourceError("Enter a single PostgreSQL expression")
+    columns = _ExpressionColumns(table, available)
+    columns(statements)
+    return columns.names
 
 
 def check_expression(definition: str) -> str:

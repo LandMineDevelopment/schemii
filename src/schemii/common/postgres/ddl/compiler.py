@@ -7,7 +7,9 @@ from typing import AbstractSet, Mapping, Sequence
 
 from pglast import parse_sql
 from pglast.enums import FunctionParameterMode
-from pglast.stream import RawStream
+from pglast.parser import ParseError
+from pglast.stream import RawStream, maybe_double_quote_name
+from pglast.visitors import referenced_relations
 
 from schemii.common.backends import TargetIdentity
 from schemii.common.backends.ddl import (
@@ -19,10 +21,12 @@ from schemii.common.backends.ddl import (
 from schemii.common.backends.design import (
     DesignFunction,
     DesignTrigger,
+    DesignValidationError,
     DesignView,
     SchemiiDesignContent,
 )
 
+from ..designs.validation import validate_table_sources
 from ..gateway import quote_identifier
 from .conversions import CompiledConversion
 from .draft import (
@@ -256,6 +260,35 @@ def _plan_view_changes(plan: Draft) -> None:
                     )
                 )
                 continue
+            # Resolve actual PostgreSQL identifiers and query-local CTEs. A
+            # source in a different schema may legitimately have this name.
+            name = maybe_double_quote_name(after.name)
+            local = f"{maybe_double_quote_name(plan.namespace)}.{name}"
+            try:
+                sources = referenced_relations(after.definition)
+            except ParseError:
+                plan.blocking.append(
+                    MigrationWarning(
+                        code="invalid_view_definition",
+                        message=f"PostgreSQL could not parse the query for {after.name}.",
+                        object_path=f"views.{after.name}",
+                    )
+                )
+                continue
+            if name in sources or any(
+                source == local or source.endswith(f".{local}") for source in sources
+            ):
+                plan.blocking.append(
+                    MigrationWarning(
+                        code="recursive_reference",
+                        message=(
+                            f"View {after.name} refers to itself. Choose a different "
+                            "source table or view before applying this migration."
+                        ),
+                        object_path=f"views.{after.name}",
+                    )
+                )
+                continue
             prefix = (
                 "CREATE OR REPLACE VIEW"
                 if before is not None
@@ -366,6 +399,21 @@ def compile_migration_steps(
     """
 
     live_tables = by_id(live.tables)
+    # Legacy saved designs can predate source validation. Never offer their
+    # unresolved SQL, even if another change in the same plan is valid.
+    for table in desired.tables:
+        if table == live_tables.get(table.id):
+            continue
+        try:
+            validate_table_sources(table)
+        except DesignValidationError as error:
+            return [], [
+                MigrationWarning(
+                    code="invalid_table_definition",
+                    message=str(error),
+                    object_path=f"tables.{table.name}",
+                )
+            ]
     desired_tables, desired_columns = table_maps(desired)
     type_changes = column_type_changes(live_tables, desired_tables)
     conversions = column_type_conversions or {}

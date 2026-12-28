@@ -13,7 +13,7 @@ from schemii.common.backends.design import (
     ImportIssue,
 )
 
-from ..models import PostgresCatalog, PostgresColumn
+from ..models import PostgresCatalog, PostgresTable
 from ..schema_source import (
     SchemaSourceError,
     check_expression,
@@ -38,7 +38,9 @@ def _issue(
 
 def _ordered_expression_column_names(
     expression: str,
-    columns: tuple[PostgresColumn, ...],
+    table: PostgresTable,
+    *,
+    index_keys: bool = False,
 ) -> tuple[str, ...]:
     """Return expression dependencies in stable physical-column order.
 
@@ -48,12 +50,15 @@ def _ordered_expression_column_names(
     order to keep migration verification stable.
     """
 
-    referenced = set(
-        expression_column_names(expression, {column.name for column in columns})
+    referenced = expression_column_names(
+        expression,
+        table.name,
+        {column.name for column in table.columns},
+        index_keys=index_keys,
     )
     return tuple(
         column.name
-        for column in sorted(columns, key=lambda item: item.ordinal)
+        for column in sorted(table.columns, key=lambda item: item.ordinal)
         if column.name in referenced
     )
 
@@ -99,7 +104,7 @@ def import_tables(
                         _semantic_id(catalog, "column", source_table.name, name)
                         for name in _ordered_expression_column_names(
                             generated_expression,
-                            source_table.columns,
+                            source_table,
                         )
                     ]
                 except SchemaSourceError as error:
@@ -185,7 +190,7 @@ def import_tables(
                     column_ids[(source_table.name, name)]
                     for name in _ordered_expression_column_names(
                         expression,
-                        source_table.columns,
+                        source_table,
                     )
                 ]
             except (SchemaSourceError, KeyError) as error:
@@ -233,7 +238,8 @@ def import_tables(
                         column_ids[(source_table.name, name)]
                         for name in _ordered_expression_column_names(
                             parsed.expression,
-                            source_table.columns,
+                            source_table,
+                            index_keys=True,
                         )
                     ]
                     if parsed.expression
@@ -244,7 +250,7 @@ def import_tables(
                         column_ids[(source_table.name, name)]
                         for name in _ordered_expression_column_names(
                             parsed.predicate,
-                            source_table.columns,
+                            source_table,
                         )
                     ]
                     if parsed.predicate

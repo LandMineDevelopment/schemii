@@ -417,14 +417,13 @@ def export_workspace_design(
 ) -> SchemiiDesignExport:
     """Render deterministic SQL or JSON from saved state without target I/O."""
 
-    _require_workspace(request, principal.user_id, workspace_id)
-    try:
-        design = _designs(request).get(principal.user_id, workspace_id)
-    except DesignWorkspaceNotFoundError as error:
-        raise _design_not_found(error) from error
+    design = get_workspace_design(workspace_id, request, principal)
     if design.revision != body.expected_design_revision:
         raise _design_conflict(DesignConflictError(design.revision))
-    return export_design(design, body)
+    try:
+        return export_design(design, body)
+    except DesignValidationError as error:
+        raise _invalid_design(error) from error
 
 
 @snapshot.get("", response_model=DefinitionView)

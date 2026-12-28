@@ -1,17 +1,38 @@
 import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
+import { sourceLabels } from "./workspace-state.js";
+import { quoteSqlIdentifier } from "./sql-identifier.js";
 import { createIconButton } from "./ui.js";
 
 const RUNNING_EXECUTION_STATUSES = new Set(["reserved", "applying"]);
 const RECOVERABLE_EXECUTION_STATUSES = new Set(["uncertain", "reconciliation_required"]);
 
 export function migrationWorkspaceEligible(workspace, design) {
-  return Boolean(
-    workspace
-      && design
-      && workspace.connectionId
-      && workspace.database
-      && workspace.namespace,
-  );
+  return Boolean(design && workspace?.connectionId && workspace.database && workspace.namespace);
+}
+
+export function migrationDestination({ workspace, connections = [] }) {
+  const profile = connections.find(item => item.id === workspace.connectionId);
+  const connection = profile ? sourceLabels(connections)(profile) : workspace.connectionId;
+  const identifier = name => /^[a-z_][a-z0-9_]*$/.test(name) ? name : quoteSqlIdentifier(name);
+  return `${connection} · ${identifier(workspace.database)}.${identifier(workspace.namespace)}`;
+}
+
+export function migrationConfirmation(plan) {
+  const risks = [
+    plan.destructive && "destructive changes",
+    plan.requiresExternalChangeAcknowledgement && "preserved external changes",
+    plan.columnOrderRebuilds?.some(rebuild => rebuild.selected) && "physical column reconstruction",
+  ].filter(Boolean);
+  const [step] = plan.steps;
+  const change = plan.steps.length === 1
+    ? `${sentence(step.operation)} ${step.objectKind.replaceAll("_", " ")} · ${step.objectPath}`
+    : `${plan.steps.length} reviewed changes`;
+  return [
+    `Apply to ${plan.destination}?`,
+    change,
+    risks.length && `Includes ${risks.join(" and ")}.`,
+    "PostgreSQL will run the exact displayed SQL in one managed transaction.",
+  ].filter(Boolean).join("\n");
 }
 
 export function migrationStepRisk(step) {
@@ -52,21 +73,12 @@ export function migrationConflictsResolved(plan, resolutions) {
 }
 
 export function migrationCanApply({
-  plan,
-  execution,
-  busy,
-  allowDestructive,
-  confirmExternalChanges,
-  unreviewedConversions = false,
+  plan, execution, busy, allowDestructive, confirmExternalChanges, unreviewedConversions = false,
 }) {
   return Boolean(
-    plan
-      && plan.status === "reviewable"
-      && plan.applyCapable
-      && plan.steps.length
-      && !executionRecovery(execution)
-      && !busy
-      && !unreviewedConversions
+    plan?.status === "reviewable" && plan.applyCapable && plan.steps.length
+      && !plan.blockingDifferences?.length && !executionRecovery(execution)
+      && !busy && !unreviewedConversions
       && (!plan.destructive || allowDestructive)
       && (!plan.requiresExternalChangeAcknowledgement || confirmExternalChanges),
   );
@@ -463,13 +475,7 @@ function renderExecution(execution) {
 }
 
 export function createMigrationReviewController({
-  api,
-  elements,
-  getContext,
-  reloadWorkspace,
-  confirm,
-  notify,
-  notifyError,
+  api, elements, getContext, reloadWorkspace, confirm, notify, notifyError,
 }) {
   const state = {
     plan: null,
@@ -583,14 +589,7 @@ export function createMigrationReviewController({
           : state.execution.commitOutcome === "committed" ? "Syncing workspace…" : "Applying…";
       return;
     }
-    elements.apply.disabled = !migrationCanApply({
-      plan,
-      execution: state.execution,
-      busy,
-      allowDestructive: state.allowDestructive,
-      confirmExternalChanges: state.confirmExternalChanges,
-      unreviewedConversions: hasUnreviewedConversions(state.columnTypeConversions, state.conversionDrafts),
-    });
+    elements.apply.disabled = !canApply();
     elements.apply.textContent = "Apply migration";
   }
 
@@ -607,6 +606,7 @@ export function createMigrationReviewController({
       element("div", {}, [
         element("span", { className: "migration-overview-status" }, [badge(sentence(plan.status), plan.status === "reviewable" ? "success" : "warning")]),
         element("h3", { text: title }),
+        element("strong", { className: "migration-destination", text: plan.destination }),
         element("p", { text: `Compared design revision ${plan.designRevision} with baseline ${plan.baselineRevision} and the current PostgreSQL catalog.` }),
       ]),
       element("dl", {}, [
@@ -824,7 +824,7 @@ export function createMigrationReviewController({
           : [...state.rebuildTableIds],
       }, { signal: beginRequest() });
       if (!current(version, workspaceId)) return;
-      state.plan = plan;
+      state.plan = { ...plan, destination: migrationDestination(value) };
       state.columnTypeConversions = retainedConversionChoices(plan.columnTypeConversions, state.columnTypeConversions);
       state.conversionDrafts = retainedConversionDrafts(
         state.conversionSources, plan.columnTypeConversions, state.conversionDrafts,
@@ -902,17 +902,20 @@ export function createMigrationReviewController({
     }
   }
 
-  async function execute() {
-    const value = context();
-    const plan = state.plan;
-    if (!value || !migrationCanApply({
-      plan,
+  function canApply() {
+    return migrationCanApply({
+      plan: state.plan,
       execution: state.execution,
       busy: state.loading || state.submitting,
       allowDestructive: state.allowDestructive,
       confirmExternalChanges: state.confirmExternalChanges,
       unreviewedConversions: hasUnreviewedConversions(state.columnTypeConversions, state.conversionDrafts),
-    })) return;
+    });
+  }
+
+  async function execute(plan) {
+    const value = context();
+    if (!value || plan !== state.plan || plan.workspaceId !== value.workspace.id || !canApply()) return;
     invalidate();
     const version = state.version;
     const workspaceId = value.workspace.id;
@@ -937,19 +940,12 @@ export function createMigrationReviewController({
 
   function requestApply() {
     const plan = state.plan;
-    if (!plan) return;
-    const risks = [
-      plan.destructive ? "destructive changes" : null,
-      plan.requiresExternalChangeAcknowledgement ? "preserved external changes" : null,
-      plan.columnOrderRebuilds?.some(rebuild => rebuild.selected)
-        ? "physical column reconstruction"
-        : null,
-    ].filter(Boolean);
+    if (!canApply()) return;
     confirm({
       title: "Apply migration",
-      message: `Apply ${plan.steps.length} reviewed ${plan.steps.length === 1 ? "change" : "changes"} to PostgreSQL${risks.length ? `, including ${risks.join(" and ")}` : ""}? The server will run the exact displayed SQL in one managed transaction.`,
+      message: migrationConfirmation(plan),
       label: "Apply migration",
-      callback: execute,
+      callback: () => execute(plan),
     });
   }
 
