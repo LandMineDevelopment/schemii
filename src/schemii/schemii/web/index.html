@@ -136,8 +136,10 @@
             <div class="catalog-state" id="catalog-state" role="status" aria-live="polite"></div>
             <div class="conflict-banner" id="conflict-banner" role="alert" hidden>
               <span id="conflict-message"><strong>Layout conflict</strong> Local table positions are preserved and saving has stopped.</span>
-              <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Keep my positions</button>
-              <button class="ui-button compact" id="reload-conflict-button" type="button">Reload server layout</button>
+              <div class="ui-action-group wrap">
+                <button class="ui-button compact" id="apply-connection-layout-button" type="button" hidden>Keep my positions</button>
+                <button class="ui-button compact" id="reload-conflict-button" type="button">Reload server layout</button>
+              </div>
             </div>
             <div class="canvas-stage" id="canvas-stage">
               <svg class="relationship-lines" id="relationship-lines" aria-hidden="true"></svg>
@@ -156,13 +158,11 @@
               <button class="ui-icon-button" id="fit-button" type="button" data-ui-icon="fit" aria-label="Fit tables" disabled></button>
             </div>
           </footer>
-
           <section class="inspector-data-workspace" id="inspector-data-workspace" data-active-pane="rows" aria-label="Table rows and read-only SQL console" hidden>
             <section class="inspector-rows-pane">
               <header class="inspector-data-header" id="inspector-rows-header">
                 <button class="inspector-pane-heading" id="show-inspector-rows" type="button" aria-expanded="true">
-                  <small>Live snapshot</small>
-                  <strong id="inspector-rows-title">Table rows</strong>
+                  <small>Live snapshot</small> <strong id="inspector-rows-title">Table rows</strong>
                 </button>
                 <div class="inspector-data-actions" id="inspector-data-actions">
                   <button class="ui-icon-button compact" id="refresh-inspector-rows" type="button" data-ui-icon="refresh" aria-label="Refresh table rows"></button>

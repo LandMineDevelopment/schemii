@@ -105,9 +105,7 @@ function selectedInputKeys(output) {
 }
 
 function stepGrain(step) {
-  if (step.grouping?.length) {
-    return `One row per ${step.grouping.map(item => item.expression).join(" + ")}`;
-  }
+  if (step.grouping?.length) return `One row per ${step.grouping.map(item => item.expression).join(" + ")}`;
   if (step.outputs?.some(output => output.derivation === "aggregate")) return "One aggregate row";
   if (step.distinct) return "Distinct rows";
   if (!step.participants?.length) return "One constructed row";
@@ -435,18 +433,18 @@ function outputAccent(output, step) {
 
 function resultColumn(output, step, selected, onSelect) {
   const isFinal = step.kind === "final";
-  const tag = isFinal ? "button" : "article";
-  const card = element(tag, {
+  const direct = output.derivation === "direct" && output.name === output.expression;
+  const card = element(isFinal ? "button" : "article", {
     className: `query-step-output${outputAccent(output, step)}${selected ? " selected" : ""}`,
     type: isFinal ? "button" : null,
-    title: `${outputIdentity(output)} ← ${output.expression || "expression not reported"}`,
+    title: direct ? output.name : `${outputIdentity(output)} ← ${output.expression || "expression not reported"}`,
     attrs: isFinal ? { "aria-pressed": selected ? "true" : "false" } : {},
   });
   card.append(
     element("span", { text: String(output.ordinal).padStart(2, "0") }),
     element("div", {}, [
       element("strong", { text: outputIdentity(output) }),
-      coloredExpression(output.expression, step),
+      direct ? null : coloredExpression(output.expression, step),
     ]),
     element("small", { text: output.derivation }),
   );
@@ -615,13 +613,14 @@ function renderQueryStory(container, {
   if (!compact) story.append(sqlPanel(analysis, subject, selected));
   if (analysis.warnings.length) {
     const warnings = element("details", { className: "query-story-warnings" });
-    warnings.append(element("summary", { text: plural(analysis.warnings.length, "analysis note") }));
+    const prefix = analysis.status === "partial" ? "Partial analysis · " : "";
+    warnings.append(element("summary", { text: prefix + plural(analysis.warnings.length, "warning") }));
     const list = element("ul");
     for (const warning of analysis.warnings) {
       list.append(element("li", { text: warningCopy[warning] || WARNING_COPY[warning] || warning.replaceAll("_", " ") }));
     }
     warnings.append(list);
-    story.append(warnings);
+    heading.after(warnings);
   }
   container.append(story);
   if (focusedOutput) story.querySelector('.query-step-output[aria-pressed="true"]')?.focus({ preventScroll: true });

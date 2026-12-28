@@ -25,13 +25,10 @@ function metadataGrid(entries) {
 }
 
 function section(title, count, action = null) {
-  const wrapper = element("section", { className: "inspector-section" });
-  const heading = element("header", { className: "section-title" });
-  heading.append(element("h3", { text: title }));
-  if (action) heading.append(action);
-  else heading.append(element("span", { text: count }));
-  wrapper.append(heading);
-  return wrapper;
+  const label = element("h3", { text: title });
+  if (count !== null) label.append(" ", element("small", { text: count }));
+  const heading = element("header", { className: "section-title" }, [label, action]);
+  return element("section", { className: "inspector-section" }, heading);
 }
 
 function actionButton(label, onClick, { danger = false } = {}) {
@@ -58,6 +55,7 @@ function itemCard(title, kind, entries = [], definition = null, actions = [], de
     card.append(list);
   }
   if (definition) card.append(element("p", { text: definition }));
+  for (const button of actions) button.setAttribute("aria-label", `${button.textContent} ${title}`);
   if (actions.length) card.append(element("div", { className: "inspector-item-actions" }, actions));
   return card;
 }
@@ -135,7 +133,7 @@ export function renderInspector({
   const desired = catalog.source === "design";
 
   if (showTableDetails) {
-    const identity = section("Table identity", 0, onPreviewRows ? actionButton("Preview rows", onPreviewRows) : null);
+    const identity = section("Table identity", null, onPreviewRows ? actionButton("Preview rows", onPreviewRows) : null);
     identity.append(metadataGrid([
       ["Namespace", table.namespace],
       ["Kind", table.kind],
@@ -298,7 +296,7 @@ export function renderInspector({
     ["Unique", index.unique],
     ...(desired ? [] : [["Valid", index.valid]]),
     ["Predicate", index.predicate],
-  ], index.definition, desired && index.designId ? [
+  ], desired ? null : index.definition, desired && index.designId ? [
     ...(onEditIndex ? [actionButton("Edit", () => onEditIndex(index))] : []),
     ...(onDeleteIndex ? [actionButton("Delete", () => onDeleteIndex(index), { danger: true })] : []),
   ] : [], index.designId), "indexes", desired);

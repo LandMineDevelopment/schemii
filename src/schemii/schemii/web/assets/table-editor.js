@@ -1,4 +1,5 @@
-import { element, errorPanel, replace } from "#common/dom.js";
+import { element, replace } from "#common/dom.js";
+import { clearDraftErrorOnEdit, draftError } from "./draft-validation.js";
 import { updateDesignTable } from "./design.js";
 import { api } from "./api.js";
 import { columnTypeKey, createColumnTypeAnalysis, supportsIdentity } from "./column-type-analysis.js";
@@ -44,6 +45,7 @@ export function createTableEditor({
   const unsavedStatus = element("span", { text: "Unsaved changes · save to edit related objects." });
   let designColumnDraftSequence = 0;
   const typeAnalysisSessions = new Map();
+  const clearTableError = clearDraftErrorOnEdit(elements.designTableForm);
 
   function typeAnalysisSession(container) {
     const existing = typeAnalysisSessions.get(container);
@@ -90,9 +92,10 @@ export function createTableEditor({
   } = {}, {
     container = elements.designColumns,
     sorter = designTableColumnSorter,
-    onMutate = null,
+    onMutate = clearTableError,
   } = {}) {
     designColumnDraftSequence += 1;
+    const unnamed = `new column ${designColumnDraftSequence}`;
     const transitionId = id || `draft-column-${designColumnDraftSequence}`;
     const row = element("div", {
       className: "design-column-row",
@@ -115,7 +118,7 @@ export function createTableEditor({
     const typeSelector = createSearchableSelect({
       value: dataType,
       options: postgresTypeOptions({ customTypes: getContext().catalog?.types, currentValue: dataType }),
-      label: `PostgreSQL type for ${name || "column"}`,
+      label: `PostgreSQL type for ${name || unnamed}`,
       placeholder: "Search types",
       required: true,
       dataset: { designColumnType: "" },
@@ -253,7 +256,7 @@ export function createTableEditor({
     nullableInput.checked = nullable && !primary;
     const primaryInput = element("input", { type: "checkbox", dataset: { designColumnPrimary: "" } });
     primaryInput.checked = primary;
-    const behaviorSelect = element("select", { dataset: { designColumnBehavior: "" }, attrs: { "aria-label": `Value behavior for ${name || "column"}` } });
+    const behaviorSelect = element("select", { dataset: { designColumnBehavior: "" }, attrs: { "aria-label": `Value behavior for ${name || unnamed}` } });
     const behaviorOptions = [
       ["none", "Entered by the application"],
       ["default", "Default expression"],
@@ -308,17 +311,19 @@ export function createTableEditor({
     };
     primaryInput.addEventListener("change", syncBehavior);
     behaviorSelect.addEventListener("change", syncBehavior);
-    nameInput.addEventListener("input", () => {
-      typeSelector.setLabel(`PostgreSQL type for ${nameInput.value || "column"}`);
-      sorter.refreshLabel(row);
-    });
     const remove = createIconButton({
       icon: "delete",
-      label: `Remove ${name || "column"}`,
+      label: `Remove ${name || unnamed}`,
       tooltip: "Remove column",
       className: "compact danger design-column-remove",
     });
-    nameInput.addEventListener("input", () => remove.setAttribute("aria-label", `Remove ${nameInput.value || "column"}`));
+    nameInput.addEventListener("input", () => {
+      const label = nameInput.value.trim() || unnamed;
+      behaviorSelect.setAttribute("aria-label", `Value behavior for ${label}`);
+      typeSelector.setLabel(`PostgreSQL type for ${label}`);
+      remove.setAttribute("aria-label", `Remove ${label}`);
+      sorter.refreshLabel(row);
+    });
     remove.addEventListener("click", () => {
       if (container.childElementCount === 1) {
         notify("A designed table needs at least one column.");
@@ -345,9 +350,7 @@ export function createTableEditor({
         return;
       }
       requestDesignObjectDeletion(id, {
-        statusTarget: container === elements.inspectorDesignColumns
-          ? elements.inspectorTableStatus
-          : elements.designTableStatus,
+        statusTarget: container === elements.inspectorDesignColumns ? elements.inspectorTableStatus : elements.designTableStatus,
         onConfirmed: removeDraftRow,
       });
     });
@@ -547,12 +550,7 @@ export function createTableEditor({
 
   async function submitInspectorTable(event) {
     event.preventDefault();
-    if (
-      getContext().designSubmitting
-      || !dirty
-      || !getContext().editable
-      || !getContext().design
-    ) return;
+    if (getContext().designSubmitting || !dirty || !getContext().editable || !getContext().design) return;
     const tableId = editingId;
     let table;
     try {
@@ -563,7 +561,7 @@ export function createTableEditor({
         designColumnValues(elements.inspectorDesignColumns),
       );
     } catch (error) {
-      replace(elements.inspectorTableStatus, errorPanel(error));
+      replace(elements.inspectorTableStatus, draftError("table", error));
       return;
     }
 

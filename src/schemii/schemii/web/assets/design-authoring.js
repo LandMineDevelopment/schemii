@@ -1,4 +1,5 @@
-import { element, errorPanel, replace } from "#common/dom.js";
+import { element, replace } from "#common/dom.js";
+import { clearDraftErrorOnEdit, draftError } from "./draft-validation.js";
 import { installSortableList, reorderedValues } from "/assets/common/sortable.js";
 import { createIconButton } from "./ui.js";
 import {
@@ -41,6 +42,9 @@ export function createDesignAuthoring({
     designIndexAutoName: null,
   };
   const bindings = new AbortController();
+  for (const form of [elements.designKeyForm, elements.designCheckForm, elements.designIndexForm, elements.designRelationshipForm]) {
+    clearDraftErrorOnEdit(form, bindings.signal);
+  }
   const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: bindings.signal });
 
   function designTableById(tableId) {
@@ -389,7 +393,7 @@ export function createDesignAuthoring({
         columnIds: local.designKeyColumnIds,
       });
     } catch (error) {
-      replace(elements.designKeyStatus, errorPanel(error));
+      replace(elements.designKeyStatus, draftError("key", error));
       return;
     }
     if (!await flushLayoutBeforeTransition()) return;
@@ -498,7 +502,7 @@ export function createDesignAuthoring({
         expression: elements.designCheckExpression.value,
       });
     } catch (error) {
-      replace(elements.designCheckStatus, errorPanel(error));
+      replace(elements.designCheckStatus, draftError("constraint", error));
       return;
     }
     if (!await flushLayoutBeforeTransition()) return;
@@ -646,7 +650,7 @@ export function createDesignAuthoring({
         unique: elements.designIndexUnique.checked,
       });
     } catch (error) {
-      replace(elements.designIndexStatus, errorPanel(error));
+      replace(elements.designIndexStatus, draftError("index", error));
       return;
     }
     if (!await flushLayoutBeforeTransition()) return;
@@ -707,31 +711,25 @@ export function createDesignAuthoring({
     return value;
   }
 
-  function generatedRelationshipName() {
-    return relationshipNameForTables(
+  function updateGeneratedRelationshipName() {
+    const current = elements.designRelationshipName.value;
+    const generated = relationshipNameForTables(
       designTableById(elements.designRelationshipSource.value),
       designTableById(elements.designRelationshipTarget.value),
     );
-  }
-
-  function updateGeneratedRelationshipName() {
-    const current = elements.designRelationshipName.value;
-    const generated = generatedRelationshipName();
     if (!current || current === local.designRelationshipAutoName) elements.designRelationshipName.value = generated;
     local.designRelationshipAutoName = generated;
   }
 
   function targetKey() {
-    const target = designTableById(elements.designRelationshipTarget.value);
-    return target?.keys.find(key => key.id === elements.designRelationshipKey.value) || null;
+    return designKeyById(elements.designRelationshipTarget.value, elements.designRelationshipKey.value);
   }
 
   function renderRelationshipMappings(preferredSourceColumnIds = null) {
     const source = designTableById(elements.designRelationshipSource.value);
     const target = designTableById(elements.designRelationshipTarget.value);
     const key = targetKey();
-    const previous = preferredSourceColumnIds || [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")]
-      .map(select => select.value);
+    const previous = preferredSourceColumnIds || relationshipSourceColumns();
     replace(elements.designRelationshipMappings);
     if (!source || !target || !key) return;
     const targetColumns = new Map(target.columns.map(column => [column.id, column]));
@@ -763,12 +761,16 @@ export function createDesignAuthoring({
     renderRelationshipTypeAlignment();
   }
 
+  function relationshipSourceColumns() {
+    return [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")].map(select => select.value);
+  }
+
   function currentRelationshipMapping() {
     const key = targetKey();
     if (!key) return null;
     return {
       sourceTableId: elements.designRelationshipSource.value,
-      sourceColumnIds: [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")].map(select => select.value),
+      sourceColumnIds: relationshipSourceColumns(),
       targetTableId: elements.designRelationshipTarget.value,
       targetColumnIds: [...key.columnIds],
     };
@@ -961,11 +963,10 @@ export function createDesignAuthoring({
       }
       local.designRelationshipAnchor = draft;
       renderRelationshipMappings(draft.sourceColumnIds);
-      local.designRelationshipAnchor.sourceColumnIds = [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")]
-        .map(select => select.value);
+      local.designRelationshipAnchor.sourceColumnIds = relationshipSourceColumns();
     } catch (error) {
       elements.designRelationshipKey.value = anchor.targetKeyId;
-      replace(elements.designRelationshipStatus, errorPanel(error));
+      replace(elements.designRelationshipStatus, draftError("relationship", error));
     }
   }
 
@@ -981,10 +982,8 @@ export function createDesignAuthoring({
       onDelete: elements.designRelationshipOnDelete.value,
       deferrable: elements.designRelationshipDeferrable.checked,
       initiallyDeferred: elements.designRelationshipDeferred.checked,
-      tracksGeneratedName: Boolean(
-        local.designRelationshipAutoName
-        && elements.designRelationshipName.value === local.designRelationshipAutoName
-      ),
+      tracksGeneratedName: Boolean(local.designRelationshipAutoName
+        && elements.designRelationshipName.value === local.designRelationshipAutoName),
     };
     elements.designRelationshipDialog.close();
     startRelationshipAuthoring({ relationshipId, defaults });
@@ -994,7 +993,7 @@ export function createDesignAuthoring({
     return {
       name: elements.designRelationshipName.value,
       sourceTableId: elements.designRelationshipSource.value,
-      sourceColumnIds: [...elements.designRelationshipMappings.querySelectorAll("[data-relationship-source-column]")].map(select => select.value),
+      sourceColumnIds: relationshipSourceColumns(),
       targetTableId: elements.designRelationshipTarget.value,
       targetKeyId: elements.designRelationshipKey.value,
       onUpdate: elements.designRelationshipOnUpdate.value,
@@ -1017,7 +1016,7 @@ export function createDesignAuthoring({
         : createDesignRelationship(state.design.content, designRelationshipValues());
       aligned = alignRelationshipColumnTypes(state.design.content, relationship);
     } catch (error) {
-      replace(elements.designRelationshipStatus, errorPanel(error));
+      replace(elements.designRelationshipStatus, draftError("relationship", error));
       return;
     }
     if (!await flushLayoutBeforeTransition()) return;
