@@ -1,9 +1,17 @@
 const el = id => document.getElementById(id);
+const fromAdmin = location.hash === '#admin';
+if (fromAdmin) {
+  el('back').href = '/admin#ai';
+  el('back').textContent = '← Back to AI Connections';
+}
+
 let loginId = null;
 let timer;
 let version = 0;
 async function api(path, method = 'GET') {
-  const response = await fetch(`/api/v1/ai/prototype/${path}`, { method, cache: 'no-store' });
+  const response = await fetch(`/api/v1/ai/prototype/${path}`, {
+    method, cache: 'no-store', signal: AbortSignal.timeout(12_000),
+  });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error?.message || body.message || 'Request failed. Please try again.');
   return body;
@@ -14,21 +22,30 @@ function closePrompt() {
   el('device').hidden = true;
   el('cancel').hidden = true;
 }
+function status(message, state = 'busy') {
+  el('status').textContent = message;
+  el('status').classList.toggle('error', state === 'unknown');
+  el('retry').hidden = state !== 'unknown';
+  el('connect').hidden = state !== 'connected' && state !== 'disconnected';
+  el('connect').textContent = state === 'connected' ? 'Reconnect Codex' : 'Connect Codex';
+  el('disconnect').hidden = state !== 'connected';
+}
 function error(epoch, e) {
   if (epoch !== version) return;
   closePrompt();
-  el('status').textContent = e.message;
-  el('connect').disabled = false;
+  status(`Couldn’t confirm your Codex connection. ${e.message}`, 'unknown');
 }
 async function refresh(epoch) {
   if (epoch !== version) return;
+  status('Checking connection…');
   const { credentials } = await api('credentials');
   if (epoch !== version) return;
-  const connected = credentials.length > 0;
-  el('status').textContent = connected ? 'Connected. Credentials are encrypted on this server.' : 'No prototype account connected. Connect again if your credentials expired after inactivity.';
-  el('connect').textContent = connected ? 'Reconnect Codex' : 'Connect Codex';
-  el('connect').disabled = false;
-  el('disconnect').hidden = !connected;
+  // Other personal providers, including an OpenAI API key, use the same list.
+  const connected = credentials.some(item => item.provider_id === 'openai-codex'
+    && item.credential_id === 'codex-prototype' && item.connected);
+  if (connected) {
+    status('Personal Codex connected.' + (fromAdmin ? ' Return to AI Connections to share your sign-in.' : ''), 'connected');
+  } else status('No personal Codex account connected.', 'disconnected');
 }
 async function poll(epoch) {
   try {
@@ -40,7 +57,7 @@ async function poll(epoch) {
       el('code').textContent = state.userCode;
       el('authorize').href = state.verificationUrl;
       el('device').hidden = false;
-      el('status').textContent = 'Waiting for you to authorize at OpenAI…';
+      status('Waiting for you to authorize at OpenAI…');
     }
     timer = setTimeout(() => poll(epoch), 2000);
   } catch (e) { error(epoch, e); }
@@ -48,8 +65,7 @@ async function poll(epoch) {
 el('connect').onclick = async () => {
   const epoch = ++version;
   closePrompt();
-  el('connect').disabled = true;
-  el('status').textContent = 'Preparing a secure device sign-in…';
+  status('Preparing a secure device sign-in…');
   try {
     const result = await api('login', 'POST');
     if (epoch !== version) return;
@@ -62,16 +78,25 @@ el('cancel').onclick = async () => {
   const epoch = ++version;
   const id = loginId;
   closePrompt();
+  status('Cancelling sign-in…');
   try {
     if (id) await api(`logins/${encodeURIComponent(id)}`, 'DELETE');
     await refresh(epoch);
   } catch (e) { error(epoch, e); }
 };
 el('disconnect').onclick = async () => {
-  if (!confirm('Remove this prototype account from Schemii? Existing OpenCode chat is unaffected.')) return;
+  if (!confirm('Disconnect personal Codex for this Schemii account? Your assistants will lose this connection.')) return;
   const epoch = ++version;
   closePrompt();
+  status('Disconnecting Codex…');
   try { await api('credentials', 'DELETE'); await refresh(epoch); } catch (e) { error(epoch, e); }
 };
-const initial = version;
-refresh(initial).catch(e => error(initial, e));
+async function checkConnection(event) {
+  const epoch = ++version;
+  try { await refresh(epoch); } catch (e) { error(epoch, e); }
+  if (event && epoch === version && document.activeElement === document.body) {
+    (el('retry').hidden ? el('connect') : el('retry')).focus();
+  }
+}
+el('retry').onclick = checkConnection;
+void checkConnection();

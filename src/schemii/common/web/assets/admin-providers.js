@@ -234,10 +234,10 @@ function sharedCodexAdministration(shared, begin, write) {
     panel.append(
       el('p', {
         className: 'account-inline-status',
-        text: 'Sign in to Codex in your AI assistant first, then return here.',
+        text: 'Connect your personal Codex account first. Return here to share that sign-in with this installation.',
       }),
     );
-    credentialActions.append(link('Open Schemii assistant', '/'));
+    credentialActions.append(link('Set up personal Codex', '/ai-prototype#admin'));
   }
   if (shared.connected)
     credentialActions.append(
