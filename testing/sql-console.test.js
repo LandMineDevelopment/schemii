@@ -493,6 +493,9 @@ test("Run hands keyboard focus to Stop and back unless the user leaves, and the 
 });
 
 test("activity counts use the correct unit and distinguish exporting from fetching", () => {
+  const running = { sessionId: "write", completedStatements: 1 };
+  assert.deepEqual(consoleProgress({ transactionStatus: "intrans" }, running), ["1 statement completed", null]);
+  assert.deepEqual(consoleProgress({ completedStatementIndexes: [] }, running), ["0 statements completed", null]);
   assert.deepEqual(consoleProgress({ completedStatements: 1, fetchedRows: 1 }), ["1 statement completed", "1 row fetched"]);
   assert.deepEqual(consoleProgress({ completedStatementIndexes: [0], fetchedRows: 1, phase: "exporting" }), ["1 statement completed", "1 row exported"]);
   assert.deepEqual(consoleProgress({ completedStatements: 2, fetchedRows: 0 }), ["2 statements completed", "0 rows fetched"]);

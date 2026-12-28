@@ -350,7 +350,7 @@ export function createSqlConsole({
       activitySummary.textContent = formatConsoleActivitySummary(activity, currentExecution, elapsedTimer.value());
       const parts = [
         activity.statementIndex == null ? null : `Statement ${activity.statementIndex + 1}`,
-        ...consoleProgress(activity),
+        ...consoleProgress(activity, currentExecution),
         activity.transactionStatus ? `Transaction: ${activity.transactionStatus}` : null,
         activity.databaseState,
         activity.waitEvent ? `Waiting: ${activity.waitEventType || "database"} / ${activity.waitEvent}` : null,

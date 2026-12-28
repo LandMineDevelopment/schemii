@@ -68,8 +68,8 @@ export function createEditorGuide(root, draft, results, onPaneRequest) {
   };
 }
 
-export function consoleProgress(activity) {
-  const done = activity.completedStatementIndexes?.length ?? activity.completedStatements;
+export function consoleProgress(activity, execution) {
+  const done = activity.completedStatementIndexes?.length ?? activity.completedStatements ?? execution?.completedStatements;
   const rows = activity.fetchedRows;
   return [
     Number.isInteger(done) ? `${done} statement${done === 1 ? "" : "s"} completed` : null,
