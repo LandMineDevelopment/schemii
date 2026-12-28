@@ -41,8 +41,9 @@ test('same identity rejects overlap; owner-scoped cancel aborts actual SDK HTTP'
   const { started } = stalled({ mockFetch: t.mock, error: new Error('fake-private-failure') });
   const running = runTurn(service);
   await started;
-  await assert.rejects(runTurn(service, { turnId: 'other' }), { code: 'busy',
-    limit: { name: 'credential_overlap_guard', configured: 1, observed: 1 } });
+  const refused = await runTurn(service, { turnId: 'other' });
+  assert.equal(refused.code, 'busy');
+  assert.deepEqual(refused.limit, { name: 'credential_overlap_guard', configured: 1, observed: 1 });
   assert.throws(() => service.cancel({ owner: 'bob', turnId: 'turn1' }), { code: 'not_found' });
   service.cancel({ owner: 'alice', turnId: 'turn1' });
   const terminal = await running;

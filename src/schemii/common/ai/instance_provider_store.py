@@ -6,12 +6,17 @@ A missing connection pair identifies a detached Schemii workspace.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import secrets
 from threading import RLock
 from typing import Any, Callable
 
 from pydantic import TypeAdapter
+from schemii.common.ai.credential_lease import (
+    CredentialLease, available, memory_slot, postgres_slot,
+)
 from schemii.common.connections.models import ConnectionId, SCHEMII_CONNECTION_OWNER_ID, is_file_id
 from schemii.common.metadata.crypto import CredentialCipher, EncryptedCredential
 
@@ -129,6 +134,17 @@ class _Encryption:
         return envelope["credential"]
 
 
+    def lease(self, provider_id: str) -> CredentialLease:
+        return CredentialLease(self, _provider(provider_id))
+
+    def _open(self, lease, encrypted):
+        value = self._decrypt(lease.provider_id, encrypted)
+        return value if isinstance(value, dict) else {"type": "api_key", "key": value}
+
+    def _seal(self, lease, value):
+        return self._encrypt(lease.provider_id, value)
+
+
 class MemoryInstanceAiProviderStore(_Encryption):
     """Encrypted in-memory implementation for tests and memory deployments."""
 
@@ -148,7 +164,8 @@ class MemoryInstanceAiProviderStore(_Encryption):
     def status(self, provider_id: str = _PROVIDER) -> dict[str, bool | int]:
         with self._lock:
             row = self._rows[_provider(provider_id)]
-            return {"connected": row["encrypted"] is not None, "generation": row["generation"]}
+            return {"connected": row["encrypted"] is not None and available(row, datetime.now(timezone.utc)),
+                    "generation": row["generation"]}
 
     def generation(self, provider_id: str = _PROVIDER) -> int:
         with self._lock:
@@ -158,27 +175,18 @@ class MemoryInstanceAiProviderStore(_Encryption):
         encrypted = self._encrypt(provider_id, credential)
         with self._lock:
             row = self._rows[provider_id]
-            row["encrypted"] = encrypted
-            row["generation"] += 1
+            self._rows[provider_id] = {"encrypted": encrypted, "generation": row["generation"] + 1}
             return self.status(provider_id)
 
-    def save_credential(self, provider_id: str, credential: dict[str, Any],
-                        expected_generation: int) -> bool:
-        encrypted = self._encrypt(provider_id, credential)
-        if isinstance(expected_generation, bool) or not isinstance(expected_generation, int):
-            raise ValueError("Expected credential generation must be an integer")
-        with self._lock:
-            row = self._rows[provider_id]
-            if row["encrypted"] is None or row["generation"] != expected_generation:
-                return False
-            row["encrypted"] = encrypted
-            return True
+    def _install(self, cursor, provider, value):
+        if cursor is not None:
+            raise ValueError("Expected a memory credential source")
+        return self.set_credential(provider, value)
 
     def clear_credential(self, provider_id: str) -> dict[str, bool | int]:
         with self._lock:
             row = self._rows[_provider(provider_id)]
-            row["encrypted"] = None
-            row["generation"] += 1
+            self._rows[provider_id] = {"encrypted": None, "generation": row["generation"] + 1}
             return self.status(provider_id)
 
     def set_key(self, api_key: str) -> dict[str, bool | int]:
@@ -187,13 +195,10 @@ class MemoryInstanceAiProviderStore(_Encryption):
     def clear_key(self) -> dict[str, bool | int]:
         return self.clear_credential(_PROVIDER)
 
-    def credential(self, provider_id: str = _CODEX) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._rows[_provider(provider_id)]
-            if row["encrypted"] is None:
-                return None
-            return {"credential": self._decrypt(provider_id, row["encrypted"]),
-                    "generation": row["generation"]}
+    @contextmanager
+    def _slot(self, lease, *, read=False):
+        with self._lock, memory_slot(self._rows[lease.provider_id], datetime.now(timezone.utc), read) as slot:
+            yield slot
 
     def list_grants(self, provider_id: str = _PROVIDER) -> list[dict[str, Any]]:
         provider_id = _provider(provider_id)
@@ -303,22 +308,6 @@ class MemoryInstanceAiProviderStore(_Encryption):
             key = max(keys, key=lambda item: self._grants[item]["revision"]) if keys else None
             return self._grant_public(key, self._grants[key]) if key else None
 
-    def resolve(self, user_id: str, product: str, connection_owner_id: str | None = None,
-                connection_id: str | None = None, *, provider_id: str = _PROVIDER) -> dict[str, Any] | None:
-        scope = _grant(user_id, product, connection_owner_id, connection_id)
-        with self._lock:
-            row = self._rows[provider_id]
-            keys = self._direct_keys(_provider(provider_id), scope)
-            key = max(keys, key=lambda item: self._grants[item]["revision"]) if keys else None
-            value = self._grants[key] if key else None
-            if value is None or row["encrypted"] is None:
-                return None
-            result = {"credential": self._decrypt(provider_id, row["encrypted"]),
-                      "generation": row["generation"]}
-            if provider_id == _CODEX:
-                result.update(value)
-            return result
-
 
 class PostgresInstanceAiProviderStore(_Encryption):
     """Durable metadata-backed store using the instance metadata encryption key."""
@@ -329,7 +318,7 @@ class PostgresInstanceAiProviderStore(_Encryption):
 
     def status(self, provider_id: str = _PROVIDER) -> dict[str, bool | int]:
         with self._connection_factory() as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT generation, ciphertext IS NOT NULL AS connected "
+            cursor.execute("SELECT generation, ciphertext IS NOT NULL AND (NOT refresh_pending OR refresh_until > clock_timestamp()) AS connected "
                            "FROM metadata.ai_instance_provider_credentials WHERE provider_id = %s", (_provider(provider_id),))
             row = cursor.fetchone()
         return {"connected": bool(row["connected"]), "generation": row["generation"]} if row else {"connected": False, "generation": 0}
@@ -338,30 +327,20 @@ class PostgresInstanceAiProviderStore(_Encryption):
         return int(self.status(provider_id)["generation"])
 
     def set_credential(self, provider_id: str, credential: dict[str, Any]) -> dict[str, bool | int]:
-        encrypted = self._encrypt(provider_id, credential)
         with self._connection_factory() as connection, connection.cursor() as cursor:
-            cursor.execute("""UPDATE metadata.ai_instance_provider_credentials
-                SET ciphertext = %s, nonce = %s, key_version = %s,
-                    generation = generation + 1, updated_at = clock_timestamp()
-                WHERE provider_id = %s RETURNING generation""",
-                (encrypted.ciphertext, encrypted.nonce, encrypted.key_version, provider_id))
-            row = cursor.fetchone()
-            if row is None:
-                raise RuntimeError("Instance provider metadata is missing")
-        return {"connected": True, "generation": row["generation"]}
+            return self._install(cursor, provider_id, credential)
 
-    def save_credential(self, provider_id: str, credential: dict[str, Any],
-                        expected_generation: int) -> bool:
+    def _install(self, cursor, provider_id, credential):
         encrypted = self._encrypt(provider_id, credential)
-        if isinstance(expected_generation, bool) or not isinstance(expected_generation, int):
-            raise ValueError("Expected credential generation must be an integer")
-        with self._connection_factory() as connection, connection.cursor() as cursor:
-            cursor.execute("""UPDATE metadata.ai_instance_provider_credentials
-                SET ciphertext = %s, nonce = %s, key_version = %s, updated_at = clock_timestamp()
-                WHERE provider_id = %s AND generation = %s AND ciphertext IS NOT NULL""",
-                (encrypted.ciphertext, encrypted.nonce, encrypted.key_version,
-                 provider_id, expected_generation))
-            return cursor.rowcount > 0
+        cursor.execute("""UPDATE metadata.ai_instance_provider_credentials
+            SET ciphertext = %s, nonce = %s, key_version = %s,
+                generation = generation + 1, updated_at = clock_timestamp()
+            WHERE provider_id = %s RETURNING generation""",
+            (encrypted.ciphertext, encrypted.nonce, encrypted.key_version, provider_id))
+        row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError("Instance provider metadata is missing")
+        return {"connected": True, "generation": row["generation"]}
 
     def clear_credential(self, provider_id: str) -> dict[str, bool | int]:
         with self._connection_factory() as connection, connection.cursor() as cursor:
@@ -380,17 +359,11 @@ class PostgresInstanceAiProviderStore(_Encryption):
     def clear_key(self) -> dict[str, bool | int]:
         return self.clear_credential(_PROVIDER)
 
-    def credential(self, provider_id: str = _CODEX) -> dict[str, Any] | None:
+    @contextmanager
+    def _slot(self, lease, *, read=False):
         with self._connection_factory() as connection, connection.cursor() as cursor:
-            cursor.execute("""SELECT generation, ciphertext, nonce, key_version
-                FROM metadata.ai_instance_provider_credentials
-                WHERE provider_id = %s AND ciphertext IS NOT NULL""", (_provider(provider_id),))
-            row = cursor.fetchone()
-        if row is None:
-            return None
-        return {"credential": self._decrypt(provider_id, EncryptedCredential(
-                    bytes(row["ciphertext"]), bytes(row["nonce"]), row["key_version"])),
-                "generation": row["generation"]}
+            with postgres_slot(cursor, lease.provider_id, read) as slot:
+                yield slot
 
     def list_grants(self, provider_id: str = _PROVIDER) -> list[dict[str, Any]]:
         with self._connection_factory() as connection, connection.cursor() as cursor:
@@ -572,29 +545,3 @@ class PostgresInstanceAiProviderStore(_Encryption):
                 ORDER BY revision DESC LIMIT 1""", (_provider(provider_id), *grant))
             row = cursor.fetchone()
         return self._grant_public(row, provider_id) if row else None
-
-    def resolve(self, user_id: str, product: str, connection_owner_id: str | None = None,
-                connection_id: str | None = None, *, provider_id: str = _PROVIDER) -> dict[str, Any] | None:
-        grant = _grant(user_id, product, connection_owner_id, connection_id)
-        with self._connection_factory() as connection, connection.cursor() as cursor:
-            cursor.execute("""SELECT credential.generation, credential.ciphertext,
-                       credential.nonce, credential.key_version, access_grant.model_id,
-                       access_grant.reasoning_effort, access_grant.revision
-                FROM metadata.ai_instance_provider_credentials AS credential
-                JOIN metadata.ai_instance_provider_grants AS access_grant
-                  ON access_grant.provider_id = credential.provider_id
-                WHERE credential.provider_id = %s AND credential.ciphertext IS NOT NULL
-                  AND access_grant.user_id = %s AND access_grant.product = %s
-                  AND access_grant.connection_owner_id IS NOT DISTINCT FROM %s
-                  AND access_grant.connection_id IS NOT DISTINCT FROM %s
-                ORDER BY access_grant.revision DESC LIMIT 1""", (_provider(provider_id), *grant))
-            row = cursor.fetchone()
-        if row is None:
-            return None
-        credential = self._decrypt(provider_id, EncryptedCredential(
-            bytes(row["ciphertext"]), bytes(row["nonce"]), row["key_version"]))
-        result = {"credential": credential, "generation": row["generation"]}
-        if provider_id == _CODEX:
-            result.update(modelId=row["model_id"], reasoningEffort=row["reasoning_effort"],
-                          revision=row["revision"])
-        return result

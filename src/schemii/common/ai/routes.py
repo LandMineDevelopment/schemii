@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, SecretStr, Field, ConfigDict, model_validator, field_validator
 from typing import Literal
 
+from schemii.common.ai.credential_lease import CredentialBusy, CredentialChanged
 from schemii.common.api.errors import ApiProblem
 from schemii.common.auth.routes import admin
 from schemii.common.auth.service import PROVISIONER_ROLE_ID
@@ -108,8 +109,8 @@ def save_credential(provider_id: str, body: ApiCredentialCreate, request: Reques
     # First saves and replacements compete on the same observed generation.
     # Only the successful encrypted write can advance it.
     record = store.begin_login(owner, provider_id, provider_id, reuse_generation=True)
-    if not store.save(owner, provider_id, provider_id, {"type": "api_key", "key": body.apiKey.get_secret_value()},
-                      record["generation"], advance_generation=True):
+    if not store.install(owner, provider_id, provider_id, {"type": "api_key", "key": body.apiKey.get_secret_value()},
+                      record["generation"]):
         raise ApiProblem(409, "ai_credential_changed", "The credential changed while saving. Try again.")
     if record["connected"]:
         runtime.invalidate_credential(owner, provider_id, record["generation"])
@@ -339,10 +340,14 @@ def admin_shared_codex(request: Request, actor: str = Depends(admin)):
 
 @shared_codex_router.put("/credential")
 def admin_save_shared_codex(request: Request, actor: str = Depends(admin)):
-    source = request.app.state.services.metadata.ai_credentials.get(actor, "codex-prototype")
-    if source is None or source["provider_id"] != "openai-codex" or source["credential"].get("type") != "oauth":
-        raise ApiProblem(409, "ai_codex_source_missing", "Connect your personal ChatGPT Codex sign-in, then add it to this installation.")
-    result = _instance_store(request).set_credential("openai-codex", source["credential"])
+    store = request.app.state.services.metadata.ai_credentials
+    try:
+        with store.lease(actor, "codex-prototype", "openai-codex") as personal:
+            result = personal.share(_instance_store(request))
+    except CredentialBusy:
+        raise ApiProblem(409, "ai_codex_busy", "Wait for your current Codex request to finish.") from None
+    except CredentialChanged:
+        raise ApiProblem(409, "ai_codex_source_missing", "Connect your personal ChatGPT Codex sign-in, then add it to this installation.") from None
     request.app.state.auth.audit(actor, "ai.shared_codex.connect", "instance")
     return result
 

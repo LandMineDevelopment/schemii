@@ -49,7 +49,7 @@ def profile_rows(rows):
 
 def memory_profiles(repository, store, actor, product, keys):
     """Match profile_query under the caller's profile and account locks."""
-    managed = {}
+    managed: dict[str, list[dict]] = {}
     if store:
         if f"{product}:access" not in store.memory_capabilities(actor):
             return []
@@ -57,7 +57,7 @@ def memory_profiles(repository, store, actor, product, keys):
             key = grant["connection_id"]
             if key in keys and (not is_file_id(key) or grant.get("allow_ai") is True):
                 managed.setdefault(key, []).append(grant)
-    selected = []
+    selected: list[tuple[object, list[dict]]] = []
     for key in keys:
         try:
             selected.append((repository.get(actor, key), []))
@@ -130,7 +130,8 @@ _GRANTS = """
     )
     SELECT g.* FROM eligible g
     JOIN metadata.ai_instance_provider_credentials p ON p.provider_id = g.provider_id
-    WHERE p.ciphertext IS NOT NULL AND g.provider_id = ANY(%(providers)s)
+    WHERE p.ciphertext IS NOT NULL AND (NOT p.refresh_pending OR p.refresh_until > clock_timestamp())
+      AND g.provider_id = ANY(%(providers)s)
       AND (%(generation)s::bigint IS NULL OR p.generation = %(generation)s)
       AND (NOT %(scoped)s OR (
           g.product = %(product)s AND g.connection_owner_id IS NOT DISTINCT FROM %(source_owner)s
@@ -222,7 +223,8 @@ def read_instance_grants(store, auth, owner, providers, scope=None, *, generatio
         with store._connection_factory() as connection, connection.cursor() as cursor:
             cursor.execute(_GRANTS, params)
             rows = cursor.fetchall()
-        direct, inherited = [], []
+        direct: list[tuple[tuple, int]] = []
+        inherited: list[tuple[tuple, int]] = []
         for row in rows:
             role_id = row["role_id"]
             key = (
@@ -240,7 +242,7 @@ def read_instance_grants(store, auth, owner, providers, scope=None, *, generatio
             store, auth, owner, providers, scope, generation
         )
 
-    result = {}
+    result: dict[str, list[dict]] = {}
     for key, revision in direct:
         grant = _public_grant(
             key[1:5],
