@@ -1430,13 +1430,10 @@ class ConsoleService:
     def _check_delivery(self, record, claim=None):
         try:
             checkpoint()
+            if self._controls:
+                self._controls.checkpoint(record.execution.id, record.generation, claim=claim)
         except ConsoleCancelledError as error:
             raise ConsoleServiceError(410, "console_result_gone", "Delivery stopped.") from error
-        if self._controls:
-            try:
-                self._controls.checkpoint(record.execution.id, record.generation, claim=claim)
-            except ConsoleCancelledError as error:
-                raise ConsoleServiceError(410, "console_result_gone", "Delivery stopped.") from error
 
     def close_owned_result(self, owner_id, execution_id, result_id):
         workspace = (self._controls.status(owner_id, execution_id)[0] if self._controls
