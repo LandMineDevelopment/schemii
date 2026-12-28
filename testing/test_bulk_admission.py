@@ -301,12 +301,14 @@ def provider_evidence(state, factory, workspaces):
             batches=[{"sql": "INSERT INTO notes(id, title) VALUES (21,'once')"}],
         )
     )
-    with closing(BulkJobService(jobs, console, access)) as service:
+    config = dict(registry=state.connections.backends, serving=state.metadata.serving)
+    with closing(BulkJobService(jobs, console, access, **config)) as service:
+        service.start()
         submitted = service.submit(owner, work.id, body)
         assert jobs.done.wait(timeout=5)
     args = owner, work.id, submitted["id"]
     with closing(
-        BulkJobService(JobRepository(factory, workspaces), console, access)
+        BulkJobService(JobRepository(factory, workspaces), console, access, **config)
     ) as fresh:
         saved = fresh.get(*args)
         assert saved["status"] == "reconciliation_required" and not saved["canResume"]

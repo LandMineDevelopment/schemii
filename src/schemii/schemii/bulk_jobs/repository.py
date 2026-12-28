@@ -9,6 +9,7 @@ from datetime import datetime
 from schemii.common.api.errors import ApiProblem
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
+from .claims import changed, coordinates
 from .evidence import archive_record
 from .submissions import Submission, SubmissionStore, fingerprint
 
@@ -26,17 +27,19 @@ class JobRepository:
         self.archives = {}
 
     @contextmanager
-    def _cursor(self):
-        with self.factory() as connection, connection.cursor() as cursor:
+    def _cursor(self, factory=None):
+        with (factory or self.factory)() as connection, connection.cursor() as cursor:
             if connection.autocommit:
                 raise RuntimeError("Bulk job storage requires a transaction")
             yield cursor
 
     @contextmanager
-    def _write(self, owner, workspace):
+    def _write(self, owner, workspace, claim=None):
         """Order workspace, owner, job. Never acquire a target under these locks."""
         if self.factory:
-            with self._cursor() as cursor:
+            with self._cursor(claim.control if claim else None) as cursor:
+                if claim:
+                    claim.guard(cursor)
                 cursor.execute(
                     """SELECT revision FROM schemii.workspaces
                        WHERE owner_id=%s AND id=%s FOR SHARE""",
@@ -250,7 +253,7 @@ class JobRepository:
                 raise ApiProblem(
                     409,
                     "bulk_job_capacity",
-                    "Bulk workers are busy. Wait for one to finish.",
+                    "No bulk worker is enabled on this server.",
                 )
             value = review(saved)
             self._room(cursor, owner, saved is None)
@@ -285,15 +288,51 @@ class JobRepository:
                 return {"status": "deleted"}
             return {"status": "accepted", "jobId": job_id}
 
-    def change(self, owner, workspace, identifier, update, revision=None):
-        with self._write(owner, workspace) as (cursor, _):
+    def save(self, cursor, value):
+        if cursor is None:
+            self.memory[value["id"]] = copy.deepcopy(value)
+        else:
+            cursor.execute(
+                """UPDATE schemii.bulk_jobs SET document=%s::jsonb,updated_at=clock_timestamp()
+                   WHERE id=%s""",
+                (json.dumps(value), value["id"]),
+            )
+
+    def change(
+        self,
+        owner,
+        workspace,
+        identifier,
+        update,
+        revision=None,
+        *,
+        claim=None,
+        renew=False,
+    ):
+        with self._write(owner, workspace, claim) as (cursor, _):
             value = self._read(cursor, owner, workspace, identifier, lock=True)
             self._validate(value, revision)
-            original = archive_record(value) if value["status"] == "reconciliation_required" else None
+            if claim:
+                if (
+                    claim.key != (owner, workspace, identifier)
+                    or value.get("attempt") != claim.attempt.hex
+                    or value["status"] not in ("running", "cancelling")
+                ):
+                    raise changed()
+                previous = coordinates(value)
+            original = (
+                archive_record(value)
+                if value["status"] == "reconciliation_required"
+                else None
+            )
             update(value)
             if value["status"] == "archived":
                 if original is None:
-                    raise ApiProblem(409, "bulk_archive_unavailable", "Only unresolved jobs can be archived.")
+                    raise ApiProblem(
+                        409,
+                        "bulk_archive_unavailable",
+                        "Only unresolved jobs can be archived.",
+                    )
                 if cursor is None:
                     self.archives[identifier] = original
                 else:
@@ -304,14 +343,9 @@ class JobRepository:
                     )
             if value["status"] == "queued":
                 raise RuntimeError("Only a reviewed submission can queue a bulk job")
-            if cursor is None:
-                self.memory[identifier] = copy.deepcopy(value)
-            else:
-                cursor.execute(
-                    """UPDATE schemii.bulk_jobs SET document=%s::jsonb,updated_at=clock_timestamp()
-                       WHERE id=%s""",
-                    (json.dumps(value), identifier),
-                )
+            self.save(cursor, value)
+            if claim:
+                claim.transition(cursor, previous, value, renew)
             return value
 
     def delete(self, owner, workspace, identifier, revision):
@@ -336,8 +370,14 @@ class JobRepository:
         if self.factory:
             with serving.transaction() as connection, connection.cursor() as cursor:
                 cursor.execute(
-                    """SELECT id,document FROM schemii.bulk_jobs
-                       WHERE state IN ('running','queued','cancelling') FOR UPDATE"""
+                    "DELETE FROM schemii.bulk_claims WHERE generation IS NULL"
+                )
+                cursor.execute(
+                    """SELECT id,document FROM schemii.bulk_jobs j
+                       WHERE (state IN ('running','cancelling')
+                         OR (state='queued' AND (enqueued_at IS NULL OR NOT document ? 'review')))
+                       AND NOT EXISTS (SELECT 1 FROM schemii.bulk_claims c WHERE c.job_id=j.id)
+                       FOR UPDATE"""
                 )
                 for row in cursor.fetchall():
                     value = row["document"]

@@ -342,21 +342,28 @@ class PermitLedger:
         if ticket.owner != self.ref:
             raise MembershipLost("Permit owner changed")
         with self._transaction(existing=True) as cursor:
-            if confirmed is True:
-                cursor.execute(
-                    "DELETE FROM metadata.permit_grants g WHERE "
-                    + _MATCH
-                    + " AND NOT blocked",
-                    ticket.key(),
-                )
-            else:
-                cursor.execute(
-                    "UPDATE metadata.permit_grants g SET blocked=true WHERE "
-                    + _MATCH
-                    + " AND NOT blocked",
-                    ticket.key(),
-                )
-            return cursor.rowcount == 1
+            return self.finish_in(cursor, ticket, confirmed=confirmed)
+
+    def finish_in(self, cursor: Any, ticket: Ticket, *, confirmed: bool) -> bool:
+        """Close the exact permit atomically with a durable result publication."""
+        if ticket.owner != self.ref:
+            raise MembershipLost("Permit owner changed")
+        self.owner.guard(cursor, role=self.role, existing=True)
+        if confirmed is True:
+            cursor.execute(
+                "DELETE FROM metadata.permit_grants g WHERE "
+                + _MATCH
+                + " AND NOT blocked",
+                ticket.key(),
+            )
+        else:
+            cursor.execute(
+                "UPDATE metadata.permit_grants g SET blocked=true WHERE "
+                + _MATCH
+                + " AND NOT blocked",
+                ticket.key(),
+            )
+        return cursor.rowcount == 1
 
     def stranded(
         self, lane: str, *, after: UUID | None = None, limit: int = 64

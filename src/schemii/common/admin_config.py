@@ -104,8 +104,10 @@ class ConsolePolicy:
     transaction_idle_seconds: int = 5 * 60
     transaction_maximum_seconds: int = 30 * 60
     maximum_saved_queries_per_workspace: int = 100
+    bulk_workers: int = 2
 
     def __post_init__(self) -> None:
+        _integer("console.bulk_workers", self.bulk_workers, 0, 1000)
         _integer("console.maximum_statements_per_run", self.maximum_statements_per_run, 1, 500)
         _integer("console.transaction_idle_seconds", self.transaction_idle_seconds, 5, 86_400)
         _integer("console.transaction_maximum_seconds", self.transaction_maximum_seconds, 5, 604_800)

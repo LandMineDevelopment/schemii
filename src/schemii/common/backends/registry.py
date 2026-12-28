@@ -24,7 +24,7 @@ from schemii.common.connections.models import (
 
 from . import BackendUnavailableError, TargetIdentity, TargetOperation, TargetResource
 from .adapter import AnalysisDialect, ConsoleDialect, DatabaseAdapter, Dialect
-from .placement import Locality, PlacementPolicy, ResourceOffer
+from .placement import Locality, PlacementPolicy, ResourceOffer, SessionTrait
 
 if TYPE_CHECKING:
     from schemii.common.admin_config import AdminConfig
@@ -325,8 +325,11 @@ class BackendRegistry:
         key = (backend, profile_type, profile_version)
         return type(backend) is str and _version(profile_version) and key in self._profiles
 
+    def bulk_providers(self) -> list[str]:
+        return sorted({p.backend for p in self._profiles.values() if not self._closed and p.open
+                       and TargetOperation.BULK_IMPORT in p.operations and SessionTrait.SQL_BATCH in p.placement.traits})
+
     def immutable(self) -> tuple[Registration, ...]:
-        """Saved descriptors, including an unmounted caller's providers."""
         if self._closed:
             raise BackendUnavailableError()
         return tuple(item for item in self._profiles.values() if item.mode == "read_only")
