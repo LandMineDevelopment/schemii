@@ -259,7 +259,6 @@ def check_exclusion(config, refusal):
 
 def check_edit(api, origin, writable, case):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
-        user.portal = admin.portal
         with case("edit"):
             actor, first = setup(api, admin, user, writable, root, author)
             editor = Editor(api, user, actor, first)
