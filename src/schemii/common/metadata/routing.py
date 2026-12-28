@@ -48,16 +48,17 @@ class Dispatch:
 
 
 class Routes:
-    """Use the reserved metadata control factory, independently of target work."""
+    """Keep control routing independent of ordinary target work."""
 
     def __init__(self, membership: Membership, local: Owner):
         self.membership, self.local = membership, local
 
     @contextmanager
-    def transaction(self) -> Iterator[Any]:
-        """Bounded control checkout. Guard membership before any mutation."""
+    def transaction(self, *, delivery: bool = False) -> Iterator[Any]:
+        """Repeated data checks must leave room for Stop and control polling."""
+        factory = self.membership.ordinary if delivery else self.membership.connections
         try:
-            with self.membership.connections() as db, db.cursor() as cursor:
+            with factory() as db, db.cursor() as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '200ms'")
                 cursor.execute("SET LOCAL statement_timeout = '1s'")
                 yield cursor

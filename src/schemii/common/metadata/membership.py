@@ -84,9 +84,17 @@ class Membership:
     """Short transactions only. Expiry withdraws authority, never proves termination."""
 
     def __init__(
-        self, connections: MetadataConnectionFactory, contract: ClusterContract
+        self,
+        connections: MetadataConnectionFactory,
+        contract: ClusterContract,
+        *,
+        lifecycle: MetadataConnectionFactory | None = None,
+        ordinary: MetadataConnectionFactory | None = None,
     ):
         self.connections = connections
+        self.ordinary = ordinary or connections
+        # A full request-control pool must not prevent its own owner draining.
+        self._lifecycle = lifecycle or connections
         self.contract = contract
 
     def _gate(self, cursor: Any) -> None:
@@ -114,7 +122,7 @@ class Membership:
     def join(self, identity: MemberIdentity) -> MemberRef:
         c = self.contract
         ref = MemberRef(c.deployment_id, c.epoch, identity.route_id, uuid4())
-        with self.connections() as db, db.cursor() as cursor:
+        with self._lifecycle() as db, db.cursor() as cursor:
             cursor.execute(
                 "SELECT pg_try_advisory_xact_lock_shared(%s) AS admitted",
                 (SERVING_LOCK,),
@@ -161,7 +169,7 @@ class Membership:
         self, ref: MemberRef, states: tuple[str, ...], target: str | None
     ) -> None:
         self._check_ref(ref)
-        with self.connections() as db, db.cursor() as cursor:
+        with self._lifecycle() as db, db.cursor() as cursor:
             self._gate(cursor)
             # Check database time *after* we hold the row. A waiter must not
             # revive a lease that expired while another transaction held it.

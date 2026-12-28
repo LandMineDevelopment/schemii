@@ -11,7 +11,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from schemii.common.api.errors import not_serving_response
 from schemii.common.api.routes import ReadinessResponse
-from schemii.common.metadata.serving import ApplicationConnections
+from schemii.common.metadata.serving import ApplicationConnections, ServingOwner
 from schemii.common.tasks import join
 from schemii.maintenance import maintain
 
@@ -61,8 +61,8 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
     state = application.state
     services = state.services
     cleanup = AsyncExitStack()
-    cleanup.callback(services.console.close)
     for close in (
+        services.console.close,
         state.raw_console.close,
         state.snapshot_reads.close,
     ):
@@ -77,9 +77,14 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
             state.schemer_ai.store.prune(True)
 
         metadata = services.metadata
-        if metadata.durable:
+        if metadata.member is not None:
+            if not metadata.member.accepting or state.owner_ingress is None:
+                raise RuntimeError("No admitted application route")
+        elif metadata.durable:
             factory = metadata.connection_factory
-            if not isinstance(factory, ApplicationConnections):
+            if not isinstance(factory, ApplicationConnections) or not isinstance(
+                metadata.serving, ServingOwner
+            ):
                 raise RuntimeError(
                     "Startup recovery requires an owned metadata session"
                 )
@@ -102,6 +107,11 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
         state.migration_worker.stop_claiming()
         state.bulk_jobs.stop_admission()
         cleanup.push_async_callback(asyncio.to_thread, state.bulk_jobs.close)
+        # First withdraw routing and new claims. Remaining callbacks still own
+        # their leases, permits and open metadata until all native work joins.
+        member = services.metadata.member
+        if member and member.accepting:
+            cleanup.push_async_callback(member.drain)
         # Cancelling a thread await does not stop its native work. Retain
         # ownership through the entire drain, including repeated cancellation.
         await join(asyncio.create_task(cleanup.aclose(), name="schemii-shutdown"))

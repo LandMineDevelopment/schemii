@@ -14,6 +14,7 @@ from schemii.common.ai.conversations import Conversations
 from schemii.common.ai.credential_lifecycle import router as activity_router
 from schemii.common.ai.model_catalog import ZenModelCatalog
 from schemii.common.ai.pi import PiRuntime
+from schemii.common.ai.pi_pool import RuntimePool
 from schemii.common.ai.prototype import PiClient
 from schemii.common.ai.pi_bindings import PiBindings
 from schemii.common.ai.prototype import router as pi_router
@@ -39,6 +40,7 @@ from schemii.common.auth.service import AuthService
 from schemii.common.connections.routes import router as connections_router
 from schemii.common.developer_inspection import install_developer_inspection
 from schemii.common.frontend import COMMON_IMPORT_MAP, install_common_frontend
+from schemii.common.metadata.serving import ServingOwner
 from schemii.common.metadata.migrations import (
     MIGRATION_PACKAGE as COMMON_METADATA_MIGRATION_PACKAGE,
 )
@@ -46,6 +48,7 @@ from schemii.common.query_executions.control_http import QueryControlMiddleware,
 from schemii.common.query_executions.routes import router as query_executions_router
 from schemii.common.tasks import join
 from schemii.lifespan import ServingMiddleware, running
+from schemii.rehearsal import Rehearsal
 from schemii.schemer import ai_tools as schemer_ai_tools
 from schemii.schemer.admission import (
     ReportAdmission,
@@ -220,8 +223,8 @@ def _bind(
         permits=active_services.connections.permits
     )
     application.state.services = active_services
-    pool = getattr(active_services, "pi_pool", None)
-    if getattr(active_services.metadata, "member", None) is not None:
+    if active_services.metadata.member is not None:
+        pool = active_services.pi_pool
         repository = active_services.ai_repository
         if pool is None or repository is None:
             raise RuntimeError("A fleet member requires durable AI bindings")
@@ -246,7 +249,9 @@ def _bind(
         ),
         active_services.console,
         schemii_connections,
-        registry=active_services.backends, serving=active_services.metadata.serving,
+        registry=active_services.backends,
+        serving=None if active_services.metadata.member else active_services.metadata.serving,
+        ledger=active_services.metadata.permits("bulk"),
         workers=active_services.admin_config.console.bulk_workers,
     )
     register_workspace_guard = getattr(
@@ -323,7 +328,7 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         runtime = runtime_config or RuntimeConfig.from_env()
         admin = services.admin_config if services else AdminConfig.from_env()
-        metadata = services.metadata if services else build_metadata(admin)
+        fleet = Rehearsal.load(runtime)
         migrations = (
             COMMON_METADATA_MIGRATION_PACKAGE,
             SCHEMII_METADATA_MIGRATION_PACKAGE,
@@ -331,13 +336,26 @@ def create_app(
             SCHEMER_METADATA_MIGRATION_PACKAGE,
         )
         async with AsyncExitStack() as resources:
-            await resources.enter_async_context(metadata.serving.admit(migrations))
+            if fleet:
+                if services is not None or developer_inspection:
+                    raise RuntimeError("The isolated fleet requires its own durable services")
+                metadata = await resources.enter_async_context(fleet.admit(admin, migrations))
+            else:
+                metadata = services.metadata if services else build_metadata(admin)
+                if not isinstance(metadata.serving, ServingOwner):
+                    raise RuntimeError("No fleet admission")
+                await resources.enter_async_context(metadata.serving.admit(migrations))
+
+            async def close_services(active: ApplicationServices) -> None:
+                await join(asyncio.create_task(asyncio.to_thread(active.close)))
 
             def open_services() -> ApplicationServices:
                 active = services or create_services(
                     runtime, admin, metadata=metadata, serving=True
                 )
-                resources.push_async_callback(asyncio.to_thread, active.close)
+                resources.push_async_callback(close_services, active)
+                if fleet:
+                    return replace(active, pi_pool=RuntimePool.from_env(private_rehearsal=True))
                 return active
 
             # Mount verification can block. Finish registering cleanup even
@@ -351,6 +369,8 @@ def create_app(
             )
             if inspect:
                 await asyncio.to_thread(install_developer_inspection, application)
+            if fleet:
+                await resources.enter_async_context(fleet.publish(application))
             async with running(application):
                 yield
 

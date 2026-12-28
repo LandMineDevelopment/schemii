@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from schemii.common.admin_config import AdminConfig
+from schemii.common.ai.pi_pool import RuntimePool
 from schemii.common.api.runtime import RuntimeConfig
 from schemii.common.backends.registry import BackendRegistry
 from schemii.common.connections.policy import (
@@ -13,6 +14,8 @@ from schemii.common.connections.policy import (
 )
 from schemii.common.connections.service import ConnectionService
 from schemii.common.metadata import MetadataRepositories, create_metadata_repositories
+from schemii.common.metadata.capacity import ClusterMetadata
+from schemii.common.metadata.member_lease import MemberLease
 from schemii.schemer.dashboard_store import (
     InMemoryDashboardRepository,
     PostgresDashboardRepository,
@@ -64,6 +67,7 @@ class ApplicationServices:
     models: ModelRepository | None = None
     model_catalogs: ModelCatalogs | None = None
     dashboards: InMemoryDashboardRepository | PostgresDashboardRepository | None = None
+    pi_pool: RuntimePool | None = None
 
     def close(self) -> None:
         try:
@@ -147,7 +151,7 @@ def _assemble(
     migration_repository = (
         PostgresMigrationRepository(
             metadata.connection_factory,
-            member=getattr(metadata, "member", None),
+            member=metadata.member,
             lease_ttl=execution_lease_ttl,
             history_action_limit=history_limit,
         )
@@ -162,6 +166,7 @@ def _assemble(
         (workspaces, models),
         backends=backends,
         target_policy=target_policy,
+        permits=metadata.permits(),
     )
     schemii_connections = connections.for_product("schemii")
     migrations = MigrationService(
@@ -174,7 +179,11 @@ def _assemble(
         limit_events=metadata.limit_events,
     )
     console_repository = (
-        PostgresConsoleRepository(metadata.connection_factory)
+        PostgresConsoleRepository(
+            metadata.connection_factory,
+            owner=metadata.member,
+            control_factory=metadata.lanes.control if metadata.lanes else None,
+        )
         if metadata.connection_factory is not None
         else InMemoryConsoleRepository()
     )
@@ -238,8 +247,15 @@ def _assemble(
     )
 
 
-def build_metadata(selected_admin: AdminConfig) -> MetadataRepositories:
+def build_metadata(
+    selected_admin: AdminConfig,
+    *,
+    member: MemberLease | None = None,
+    lanes: ClusterMetadata | None = None,
+) -> MetadataRepositories:
     return create_metadata_repositories(
+        member=member,
+        lanes=lanes,
         maximum_connections_per_owner=(
             selected_admin.resources.maximum_connections_per_user
         ),

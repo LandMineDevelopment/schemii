@@ -18,10 +18,12 @@ from schemii.common.connections.policy import (
     MetadataControlPlaneTargetPolicy,
 )
 
-from .capacity import control_factory
+from .capacity import ClusterMetadata, control_factory
 from .config import MetadataConfig
 from .crypto import CredentialCipher
 from .database import MetadataReadinessProbe
+from .member_lease import MemberLease
+from .permits import PermitLedger
 from .serving import ApplicationConnections, ServingOwner
 from .limit_events import (
     InMemoryLimitEventRecorder,
@@ -31,8 +33,8 @@ from .limit_events import (
 from .secrets import read_encryption_key
 
 
-def _memory_readiness_probe() -> None:
-    """In-memory repositories have no external dependency to probe."""
+def _no_runtime_work() -> None:
+    """No probe or shutdown work is owned by this repository."""
 
 
 def _memory_ai_credentials() -> MemoryAiCredentialStore:
@@ -55,11 +57,12 @@ class MetadataRepositories:
         repr=False,
         compare=False,
     )
-    serving: ServingOwner = field(default_factory=ServingOwner, repr=False, compare=False)
+    serving: ServingOwner | MemberLease = field(default_factory=ServingOwner, repr=False, compare=False)
+    lanes: ClusterMetadata | None = field(default=None, repr=False, compare=False)
     storage: str = "memory"
     durable: bool = False
     readiness_probe: Callable[[], None] = field(
-        default=_memory_readiness_probe,
+        default=_no_runtime_work,
         repr=False,
         compare=False,
     )
@@ -84,10 +87,22 @@ class MetadataRepositories:
         compare=False,
     )
     close_runtime: Callable[[], None] = field(
-        default=_memory_readiness_probe,
+        default=_no_runtime_work,
         repr=False,
         compare=False,
     )
+
+    @property
+    def member(self) -> MemberLease | None:
+        return self.serving if isinstance(self.serving, MemberLease) else None
+
+    def permits(self, role: str = "api") -> PermitLedger | None:
+        member = self.member
+        if member is None:
+            return None
+        if self.lanes is None or role not in member.identity.roles:
+            raise RuntimeError("Expected an admitted resource owner")
+        return PermitLedger(member, self.lanes.ordinary, self.lanes.control, role=role)
 
     def check_readiness(self) -> None:
         self.readiness_probe()
@@ -99,6 +114,8 @@ class MetadataRepositories:
 def create_metadata_repositories(
     env: Mapping[str, str] | None = None,
     *,
+    member: MemberLease | None = None,
+    lanes: ClusterMetadata | None = None,
     maximum_connections_per_owner: int = 100,
     limit_event_retention_days: int = 30,
     maximum_limit_events: int = 100_000,
@@ -108,6 +125,13 @@ def create_metadata_repositories(
     """Construct repositories without migrating or claiming a serving role."""
 
     config = MetadataConfig.from_env(env)
+    if (member is None) != (lanes is None) or (
+        member is not None and (
+            lanes is None or config is None or not member.live
+            or member.membership.connections is not lanes.control
+        )
+    ):
+        raise RuntimeError("Incomplete or mismatched member admission")
     if config is None:
         from schemii.common.ai.credential_store import MemoryAiCredentialStore
         from schemii.common.ai.instance_provider_store import MemoryInstanceAiProviderStore
@@ -130,9 +154,9 @@ def create_metadata_repositories(
     from schemii.common.ai.credential_store import PostgresAiCredentialStore
     from schemii.common.ai.instance_provider_store import PostgresInstanceAiProviderStore
 
-    connection_factory = ApplicationConnections(config)
     cipher = CredentialCipher(read_encryption_key(config.encryption_key_file))
-    readiness_factory = control_factory(config, "readiness")
+    connection_factory = lanes.ordinary if lanes else ApplicationConnections(config)
+    readiness_factory = lanes.readiness if lanes else control_factory(config, "readiness")
 
     def close_runtime() -> None:
         try:
@@ -152,15 +176,18 @@ def create_metadata_repositories(
             maximum_events=maximum_limit_events,
         ),
         storage="postgresql",
-        serving=ServingOwner(config),
+        serving=member or ServingOwner(config),
+        lanes=lanes,
         durable=True,
         readiness_probe=MetadataReadinessProbe(readiness_factory),
-        target_policy=MetadataControlPlaneTargetPolicy.from_dsn(
+        target_policy=lanes.target_policy if lanes else MetadataControlPlaneTargetPolicy.from_dsn(
             config.dsn,
             host_aliases=config.target_host_aliases,
         ),
         connection_factory=connection_factory,
-        close_runtime=close_runtime,
+        # The enclosing lease retires only after the last native worker and
+        # publication. Its factories must survive until the retirement commits.
+        close_runtime=_no_runtime_work if lanes else close_runtime,
         ai_credentials=PostgresAiCredentialStore(
             connection_factory, cipher, inactivity_days=credential_inactivity_days,
             expiration_enabled=credential_expiration_enabled,

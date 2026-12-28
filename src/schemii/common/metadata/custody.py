@@ -367,7 +367,7 @@ class Custodian:
                 raise BackendUnavailableError()
             self._active += 1
         try:
-            with self.control.routes.transaction() as cursor:
+            with self.control.routes.transaction(delivery=True) as cursor:
                 self.pin(cursor, existing=False)
             yield CustodyPin(self, source)
         finally:

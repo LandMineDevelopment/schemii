@@ -55,7 +55,7 @@ def approved_working(directory: Directory, actor: str) -> list[WritableInfo]:
 def approved_snapshots(directory: Directory, actor: str):
     providers = {
         p.backend
-        for p in directory.connections.backends.immutable()
+        for p in directory.connections.backends.for_locality(Locality.IMMUTABLE)
         if p.profile_type is ManagedSnapshotProfile
     }
     after = None
@@ -154,7 +154,7 @@ def enroll(
     backend, _, generation = reference.partition(":")
     providers = [
         p
-        for p in directory.connections.backends.immutable()
+        for p in directory.connections.backends.for_locality(Locality.IMMUTABLE)
         if (
             p.backend == backend
             if backend
@@ -221,7 +221,7 @@ def register(request, actor, service, key, generation, options):
         else:
             provider = next(
                 p
-                for p in sources.backends.immutable()
+                for p in sources.backends.for_locality(Locality.IMMUTABLE)
                 if p.backend == metadata.backend
                 and p.profile_version == metadata.profile_version
             )

@@ -213,6 +213,8 @@ def release(state, saved):
     resource = holder.provider.identity_for(
         state.metadata.connections.resolve_file(saved[0][0])
     ).resource
+    with state.file_control(), state.file_control(), holder.use(resource):
+        pass
     with holder.use(resource) as pin:
         writer = claim(state, saved[0], pin)
         refused(ReservationBusy, claim, state, saved[1], pin)
