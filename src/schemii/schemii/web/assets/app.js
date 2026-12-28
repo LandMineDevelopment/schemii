@@ -4,7 +4,7 @@ import { bindSnapshotWorkspaces } from "./snapshot-workspaces.js";
 import { createConnectionManager } from "./workspace-connections.js";
 import { createDesignImpactController } from "./workspace-impact.js";
 import { createDesignAuthoring } from "./design-authoring.js";
-import { setAssistantConsoleWorkspace, setAssistantDesignSavedHandler } from "./ai-assistant.js";
+import { mountAssistant } from "./ai-assistant.js";
 import { createInspectorDataController } from "./inspector-data.js";
 import { draftError } from "./draft-validation.js";
 import { createTableEditor } from "./table-editor.js";
@@ -538,10 +538,8 @@ syncWorkspaceToolbar(elements.toolRail, state.activeLayer);
 inspectorPreferenceReady = true;
 
 const workspaceOperations = createWorkspaceOperationController();
-setAssistantDesignSavedHandler(async workspaceId => {
-  if (state.activeWorkspace?.id === workspaceId) {
-    await loadActiveDesign();
-  }
+const assistant = mountAssistant({
+  onDesignSaved: id => state.activeWorkspace?.id === id ? loadActiveDesign() : undefined,
 });
 const runtimeRequests = createLatestRequestController();
 const changeCues = createTransientCueManager({ root: document });
@@ -901,7 +899,7 @@ function workspaceCanvasPositions(metadata = {}) {
 }
 
 function notifyWorkspaceTransition(transition, metadata = {}) {
-  if (transition.changed.activeWorkspace) setAssistantConsoleWorkspace(state.activeWorkspace?.id ?? null);
+  if (transition.changed.activeWorkspace) assistant.setWorkspace(state.activeWorkspace?.id ?? null);
   if (transition.changed.catalog || transition.changed.activeWorkspace) {
     tableBrowser.setCatalog(state.catalog, state.activeWorkspace?.id);
   }
@@ -2920,7 +2918,7 @@ const tableBrowser = createTableBrowser({
 });
 
 const working = bindWorkingData({ openDialog, askConfirmation });
-const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation });
+const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant: assistant.working });
 const { openWorkspaces, loadWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions } = createWorkspacePicker({
   api, state, openDialog, askConfirmation, showToast, errorToast, openConnections: () => openConnections(),
   openWorkspace, flushLayoutBeforeTransition, clearActiveWorkspace, updateHeader, snapshots, working, loadConnections: () => loadConnections(),
@@ -2943,6 +2941,7 @@ const authoring = createDesignAuthoring({
 });
 window.addEventListener("pagehide", event => {
   if (event.persisted) return;
+  assistant.destroy();
   tableBrowser.destroy();
   unbindActions();
   identity.destroy();

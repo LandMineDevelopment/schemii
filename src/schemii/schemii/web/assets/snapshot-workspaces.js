@@ -289,7 +289,7 @@ function renderList(list, state, session, askConfirmation) {
   }
 }
 
-export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
+export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant }) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const manager = document.getElementById("workspaces-dialog");
   const entry = document.getElementById("open-snapshots");
@@ -302,7 +302,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation }) {
   const session = createSnapshotSession(snapshotApi, render);
   const design = bindSnapshotDesign(session, confirmSnapshot);
   const review = bindWorkingReview(session);
-  const changes = bindWorkingChanges(session, { openDialog, confirm: confirmSnapshot, leave });
+  const changes = bindWorkingChanges(session, { openDialog, confirm: confirmSnapshot, leave, workingAssistant });
   const reads = bindSnapshotReads({
     workspace: () => dialog.open && origin && !document.hidden && canReadSnapshot(session.state, origin === query ? "canQuery" : "canBrowse")
       ? session.state.view.workspace : null,

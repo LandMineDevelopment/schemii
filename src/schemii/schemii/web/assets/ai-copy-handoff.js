@@ -13,7 +13,7 @@ export function validateCopyHandoff(receipt, workspaceId, origin = globalThis.lo
   } catch { return null; }
 }
 
-export function openCopyHandoff(receipt, workspaceId) {
+export function openCopyHandoff(receipt, workspaceId, signal) {
   const handoff = validateCopyHandoff(receipt, workspaceId);
   if (!handoff) throw new Error('This COPY handoff is invalid. Request a new transfer.');
   const previous = document.activeElement;
@@ -31,7 +31,7 @@ export function openCopyHandoff(receipt, workspaceId) {
   function finish(message) { busy = false; clearInterval(polling); polling = null; stop.hidden = true; close.disabled = false; status.textContent = message; }
   async function checkDownload() {
     try {
-      const result = await requestJson(`${handoff.url}/status`);
+      const result = await requestJson(`${handoff.url}/status`, { signal });
       if (result.status === 'succeeded') finish('COPY completed. Check your browser downloads.');
       else if (result.status === 'failed') { error.textContent = result.errorMessage || 'COPY failed.'; finish('Transfer finished with an error.'); }
       else status.textContent = result.status === 'running' ? 'Downloading COPY data…' : 'Waiting for browser download…';
@@ -52,6 +52,18 @@ export function openCopyHandoff(receipt, workspaceId) {
   stop.onclick = async () => { stop.disabled = true; try { await requestJson(`${handoff.base}/cancel`, { method: 'POST' }); xhr?.abort(); finish('Transfer stopped. Check the open transaction before continuing.'); } catch (failure) { error.textContent = failure.message; stop.disabled = false; } };
   close.onclick = () => dialog.close();
   dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
-  dialog.addEventListener('close', () => { clearInterval(polling); dialog.remove(); previous?.focus(); });
+  function retire() {
+    clearInterval(polling);
+    xhr?.abort();
+    dialog.close();
+    dialog.remove();
+  }
+  signal?.addEventListener('abort', retire, { once: true });
+  dialog.addEventListener('close', () => {
+    signal?.removeEventListener('abort', retire);
+    clearInterval(polling);
+    dialog.remove();
+    if (!signal?.aborted) previous?.focus();
+  });
   document.body.append(dialog); dialog.showModal();
 }

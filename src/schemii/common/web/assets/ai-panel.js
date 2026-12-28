@@ -2,7 +2,7 @@ import { closeDetailsMenus } from "./ui.js";
 
 // Match the panel width in ai-chat.css. A side panel leaves the editor usable.
 // A full-width modal makes the entire background inert, including new controls.
-export function bindAssistantPanel(panel, trigger, dismiss, onClose) {
+export function bindAssistantPanel(panel, trigger, dismiss, onClose, { signal } = {}) {
   const width = getComputedStyle(panel).getPropertyValue("--assistant-width");
   const fullWidth = matchMedia(`(max-width: ${width})`);
   trigger.setAttribute("aria-controls", panel.id);
@@ -21,7 +21,7 @@ export function bindAssistantPanel(panel, trigger, dismiss, onClose) {
     // Reopening above settings, history or another modal would bury it.
     const other = [...document.querySelectorAll("dialog:modal")].find(dialog => dialog !== panel);
     if (other) {
-      other.addEventListener("close", resize, { once: true });
+      other.addEventListener("close", resize, { once: true, signal });
       return;
     }
     const focused = document.activeElement;
@@ -51,9 +51,9 @@ export function bindAssistantPanel(panel, trigger, dismiss, onClose) {
     trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
-  fullWidth.addEventListener("change", resize);
-  dismiss.addEventListener("click", close);
-  panel.addEventListener("cancel", event => { event.preventDefault(); close(); });
+  fullWidth.addEventListener("change", resize, { signal });
+  dismiss.addEventListener("click", close, { signal });
+  panel.addEventListener("cancel", event => { event.preventDefault(); close(); }, { signal });
   panel.addEventListener("keydown", event => {
     if (event.defaultPrevented || event.isComposing) return;
     if (event.key === "Escape") {
@@ -71,7 +71,7 @@ export function bindAssistantPanel(panel, trigger, dismiss, onClose) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     }
-  });
+  }, { signal });
 
   return { open, close };
 }

@@ -1,6 +1,5 @@
 import { element, replace } from "#common/dom.js";
 import { createIconElement } from "#common/ui.js";
-import { canAttachWorking, askWorking } from "./ai-working.js";
 import { workingReviewApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { importEditor, importPreview } from "./working-import.js";
@@ -206,7 +205,7 @@ function reviewFailure(error) {
   return "Review unavailable. Check the working copy and try again.";
 }
 
-export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
+export function bindWorkingChanges(session, { openDialog, confirm, leave, workingAssistant }) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const add = button("Import rows", () => open(insert));
   const icon = createIconElement("upload");
@@ -234,7 +233,7 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     const state = session.state;
     const working = state.view?.workspace.mode === "read_write" && !state.blocked && state.busy !== "verify";
     const receipt = working && state.pendingReview;
-    ask.hidden = !working || !!receipt || state.designOpen || !state.live?.canAskAboutSchema || !canAttachWorking();
+    ask.hidden = !working || !!receipt || state.designOpen || !state.live?.canAskAboutSchema || !workingAssistant?.canAttach();
     ask.disabled = Boolean(state.busy);
     add.hidden = !working || !!receipt || state.designOpen || !state.view.canDesign
       || !state.actorId || state.live?.mode !== "read_write" || !state.live.canImport;
@@ -251,11 +250,11 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
     leave(() => {
       const state = session.state;
       if (!actorId || !view || actorId !== state.actorId || view !== state.view || !state.live?.canAskAboutSchema
-          || !get("dialog").open || state.blocked || state.busy || pending() || !canAttachWorking()) return;
+          || !get("dialog").open || state.blocked || state.busy || pending() || !workingAssistant?.canAttach()) return;
       session.close();
       get("dialog").close();
       document.getElementById("workspaces-dialog").close();
-      askWorking(view.workspace, plan);
+      workingAssistant.ask(view.workspace, plan);
     });
   }
 
@@ -413,7 +412,7 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave }) {
         importPreview(batch),
         element("small", { text: "Text appears in quotes. Unmapped columns receive NULL." }),
       ];
-      const assistant = schema && original.live.canAskAboutSchema && canAttachWorking() &&
+      const assistant = schema && original.live.canAskAboutSchema && workingAssistant?.canAttach() &&
         button("Ask assistant", () => { close(); attach(result); });
       show(schema ? "Review table rebuild" : "Review import",
         [element("h3", { text: JSON.stringify(result.table) }), ...details], editor && button("Edit rows", edit), assistant, submit);

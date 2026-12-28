@@ -23,6 +23,77 @@ export function hasProposalDetails({ actionType, details }) {
   return true;
 }
 
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character]);
+}
+
+function displayCell(value) {
+  if (value === null) return "NULL";
+  if (typeof value !== "object") return String(value);
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+const ACTION_PRESENTATION = {
+  console_script: { review: "Review draft", confirm: "Open Console", completed: "DRAFT READY", scope: "This prepares SQL in the Console. No SQL is executed and no database objects are changed." },
+  design_change: { review: "Review design changes", confirm: "Save to design", completed: "SAVED TO DESIGN", scope: "This saves the workspace design only. A separate migration review and approval are required to change the live database." },
+  migration_review: { review: "Review migration", confirm: "Prepare review", completed: "REVIEW READY", scope: "This prepares a migration review. It does not apply a migration or change the live database." },
+  data_read: { review: "Approve reads", confirm: "Approve reads", completed: "SUCCEEDED", scope: "" },
+  design_history: { review: "Review history change", confirm: "Change design history", completed: "DESIGN HISTORY UPDATED" },
+  migration_apply: { review: "Review migration", confirm: "Apply migration", completed: "APPLIED TO DATABASE" },
+  migration_resolve: { review: "Review conflict choices", confirm: "Resolve conflicts", completed: "CONFLICTS RESOLVED", scope: "This updates the workspace baseline and design with the choices below. A fresh migration review is required before changing PostgreSQL." },
+  migration_reconcile: { review: "Review outcome check", confirm: "Check migration outcome", completed: "OUTCOME CHECKED", scope: "This checks the recorded commit evidence for an uncertain migration. It does not rerun migration SQL. The result may still be uncertain." },
+  sql_write: { review: "Review SQL batch", confirm: "Execute and commit", completed: "COMMITTED TO DATABASE" },
+};
+
+export function actionPresentation(kind, settings) {
+  const contract = settings?.actionPolicies?.find(policy => policy.kind === kind);
+  return { ...(ACTION_PRESENTATION[kind] || {}), ...(contract || {}) };
+}
+
+export function proposalWarning(kind) {
+  return kind === "migration_resolve"
+    ? "Pulling live changes may discard conflicting saved design edits; no live data is deleted."
+    : "This action can remove data or database objects. Review every target before applying it.";
+}
+
+function proposalCard(proposal, settings) {
+  const presentation = actionPresentation(proposal.actionType, settings);
+  const reviewable = hasProposalDetails(proposal);
+  const reads = reviewable && proposal.actionType === "data_read"
+    ? proposal.details.structuredQueries || proposal.details.queries || [proposal.details] : [];
+  return `
+  <article class="ai-proposal${proposal.destructive ? " destructive" : ""}" data-proposal-id="${escapeHtml(proposal.id)}">
+    <small>PROPOSED ${escapeHtml(proposal.actionType.replaceAll("_", " "))}</small><strong>${escapeHtml(proposal.summary)}</strong>
+    ${proposal.destructive ? `<p class="ai-warning">${escapeHtml(proposalWarning(proposal.actionType))}</p>` : ""}
+    ${presentation.scope ? `<p>${escapeHtml(presentation.scope)}</p>` : ""}
+    ${reads.length ? `<details class="ai-read-sql"><summary>Read queries</summary>${reads.map(query => `<pre><code>${escapeHtml(query.sql ?? JSON.stringify(query, null, 2))}</code></pre>`).join("")}</details>` : ""}
+    <footer><button class="ui-button compact" type="button" data-dismiss>Dismiss</button>${reviewable ? `<button class="ui-button compact primary" type="button" data-apply>${escapeHtml(presentation.review || "Review action")}</button>` : ""}</footer>
+  </article>`;
+}
+
+function operationCard(operation, proposal, settings) {
+  const summary = proposal?.summary || operation.kind.replaceAll("_", " "); let action = "";
+  if (operation.kind === "data_read" && operation.status === "succeeded") action = `<button class="ui-button compact" type="button" data-show-result>Show rows</button>`;
+  else if (operation.kind === "console_script" && operation.status === "succeeded") action = "<button class=\"ui-button compact\" type=\"button\" data-open-console>Open Console</button>";
+  const presentation = actionPresentation(operation.kind, settings);
+  const status = operation.status === "succeeded" ? presentation?.completed || "SUCCEEDED" : operation.status.toUpperCase();
+  const scope = operation.status === "succeeded" ? presentation?.scope : "";
+  const receipt = operation.resultSummary;
+  const recovery = operation.kind === "migration_reconcile" && receipt ? `<dl class="ai-proposal-review__metadata"><dt>Database transaction</dt><dd>${escapeHtml((receipt.commitOutcome || "not confirmed").replaceAll("_", " "))}</dd><dt>Workspace synchronization</dt><dd>${escapeHtml(receipt.syncStatus || "not confirmed")}</dd></dl>${receipt.reconcileRequired ? "<p class=\"ai-warning\">Further reconciliation is required; do not assume the migration committed.</p>" : ""}` : "";
+  return `<article class="ai-operation${operation.status === "failed" ? " failed" : ""}" data-operation-id="${escapeHtml(operation.id)}" data-proposal-id="${escapeHtml(operation.proposalId)}"><small>${escapeHtml(status)}</small><strong>${escapeHtml(summary)}</strong>${scope ? `<p>${escapeHtml(scope)}</p>` : ""}${recovery}${operation.errorMessage ? `<p>${escapeHtml(operation.errorMessage)}</p>` : ""}${action ? `<footer>${action}</footer>` : ""}<div class="ai-operation__result"></div></article>`;
+}
+
+export function queryResultHtml(page) {
+  return (page.results || [page]).map((result, index) => {
+    const rows = result.rows || []; const columns = result.columns || [];
+    const title = `<strong>${escapeHtml(result.label || `Query ${index + 1}`)}</strong>${result.executedAt ? `<time>${escapeHtml(formatDate(result.executedAt))}</time>` : ""}`;
+    if (result.released) return `<section class="ai-result-set">${title}<p class="ai-freshness">${escapeHtml(result.message || "These temporary rows have been released.")}</p><p class="ai-result-note">Ask the assistant to rerun this query. The new result may differ.</p></section>`;
+    if (result.errorMessage) return `<section class="ai-result-set">${title}<p class="ai-warning">${escapeHtml(result.errorMessage)}</p></section>`;
+    const table = rows.length ? `<div class="ai-query-result" tabindex="0" aria-label="Scrollable query results"><table><thead><tr>${columns.map(column => `<th scope="col">${escapeHtml(column.name)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(value => `<td>${escapeHtml(displayCell(value))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` : "<p class=\"ai-result-note\">Query returned no rows.</p>";
+    return `<section class="ai-result-set">${title}${result.freshnessNotice ? `<p class="ai-freshness">${escapeHtml(result.freshnessNotice)}</p>` : ""}${table}<p class="ai-result-note">${rows.length} temporary row${rows.length === 1 ? "" : "s"} shown${result.sampled || result.truncated ? " · partial result" : ""}. Rows are not saved by Schemii.</p></section>`;
+  }).join("") || "<p class=\"ai-result-note\">No query results are available.</p>";
+}
+
 function sameActions(before, after) {
   return before.length === after.length && before.every((item, index) =>
     item.id === after[index].id && item.revision === after[index].revision && item.status === after[index].status
@@ -31,7 +102,7 @@ function sameActions(before, after) {
 
 export function createAssistantTimeline({
   panel, body, messages: transcript, activity, getChat, emptyTranscript, setNotice,
-  renderProposalCards, renderOperationCards, onProposalsChanged,
+  getSettings, onProposalsChanged, signal,
 }) {
   let timelineTurnId = null;
   let timelineMessages = [];
@@ -134,6 +205,7 @@ export function createAssistantTimeline({
     timelineProposals = proposals;
     timelineOperations = operations;
     const workspace = getChat()?.workspaceId;
+    const settings = getSettings();
     const approval = approvalState();
     const previous = new Map([...transcript.querySelectorAll("[data-message-id]")].map(node => [node.dataset.messageId, node]));
     const messageNode = message => createMessageNode(message, {
@@ -178,11 +250,11 @@ export function createAssistantTimeline({
       const entries = responseMessages.map(message => ({ createdAt: message.createdAt, node: messageNode(message) }));
       for (const proposal of pending) {
         const actions = document.createElement("div"); actions.className = "ai-turn__actions";
-        actions.innerHTML = renderProposalCards([proposal]); entries.push({ createdAt: proposal.createdAt, node: actions });
+        actions.innerHTML = proposalCard(proposal, settings); entries.push({ createdAt: proposal.createdAt, node: actions });
       }
       for (const operation of group.operations) {
         const actions = document.createElement("div"); actions.className = "ai-turn__actions";
-        actions.innerHTML = renderOperationCards([operation], group.proposals); entries.push({ createdAt: operation.createdAt, node: actions });
+        actions.innerHTML = operationCard(operation, proposalsById.get(operation.proposalId), settings); entries.push({ createdAt: operation.createdAt, node: actions });
       }
       entries.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
       section.append(...entries.map(entry => entry.node));
@@ -206,7 +278,7 @@ export function createAssistantTimeline({
           download.addEventListener("click", () => downloadContent(exported.content, exported.fileName, exported.mediaType));
           card.append(download);
         }
-        const proposal = proposals.find(item => item.id === operation.proposalId);
+        const proposal = proposalsById.get(operation.proposalId);
         const url = workspaceReceiptUrl(operation.resultSummary, proposal?.details?.operation);
         if (url) {
           const link = document.createElement("a"); link.href = url; link.className = "ui-icon-button compact";
@@ -216,7 +288,7 @@ export function createAssistantTimeline({
       const handoff = operation?.status === "succeeded" && validateCopyHandoff(operation.resultSummary, workspace);
       if (handoff) {
         const button = createIconButton({ icon: handoff.direction === "upload" ? "upload" : "download", label: handoff.direction === "upload" ? "Upload COPY file" : "Download COPY file", className: "compact" });
-        button.addEventListener("click", () => openCopyHandoff(handoff, workspace));
+        button.addEventListener("click", () => openCopyHandoff(handoff, workspace, signal));
         const footer = document.createElement("footer"); footer.append(button); card.insertBefore(footer, card.querySelector(".ai-operation__result"));
       }
       const retained = loadedResults.get(card.dataset.operationId);
@@ -365,6 +437,7 @@ export function createAssistantTimeline({
     clearActivity();
     streamingResponse = null;
     turns.clear();
+    placeActivity();
     timelineTurnId = null;
     timelineMessages = [];
     timelineProposals = [];

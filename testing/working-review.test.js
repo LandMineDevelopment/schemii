@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { workingReviewApi } from "../src/schemii/schemii/web/assets/api.js";
-import { askWorking, bindWorkingAssistant, workingRecovery } from "../src/schemii/schemii/web/assets/ai-working.js";
+import { bindWorkingAssistant, workingRecovery } from "../src/schemii/schemii/web/assets/ai-working.js";
 import { createSnapshotSession, snapshotStatus } from "../src/schemii/schemii/web/assets/snapshot-workspaces.js";
 import { pendingReview, receiveWorkingOutcome, rememberReview, trackApproval } from "../src/schemii/schemii/web/assets/working-changes.js";
 import { typedBatch } from "../src/schemii/schemii/web/assets/working-import.js";
@@ -30,19 +30,32 @@ test("removing a working copy clears only its own notice and a failed open prese
   const panel = { classList: { contains: () => true } };
   let loaded = true;
   const open = async () => { show(loaded ? "" : "Could not load. Retry"); return loaded; };
-  const bound = bindWorkingAssistant({ attachment, notice, panel, input: { focus() {} } }, open, () => true, show);
-  await askWorking(copy);
+  const lifetime = new AbortController();
+  const bound = bindWorkingAssistant({
+    attachment, notice, panel, input: { focus() {} }, open, setNotice: show,
+    available: () => true, workspaceId: () => "workspace", signal: lifetime.signal,
+  });
+  await bound.ask(copy);
   assert.match(notice.textContent, /attached copy/);
   attachment.remove.dispatchEvent(new Event("click"));
   assert.ok(notice.hidden);
   assert.equal(bound.source, undefined);
-  await askWorking(copy);
+  await bound.ask(copy);
   show("New error");
   bound.clear();
   assert.equal(notice.textContent, "New error");
   loaded = false;
-  await askWorking(copy);
+  await bound.ask(copy);
   assert.equal(notice.textContent, "Could not load. Retry");
+  assert.equal(bound.source, undefined);
+  loaded = true;
+  const attaching = bound.ask(copy);
+  window.dispatchEvent(new Event("schemii:sessionchange"));
+  await attaching;
+  assert.equal(bound.source, undefined);
+  lifetime.abort();
+  assert.equal(bound.canAttach(), false);
+  await bound.ask(copy);
   assert.equal(bound.source, undefined);
 });
 
