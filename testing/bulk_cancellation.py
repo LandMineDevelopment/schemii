@@ -1,7 +1,7 @@
 """Observe actual PostgreSQL waits in the shared cancellation case."""
 
 from secrets import token_hex
-from time import monotonic
+from time import monotonic, time_ns
 
 from schemii.common.backends.results import Statement
 
@@ -34,10 +34,14 @@ def check_bulk_stop(api, user, session, writer):
     console = "con_" + token_hex(16)
 
     def start(*batches):
-        request = dict(name="Stop a running batch", consoleId=console,
+        request = dict(submissionKey=f"{time_ns() // 1_000_000}_{token_hex(16)}", name="Stop a running batch", consoleId=console,
                        expectedWorkspaceRevision=workspace["revision"], expectedSettingsRevision=settings["revision"],
                        batches=[dict(sql=sql) for sql in batches])
-        return jobs + "/" + api(user, "POST", jobs, request, 201)["id"]
+        job_id = api(user, "POST", jobs, request, 201)["id"]
+        receipt = api(user, "POST", jobs + "/resolve-submission", {"submissionKey": request["submissionKey"]})
+        assert receipt == {"jobId": job_id, "status": "accepted"}
+        assert api(user, "POST", jobs, request, 201)["id"] == job_id
+        return jobs + "/" + job_id
 
     def finished(path, deadline):
         while True:

@@ -1,156 +1,349 @@
-"""Bounded durable job documents; SQL and checkpoints only, never result rows."""
+"""Bulk jobs, checkpoints and admissions share the same transaction boundary."""
+
 import copy
 import json
 import threading
-from datetime import datetime
 from contextlib import contextmanager
+from datetime import datetime
+
 from schemii.common.api.errors import ApiProblem
+from schemii.schemii.workspaces.store import WorkspaceNotFoundError
+
+from .submissions import Submission, SubmissionStore, fingerprint
+
+ACTIVE = ("queued", "running", "cancelling")
 
 
 class JobRepository:
-    def __init__(self, connection_factory=None):
+    def __init__(self, connection_factory, workspaces, *, memory_depth=256):
         self.factory = connection_factory
+        self.workspaces = workspaces
         self.memory = {}
         self.lock = threading.RLock()
+        self.memory_depth = memory_depth
+        self.submissions = SubmissionStore()
 
     @contextmanager
     def _cursor(self):
-        with self.factory() as connection:
-            with connection.cursor() as cursor:
-                yield cursor
+        with self.factory() as connection, connection.cursor() as cursor:
+            if connection.autocommit:
+                raise RuntimeError("Bulk job storage requires a transaction")
+            yield cursor
+
+    @contextmanager
+    def _write(self, owner, workspace):
+        """Order workspace, owner, job. Never acquire a target under these locks."""
+        if self.factory:
+            with self._cursor() as cursor:
+                cursor.execute(
+                    """SELECT revision FROM schemii.workspaces
+                       WHERE owner_id=%s AND id=%s FOR SHARE""",
+                    (owner, workspace),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    raise ApiProblem(404, "workspace_not_found", "Workspace not found")
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    ("bulk-jobs:" + owner,),
+                )
+                yield cursor, row["revision"]
+            return
+        try:
+            with self.workspaces.execution_claim_guard(owner, workspace), self.lock:
+                revision = self.workspaces.get_target(owner, workspace).revision
+                yield None, revision
+        except WorkspaceNotFoundError as error:
+            raise ApiProblem(
+                404, "workspace_not_found", "Workspace not found"
+            ) from error
 
     def list(self, owner, workspace):
         if self.factory:
             with self._cursor() as cursor:
-                cursor.execute("SELECT (document - 'batches') || jsonb_build_object('batches', (SELECT jsonb_agg(batch - 'sql') FROM jsonb_array_elements(document->'batches') AS batch)) AS document FROM schemii.bulk_jobs WHERE owner_id=%s AND workspace_id=%s ORDER BY updated_at DESC LIMIT 50", (owner, workspace))
+                cursor.execute(
+                    """SELECT (document - 'batches') || jsonb_build_object('batches',
+                       (SELECT jsonb_agg(batch - 'sql') FROM
+                        jsonb_array_elements(document->'batches') AS batch)) AS document
+                       FROM schemii.bulk_jobs WHERE owner_id=%s AND workspace_id=%s
+                       ORDER BY updated_at DESC LIMIT 50""",
+                    (owner, workspace),
+                )
                 return [row["document"] for row in cursor.fetchall()]
         with self.lock:
-            return copy.deepcopy([v for v in self.memory.values() if v["ownerId"] == owner and v["workspaceId"] == workspace])
+            return copy.deepcopy(
+                [
+                    v
+                    for v in self.memory.values()
+                    if v["ownerId"] == owner and v["workspaceId"] == workspace
+                ]
+            )
 
-    def create(self, document):
-        if self.factory:
-            with self._cursor() as cursor:
-                cursor.execute("SELECT id FROM schemii.workspaces WHERE owner_id=%s AND id=%s FOR KEY SHARE", (document["ownerId"], document["workspaceId"]))
-                if cursor.fetchone() is None:
-                    raise ApiProblem(404, "workspace_not_found", "Workspace not found")
-                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("bulk-jobs:" + document["ownerId"],))
-                cursor.execute("SELECT count(*) AS count FROM schemii.bulk_jobs WHERE owner_id=%s", (document["ownerId"],))
-                self._check_limit(cursor.fetchone()["count"])
-                self._check_active_cursor(cursor, document["ownerId"], document["id"])
-                cursor.execute("INSERT INTO schemii.bulk_jobs(id,owner_id,workspace_id,document) VALUES (%s,%s,%s,%s::jsonb)", (document["id"], document["ownerId"], document["workspaceId"], json.dumps(document)))
-        else:
-            with self.lock:
-                self._check_limit(sum(v["ownerId"] == document["ownerId"] for v in self.memory.values()))
-                self._check_active_memory(document["ownerId"], document["id"])
-                self.memory[document["id"]] = copy.deepcopy(document)
-        return document
-
-    @staticmethod
-    def _check_limit(count):
-        if count >= 50:
-            raise ApiProblem(409, "bulk_job_limit", "Delete a finished bulk job before creating another (limit 50 per user).")
-
-    @staticmethod
-    def _check_active_cursor(cursor, owner, identifier):
-        cursor.execute("SELECT id FROM schemii.bulk_jobs WHERE owner_id=%s AND id<>%s AND document->>'status' IN ('queued','running','cancelling') LIMIT 1", (owner, identifier))
-        if cursor.fetchone():
-            raise ApiProblem(409, "bulk_job_already_active", "Wait for your current bulk job to stop before starting another.")
-
-    def _check_active_memory(self, owner, identifier):
-        if any(v["ownerId"] == owner and v["id"] != identifier and v["status"] in {"queued", "running", "cancelling"} for v in self.memory.values()):
-            raise ApiProblem(409, "bulk_job_already_active", "Wait for your current bulk job to stop before starting another.")
+    def _read(self, cursor, owner, workspace, identifier, *, lock=False):
+        if cursor is None:
+            value = self.memory.get(identifier)
+            if (
+                value
+                and value["ownerId"] == owner
+                and value["workspaceId"] == workspace
+            ):
+                return copy.deepcopy(value)
+            return None
+        cursor.execute(
+            "SELECT document FROM schemii.bulk_jobs WHERE id=%s AND owner_id=%s AND workspace_id=%s"
+            + (" FOR UPDATE" if lock else ""),
+            (identifier, owner, workspace),
+        )
+        row = cursor.fetchone()
+        return row["document"] if row else None
 
     def get(self, owner, workspace, identifier):
         """Observe the last committed checkpoint without competing with its writer."""
         if self.factory:
             with self._cursor() as cursor:
-                cursor.execute(
-                    "SELECT document FROM schemii.bulk_jobs WHERE id=%s AND owner_id=%s AND workspace_id=%s",
-                    (identifier, owner, workspace),
-                )
-                row = cursor.fetchone()
-                value = row["document"] if row else None
-                self._validate(value, None)
-                return value
-        with self.lock:
-            value = self.memory.get(identifier)
-            if value and (value["ownerId"] != owner or value["workspaceId"] != workspace):
-                value = None
-            self._validate(value, None)
-            return copy.deepcopy(value)
-
-    def change(self, owner, workspace, identifier, update, revision=None):
-        if self.factory:
-            with self._cursor() as cursor:
-                cursor.execute("SELECT id FROM schemii.workspaces WHERE owner_id=%s AND id=%s FOR KEY SHARE", (owner, workspace))
-                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("bulk-jobs:" + owner,))
-                cursor.execute("SELECT document FROM schemii.bulk_jobs WHERE id=%s AND owner_id=%s AND workspace_id=%s FOR UPDATE", (identifier, owner, workspace))
-                row = cursor.fetchone()
-                value = row["document"] if row else None
-                self._validate(value, revision)
-                update(value)
-                if value["status"] == "queued":
-                    self._check_active_cursor(cursor, owner, identifier)
-                cursor.execute("UPDATE schemii.bulk_jobs SET document=%s::jsonb,updated_at=clock_timestamp() WHERE id=%s", (json.dumps(value), identifier))
-                return value
-        with self.lock:
-            value = self.get(owner, workspace, identifier)
-            self._validate(value, revision)
-            update(value)
-            if value["status"] == "queued":
-                self._check_active_memory(owner, identifier)
-            self.memory[identifier] = copy.deepcopy(value)
-            return value
+                value = self._read(cursor, owner, workspace, identifier)
+        else:
+            with self.lock:
+                value = self._read(None, owner, workspace, identifier)
+        self._validate(value, None)
+        return value
 
     @staticmethod
     def _validate(value, revision):
         if value is None:
             raise ApiProblem(404, "bulk_job_not_found", "Bulk job not found")
         if revision is not None and value["revision"] != revision:
-            raise ApiProblem(409, "bulk_job_changed", "The bulk job changed. Refresh its status before continuing.")
+            raise ApiProblem(
+                409,
+                "bulk_job_changed",
+                "The bulk job changed. Refresh its status before continuing.",
+            )
+
+    def _room(self, cursor, owner, creating):
+        if cursor is None:
+            # The in-memory store has no FK cascade. Drop jobs from deleted
+            # workspaces before counting this owner's bounded history.
+            mine = []
+            for identifier, job in list(self.memory.items()):
+                if job["ownerId"] != owner:
+                    continue
+                try:
+                    self.workspaces.get_target(owner, job["workspaceId"])
+                except WorkspaceNotFoundError:
+                    del self.memory[identifier]
+                else:
+                    mine.append(job)
+            count, active = len(mine), any(v["status"] in ACTIVE for v in mine)
+        else:
+            cursor.execute(
+                """SELECT count(*) AS count, bool_or(state IN ('queued','running','cancelling')) AS active
+                   FROM schemii.bulk_jobs WHERE owner_id=%s""",
+                (owner,),
+            )
+            row = cursor.fetchone()
+            count, active = row["count"], row["active"]
+        if creating and count >= 50:
+            raise ApiProblem(
+                409,
+                "bulk_job_limit",
+                "Delete a finished bulk job before creating another (limit 50 per user).",
+            )
+        if active:
+            raise ApiProblem(
+                409,
+                "bulk_job_already_active",
+                "Wait for your current bulk job to stop before starting another.",
+            )
+        if cursor is None:
+            full = (
+                sum(v["status"] == "queued" for v in self.memory.values())
+                >= self.memory_depth
+            )
+        else:
+            # A separate statement takes a fresh read-committed snapshot after
+            # waiting for earlier admissions. Dequeues can only create room.
+            cursor.execute(
+                "SELECT depth FROM schemii.bulk_queue WHERE singleton FOR UPDATE"
+            )
+            row = cursor.fetchone()
+            if not row:
+                raise ApiProblem(
+                    503, "bulk_queue_unavailable", "Bulk job admission is unavailable."
+                )
+            cursor.execute(
+                """SELECT count(*) AS queued FROM (
+                     SELECT 1 FROM schemii.bulk_jobs
+                     WHERE state='queued' AND enqueued_at IS NOT NULL LIMIT %s
+                   ) AS jobs""",
+                (row["depth"],),
+            )
+            full = cursor.fetchone()["queued"] >= row["depth"]
+        if full:
+            raise ApiProblem(
+                409,
+                "bulk_queue_full",
+                "The bulk queue is full. Review again when space is available.",
+            )
+
+    def submit(
+        self,
+        owner,
+        workspace,
+        body,
+        placement,
+        review,
+        *,
+        identifier=None,
+        available=True,
+    ):
+        """Return the current job and whether this call alone may schedule it."""
+        key = Submission(owner, workspace, body.submission_key)
+        digest = fingerprint(body, identifier)
+        with self._write(owner, workspace) as (cursor, revision):
+            receipt = self.submissions.lookup(cursor, key)
+            if receipt:
+                if receipt["request_digest"] is None:
+                    raise ApiProblem(
+                        409,
+                        "bulk_submission_closed",
+                        "This submission was closed before acceptance.",
+                    )
+                if receipt["request_digest"] != digest:
+                    raise ApiProblem(
+                        409,
+                        "bulk_submission_changed",
+                        "Review changed. Use a new submission key.",
+                    )
+                saved = self._read(cursor, owner, workspace, receipt["job_id"])
+                if saved is None:
+                    raise ApiProblem(
+                        410,
+                        "bulk_submission_deleted",
+                        "The job was deleted. No work was repeated.",
+                    )
+                return saved, False
+            if revision != body.expected_workspace_revision:
+                raise ApiProblem(
+                    409,
+                    "console_workspace_changed",
+                    "Workspace changed after the Console loaded.",
+                )
+            saved = None
+            if identifier is not None:
+                saved = self._read(cursor, owner, workspace, identifier, lock=True)
+                self._validate(saved, body.expected_revision)
+            if not available:
+                raise ApiProblem(
+                    409,
+                    "bulk_job_capacity",
+                    "Bulk workers are busy. Wait for one to finish.",
+                )
+            value = review(saved)
+            self._room(cursor, owner, saved is None)
+            if cursor is None:
+                self.memory[value["id"]] = copy.deepcopy(value)
+            elif saved is None:
+                cursor.execute(
+                    """INSERT INTO schemii.bulk_jobs(id,owner_id,workspace_id,document,placement,enqueued_at)
+                       VALUES (%s,%s,%s,%s::jsonb,%s,clock_timestamp())""",
+                    (value["id"], owner, workspace, json.dumps(value), placement),
+                )
+            else:
+                cursor.execute(
+                    """UPDATE schemii.bulk_jobs SET document=%s::jsonb, placement=%s,
+                       enqueued_at=clock_timestamp(), updated_at=clock_timestamp() WHERE id=%s""",
+                    (json.dumps(value), placement, identifier),
+                )
+            self.submissions.save(cursor, key, value["id"], digest)
+            return value, True
+
+    def resolve(self, owner, workspace, submission_key):
+        """Seal a missing key under the submission lock. A late POST cannot race recovery."""
+        key = Submission(owner, workspace, submission_key)
+        with self._write(owner, workspace) as (cursor, _):
+            receipt = self.submissions.lookup(cursor, key)
+            if not receipt:
+                self.submissions.save(cursor, key)
+            if not receipt or receipt["job_id"] is None:
+                return {"status": "not_accepted"}
+            job_id = receipt["job_id"]
+            if self._read(cursor, owner, workspace, job_id) is None:
+                return {"status": "deleted"}
+            return {"status": "accepted", "jobId": job_id}
+
+    def change(self, owner, workspace, identifier, update, revision=None):
+        with self._write(owner, workspace) as (cursor, _):
+            value = self._read(cursor, owner, workspace, identifier, lock=True)
+            self._validate(value, revision)
+            update(value)
+            if value["status"] == "queued":
+                raise RuntimeError("Only a reviewed submission can queue a bulk job")
+            if cursor is None:
+                self.memory[identifier] = copy.deepcopy(value)
+            else:
+                cursor.execute(
+                    """UPDATE schemii.bulk_jobs SET document=%s::jsonb,updated_at=clock_timestamp()
+                       WHERE id=%s""",
+                    (json.dumps(value), identifier),
+                )
+            return value
 
     def delete(self, owner, workspace, identifier, revision):
-        def check(value):
+        with self._write(owner, workspace) as (cursor, _):
+            value = self._read(cursor, owner, workspace, identifier, lock=True)
             self._validate(value, revision)
-            if value["status"] in {"running", "queued", "cancelling", "reconciliation_required"}:
-                raise ApiProblem(409, "bulk_job_active", "Resolve or stop this job before deleting its checkpoints.")
-        if self.factory:
-            with self._cursor() as cursor:
-                cursor.execute("SELECT id FROM schemii.workspaces WHERE owner_id=%s AND id=%s FOR KEY SHARE", (owner, workspace))
-                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("bulk-jobs:" + owner,))
-                cursor.execute("SELECT document FROM schemii.bulk_jobs WHERE id=%s AND owner_id=%s AND workspace_id=%s FOR UPDATE", (identifier, owner, workspace))
-                row = cursor.fetchone()
-                check(row["document"] if row else None)
-                cursor.execute("DELETE FROM schemii.bulk_jobs WHERE id=%s", (identifier,))
-        else:
-            with self.lock:
-                value = self.memory.get(identifier)
-                if value and (value["ownerId"] != owner or value["workspaceId"] != workspace):
-                    value = None
-                check(value)
-                self.memory.pop(identifier)
+            if value["status"] in (*ACTIVE, "reconciliation_required"):
+                raise ApiProblem(
+                    409,
+                    "bulk_job_active",
+                    "Resolve or stop this job before deleting its checkpoints.",
+                )
+            if cursor is None:
+                del self.memory[identifier]
+            else:
+                cursor.execute(
+                    "DELETE FROM schemii.bulk_jobs WHERE id=%s", (identifier,)
+                )
 
-    def recover(self):
-        def recover(value):
-            if value["status"] not in {"running", "queued", "cancelling"}:
-                return
-            batch = next((b for b in value["batches"] if b["status"] in {"running", "committing"}), None)
-            value["status"] = "reconciliation_required" if batch else "paused"
-            if batch:
-                batch["status"] = "uncertain"
-            if value["activeSince"]:
-                # Last durable heartbeat bounds active time; never count downtime.
-                value["elapsedMs"] += max(0, int((datetime.fromisoformat(value["updatedAt"]) - datetime.fromisoformat(value["activeSince"])).total_seconds() * 1000))
-            value["activeSince"] = None
-            value["revision"] += 1
-            value["errorMessage"] = "Server restarted. Verify the interrupted batch's database outcome before resuming." if batch else "Server restarted. Resume the remaining batches when ready."
+    def recover(self, serving):
+        """Exclusive single-server startup only. Cluster membership never authorizes a sweep."""
         if self.factory:
-            with self._cursor() as cursor:
-                cursor.execute("SELECT id,document FROM schemii.bulk_jobs WHERE document->>'status' IN ('running','queued','cancelling') FOR UPDATE")
+            with serving.transaction() as connection, connection.cursor() as cursor:
+                cursor.execute(
+                    """SELECT id,document FROM schemii.bulk_jobs
+                       WHERE state IN ('running','queued','cancelling') FOR UPDATE"""
+                )
                 for row in cursor.fetchall():
-                    recover(row["document"])
-                    cursor.execute("UPDATE schemii.bulk_jobs SET document=%s::jsonb WHERE id=%s", (json.dumps(row["document"]), row["id"]))
+                    value = row["document"]
+                    _interrupt(value)
+                    cursor.execute(
+                        "UPDATE schemii.bulk_jobs SET document=%s::jsonb WHERE id=%s",
+                        (json.dumps(value), row["id"]),
+                    )
         else:
             with self.lock:
                 for value in self.memory.values():
-                    recover(value)
+                    if value["status"] in ACTIVE:
+                        _interrupt(value)
+
+
+def _interrupt(value):
+    uncertain = False
+    for batch in value["batches"]:
+        if batch["status"] in {"running", "committing", "uncertain"}:
+            batch["status"] = "uncertain"
+            uncertain = True
+    value["status"] = "reconciliation_required" if uncertain else "paused"
+    if value["activeSince"]:
+        # Last durable heartbeat bounds active time. Never count downtime.
+        elapsed = datetime.fromisoformat(value["updatedAt"]) - datetime.fromisoformat(
+            value["activeSince"]
+        )
+        value["elapsedMs"] += max(0, int(elapsed.total_seconds() * 1000))
+    value["activeSince"] = None
+    value["revision"] += 1
+    value["errorMessage"] = (
+        "Server restarted. Verify the interrupted batch's database outcome before resuming."
+        if uncertain
+        else "Server restarted. Resume the remaining batches when ready."
+    )

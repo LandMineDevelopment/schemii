@@ -95,7 +95,7 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
 
         def recover():
             services.console.recover()
-            state.bulk_jobs.repository.recover()
+            state.bulk_jobs.repository.recover(metadata.serving)
             state.ai_service.recover_interrupted()
             state.schemoo_ai.store.prune(True)
             state.schemer_ai.store.prune(True)

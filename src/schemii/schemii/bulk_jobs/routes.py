@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.api.errors import ApiProblem
-from .models import JobCreate, JobCommand, ReconcileCommand, ResumeCommand
+from .models import JobCreate, JobCommand, ReconcileCommand, ResumeCommand, SubmissionKey
 from .service import BulkJobService
 from contextlib import contextmanager
 
@@ -30,10 +30,14 @@ def list_jobs(workspace_id: str, request: Request, principal: Principal = Depend
 
 @router.post("", status_code=201)
 def create_job(workspace_id: str, body: JobCreate, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
-    jobs = service(request)
     with map_errors():
-        value = jobs.create_started(principal.user_id, workspace_id, body)
-    return value
+        return service(request).submit(principal.user_id, workspace_id, body)
+
+
+@router.post("/resolve-submission")
+def resolve_submission(workspace_id: str, body: SubmissionKey, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
+    with map_errors():
+        return service(request).resolve_submission(principal.user_id, workspace_id, body.submission_key)
 
 
 @router.get("/{job_id}")
@@ -50,10 +54,8 @@ def cancel_job(workspace_id: str, job_id: str, body: JobCommand, request: Reques
 
 @router.post("/{job_id}/resume")
 def resume_job(workspace_id: str, job_id: str, body: ResumeCommand, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
-    jobs = service(request)
     with map_errors():
-        value = jobs.resume_started(principal.user_id, workspace_id, job_id, body)
-    return value
+        return service(request).submit(principal.user_id, workspace_id, body, job_id)
 
 
 @router.post("/{job_id}/reconcile")

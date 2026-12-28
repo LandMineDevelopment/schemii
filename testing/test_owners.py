@@ -349,6 +349,9 @@ def exercise(report, stage, deadline):
                 assert response.json()["persistence"] == "durable"
 
         # The real serving lifespan has ended. These owners only open repositories.
+        with stage("bulk-admission"):
+            from test_bulk_admission import durable
+            owners.call(initial, durable, packages)
         with stage("shared-profile"):
             profile = owners.call(initial, seed, count)[initial[0]]
             owners.call(initial, marker, "old", 2)

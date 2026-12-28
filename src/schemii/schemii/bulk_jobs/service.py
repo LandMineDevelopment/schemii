@@ -73,37 +73,64 @@ class BulkJobService:
         self.capacity = threading.BoundedSemaphore(2)
         self.closed = False
 
-    def _admit(self):
-        if self.closed or not self.capacity.acquire(blocking=False):
-            raise ApiProblem(409, "bulk_job_capacity", "Two bulk jobs are already active. Wait for one to finish before starting another.")
+    def submit(self, owner, workspace, body, identifier=None):
+        """A duplicate returns its job even if no local worker is available."""
+        settings = self.console._validate_settings_revision(owner, body.expected_settings_revision)
+        target, binding = self._target(owner, workspace, body.expected_workspace_revision)
+        placement = binding.identity.resource.backend
+        if identifier is None:
+            dialect = console_dialect(placement)
+            for batch in body.batches:
+                self.validate_batch(dialect, batch.sql, settings.statement_limit)
 
-    def create_started(self, owner, workspace, body):
+        def review(saved):
+            if saved is None:
+                timestamp = now()
+                return dict(
+                    id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
+                    consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
+                    settingsRevision=body.expected_settings_revision, target=_reviewed_target(target, binding),
+                    name=body.name, revision=1, status="queued", createdAt=timestamp,
+                    updatedAt=timestamp, elapsedMs=0, activeSince=None, errorMessage=None,
+                    batches=[dict(sql=b.sql, status="pending", errorMessage=None, executionId=None)
+                             for b in body.batches],
+                )
+            if saved["status"] not in {"paused", "failed"} or any(
+                batch["status"] not in {"failed", "committed", "pending"} for batch in saved["batches"]
+            ):
+                raise ApiProblem(409, "bulk_job_not_resumable", "Resolve any uncertain batch before resuming.")
+            _review_resume(saved, target, binding)
+            saved["workspaceRevision"] = body.expected_workspace_revision
+            saved["settingsRevision"] = body.expected_settings_revision
+            for batch in saved["batches"]:
+                if batch["status"] == "failed":
+                    batch["status"] = "pending"
+            saved["status"] = "queued"
+            saved["errorMessage"] = None
+            touch(saved)
+            return saved
+
         with self.lock:
-            self._admit()
+            available = not self.closed and identifier not in self.active and self.capacity.acquire(blocking=False)
             try:
-                value = self.create(owner, workspace, body)
-                self.executor.submit(self._run_admitted, owner, workspace, value["id"])
-                return value
-            except Exception:
-                self.capacity.release()
-                raise
+                value, accepted = self.repository.submit(
+                    owner, workspace, body, placement, review, identifier=identifier, available=available,
+                )
+                if accepted:
+                    self.executor.submit(self._run_admitted, owner, workspace, value["id"], value["revision"])
+                    available = False  # The worker now owns this permit.
+                return self.public(value)
+            finally:
+                if available:
+                    self.capacity.release()
 
-    def resume_started(self, owner, workspace, identifier, body):
-        with self.lock:
-            self._admit()
-            try:
-                value = self.command(owner, workspace, identifier, body.expected_revision, "resume",
-                                     workspace_revision=body.expected_workspace_revision,
-                                     settings_revision=body.expected_settings_revision)
-                self.executor.submit(self._run_admitted, owner, workspace, identifier)
-                return value
-            except Exception:
-                self.capacity.release()
-                raise
+    def resolve_submission(self, owner, workspace, key):
+        self._authorize(owner, workspace)
+        return self.repository.resolve(owner, workspace, key)
 
-    def _run_admitted(self, owner, workspace, identifier):
+    def _run_admitted(self, owner, workspace, identifier, revision):
         try:
-            self.run(owner, workspace, identifier)
+            self.run(owner, workspace, identifier, revision)
         finally:
             self.capacity.release()
 
@@ -143,22 +170,6 @@ class BulkJobService:
         check_query_authority()
         return target, binding
 
-    def create(self, owner, workspace, body):
-        settings = self.console._validate_settings_revision(owner, body.expected_settings_revision)
-        target, binding = self._target(owner, workspace, body.expected_workspace_revision)
-        # Validate the entire plan before any SQL is submitted.
-        dialect = console_dialect(binding.identity.resource.backend)
-        for batch in body.batches:
-            self.validate_batch(dialect, batch.sql, settings.statement_limit)
-        timestamp = now()
-        value = dict(id="bjob_" + secrets.token_hex(16), ownerId=owner, workspaceId=workspace,
-                     consoleId=body.console_id, workspaceRevision=body.expected_workspace_revision,
-                     settingsRevision=body.expected_settings_revision, target=_reviewed_target(target, binding),
-                     name=body.name.strip(), revision=1, status="queued", createdAt=timestamp,
-                     updatedAt=timestamp, elapsedMs=0, activeSince=None, errorMessage=None,
-                     batches=[dict(sql=b.sql, status="pending", errorMessage=None, executionId=None) for b in body.batches])
-        return self.public(self.repository.create(value))
-
     @staticmethod
     def validate_batch(dialect, sql, limit):
         try:
@@ -167,7 +178,15 @@ class BulkJobService:
             raise ApiProblem(422, error.code, str(error)) from error
 
     def public(self, value):
-        result = {k: v for k, v in value.items() if k not in {"ownerId", "target", "workspaceRevision", "settingsRevision", "activeSince"}}
+        result = {key: value[key] for key in (
+            "id", "workspaceId", "consoleId", "name", "status", "revision", "createdAt", "updatedAt",
+            "elapsedMs", "errorMessage",
+        )}
+        result["batches"] = [
+            {key: batch[key] for key in (
+                "sql", "status", "errorMessage", "executionId", "committedAt", "reconciledAt", "reconciledOutcome",
+            ) if key in batch} for batch in value["batches"]
+        ]
         if value["activeSince"]:
             result["elapsedMs"] += max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(value["activeSince"])).total_seconds() * 1000))
         result["completedBatches"] = sum(b["status"] == "committed" for b in value["batches"])
@@ -188,12 +207,8 @@ class BulkJobService:
             jobs.append(summary)
         return {"jobs": jobs}
 
-    def command(self, owner, workspace, identifier, revision, action, outcome=None, workspace_revision=None, settings_revision=None):
+    def command(self, owner, workspace, identifier, revision, action, outcome=None):
         self._authorize(owner, workspace)
-        reviewed_target = None
-        if action == "resume" and workspace_revision is not None and settings_revision is not None:
-            reviewed_target = self._target(owner, workspace, workspace_revision)
-            self.console._validate_settings_revision(owner, settings_revision)
         with self.lock:
             def update(value):
                 status = value["status"]
@@ -204,31 +219,17 @@ class BulkJobService:
                 else:
                     if identifier in self.active:
                         raise ApiProblem(409, "bulk_job_active", "Wait for the active worker to stop before continuing.")
-                    if action == "resume":
-                        if status not in {"paused", "failed"} or any(
-                            batch["status"] not in {"failed", "committed", "pending"} for batch in value["batches"]
-                        ):
-                            raise ApiProblem(409, "bulk_job_not_resumable", "Resolve any uncertain batch before resuming.")
-                        if reviewed_target is None:
-                            raise ApiProblem(422, "bulk_resume_review_required", "Review current workspace and settings revisions before resuming.")
-                        _review_resume(value, *reviewed_target)
-                        value["workspaceRevision"] = workspace_revision
-                        value["settingsRevision"] = settings_revision
-                        for batch in value["batches"]:
-                            if batch["status"] == "failed":
-                                batch["status"] = "pending"
-                        value["status"] = "queued"
-                        value["errorMessage"] = None
-                    elif action == "reconcile":
-                        if status != "reconciliation_required":
-                            raise ApiProblem(409, "bulk_reconciliation_not_required", "This job has no uncertain batch.")
-                        batch = next(b for b in value["batches"] if b["status"] == "uncertain")
-                        batch["status"] = "committed" if outcome == "committed" else "pending"
-                        batch["reconciledAt"] = now()
-                        batch["reconciledOutcome"] = outcome
-                        batch["errorMessage"] = None
-                        value["status"] = "completed" if all(b["status"] == "committed" for b in value["batches"]) else "paused"
-                        value["errorMessage"] = None
+                    if action != "reconcile":
+                        raise ApiProblem(422, "bulk_review_required", "A new review is required.")
+                    if status != "reconciliation_required":
+                        raise ApiProblem(409, "bulk_reconciliation_not_required", "This job has no uncertain batch.")
+                    batch = next(b for b in value["batches"] if b["status"] == "uncertain")
+                    batch["status"] = "committed" if outcome == "committed" else "pending"
+                    batch["reconciledAt"] = now()
+                    batch["reconciledOutcome"] = outcome
+                    batch["errorMessage"] = None
+                    value["status"] = "completed" if all(b["status"] == "committed" for b in value["batches"]) else "paused"
+                    value["errorMessage"] = None
                 touch(value)
             value = self.repository.change(owner, workspace, identifier, update, revision)
             if action == "cancel" and identifier in self.active:
@@ -244,12 +245,12 @@ class BulkJobService:
                 raise ApiProblem(409, "bulk_job_active", "Wait for the worker to stop before deleting this job.")
             self.repository.delete(owner, workspace, identifier, revision)
 
-    def run(self, owner, workspace, identifier):
+    def run(self, owner, workspace, identifier, revision):
         with self.lock:
             if identifier in self.active:
                 return
             value = self.repository.get(owner, workspace, identifier)
-            if value["status"] != "queued":
+            if value["status"] != "queued" or value["revision"] != revision:
                 return
             if self.closed:
                 self.command(owner, workspace, identifier, value["revision"], "cancel")
