@@ -8,11 +8,9 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
-from psycopg.pq import TransactionStatus
-
 from schemii.common.errors import MetadataStorageUnavailableError
 
-from .database import MetadataConnectionFactory, packaged_migrations
+from .database import MetadataConnectionFactory, packaged_migrations, transaction_active
 
 # Bootstrap, upgrade and single-serving all exclude a concurrent join. Cluster
 # members release their shared advisory lock at the end of the join transaction.
@@ -216,7 +214,7 @@ class Membership:
         """
         self._check_ref(ref)
         self._gate(cursor)
-        if cursor.connection.info.transaction_status != TransactionStatus.INTRANS:
+        if not transaction_active(cursor):
             raise MembershipLost("A fenced action requires a transaction")
         cursor.execute(
             """
