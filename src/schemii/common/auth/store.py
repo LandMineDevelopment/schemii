@@ -1,9 +1,11 @@
 """Transactional account storage; PostgreSQL is authoritative on every request."""
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from threading import Event, Lock, RLock
+from typing import Literal
 from weakref import WeakValueDictionary
 import hashlib
 import json
@@ -14,10 +16,18 @@ from schemii.common.connections.operations import GrantLifetime, TargetPermissio
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.database import MetadataConnectionFactory
 
+from .records import AccountRow, AuthState, Role, RoleRow, User
+
 PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
 SCHEMER_AUTHOR = 'schemer:author'
 WORKING_FLAGS = ('allow_row_updates', 'allow_schema_changes', 'allow_schema_apply', 'allow_import', 'allow_ai_write')
 FILE_FLAGS = ('allow_analytics', 'allow_ai', *WORKING_FLAGS)
+_GRANT_TABLES: tuple[tuple[Literal["connections", "dashboards"], str, tuple[str, ...]], ...] = (
+    ("connections", "auth_role_connections", ("connection_id", "owner_id", "allow_authoring", *FILE_FLAGS)),
+    ("dashboards", "auth_role_dashboards", (
+        "dashboard_id", "owner_id", "connection_id", "connection_owner_id", "can_export", "can_drill",
+    )),
+)
 
 
 def _authoring_capabilities(product, connection_id, required):
@@ -155,9 +165,9 @@ class AuthStore:
         self._observed: WeakValueDictionary[tuple[str, str, str, str | None], _GrantHistory] = WeakValueDictionary()
         self._observed_lock = Lock()
         self.lock = RLock()
-        self.state = {"users": {}, "sessions": {}, "roles": {}, "attempts": {}, "audit": []}
-        self.user_ids_by_name = {}
-        self._role_ids_by_user = None
+        self.state: AuthState = {"users": {}, "sessions": {}, "roles": {}, "attempts": {}, "audit": []}
+        self.user_ids_by_name: dict[str, str] = {}
+        self._role_ids_by_user: dict[str, list[str]] | None = None
         self._expiry_after = {"auth_sessions": "", "auth_login_attempts": ""}
 
     def observe_grants(self, actor, product, key, dashboard_id=None):
@@ -199,7 +209,7 @@ class AuthStore:
         return committed if lost else notify
 
     @contextmanager
-    def transaction(self, write=False):
+    def transaction(self, write: bool = False) -> Iterator[AuthState]:
         if self.factory is None:
             with self.lock:
                 state = deepcopy(self.state)
@@ -207,13 +217,13 @@ class AuthStore:
                 if write:
                     # Secondary keys on the memory store, published under the same
                     # lock as the records. Never store a resolved session or rights.
-                    users = {u["username"]: key for key, u in state["users"].items()}
-                    memberships = {}
+                    user_ids_by_name = {u["username"]: key for key, u in state["users"].items()}
+                    memberships: dict[str, list[str]] = {}
                     for key, role in state["roles"].items():
                         for member in role["user_ids"]:
                             memberships.setdefault(member, []).append(key)
                     committed = self._grant_change(self.state, state)
-                    self.user_ids_by_name = users
+                    self.user_ids_by_name = user_ids_by_name
                     self._role_ids_by_user = memberships
                     self.state = state
                     if committed:
@@ -227,24 +237,32 @@ class AuthStore:
                 else:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 cursor.execute("SELECT a.*, u.display_name FROM metadata.auth_accounts a JOIN metadata.users u ON u.id=a.user_id")
-                users = {r['user_id']: {**r, 'id': r['user_id']} for r in cursor.fetchall()}
+                account: AccountRow
+                users: dict[str, User] = {}
+                for account in cursor.fetchall():
+                    users[account['user_id']] = {**account, 'id': account['user_id']}
                 cursor.execute("SELECT * FROM metadata.auth_sessions WHERE expires_at > extract(epoch from now())")
                 sessions = {r['token_hash']: r for r in cursor.fetchall()}
                 cursor.execute("SELECT * FROM metadata.auth_roles ORDER BY name")
-                roles = {r['id']: {**r, 'user_ids': [], 'connections': [], 'dashboards': []} for r in cursor.fetchall()}
+                role_row: RoleRow
+                roles: dict[str, Role] = {}
+                for role_row in cursor.fetchall():
+                    roles[role_row['id']] = {**role_row, 'user_ids': [], 'connections': [], 'dashboards': []}
                 cursor.execute("SELECT * FROM metadata.auth_user_roles")
                 for row in cursor.fetchall(): roles[row['role_id']]['user_ids'].append(row['user_id'])
-                for table, key in [('auth_role_connections', 'connections'), ('auth_role_dashboards', 'dashboards')]:
+                for collection, table, _ in _GRANT_TABLES:
                     cursor.execute('SELECT * FROM metadata.' + table)
                     for row in cursor.fetchall():
-                        role = row.pop('role_id')
-                        roles[role][key].append(row)
+                        role_id = row.pop('role_id')
+                        roles[role_id][collection].append(row)
                 cursor.execute('SELECT * FROM metadata.auth_login_attempts WHERE expires_at > extract(epoch from now())')
                 attempts = {r['username']: r for r in cursor.fetchall()}
                 state = {'users': users, 'sessions': sessions, 'roles': roles, 'attempts': attempts, 'audit': []}
-                before = deepcopy(state) if write else None
+                if not write:
+                    yield state
+                    return
+                before = deepcopy(state)
                 yield state
-                if not write: return
                 for user in state['users'].values():
                     if user == before['users'].get(user['id']): continue
                     cursor.execute("INSERT INTO metadata.users(id,display_name) VALUES(%s,%s) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name", (user['id'], user['display_name']))
@@ -280,16 +298,13 @@ class AuthStore:
                         cursor.execute('DELETE FROM metadata.auth_user_roles WHERE role_id=%s AND user_id=%s',(role['id'],user_id))
                     for user_id in set(role['user_ids']) - set(previous['user_ids'] if previous else []):
                         cursor.execute('INSERT INTO metadata.auth_user_roles(user_id,role_id) VALUES(%s,%s)',(user_id,role['id']))
-                    for key, table, columns in [
-                        ('connections','auth_role_connections',('connection_id','owner_id','allow_authoring',*FILE_FLAGS)),
-                        ('dashboards','auth_role_dashboards',('dashboard_id','owner_id','connection_id','connection_owner_id','can_export','can_drill')),
-                    ]:
-                        if previous and role[key] == previous[key]:
+                    for collection, table, columns in _GRANT_TABLES:
+                        if previous and role[collection] == previous[collection]:
                             continue
                         cursor.execute('DELETE FROM metadata.'+table+' WHERE role_id=%s',(role['id'],))
                         names = ','.join(('role_id', *columns))
                         placeholders = ','.join(['%s'] * (len(columns) + 1))
-                        for grant in role[key]:
+                        for grant in role[collection]:
                             cursor.execute(
                                 f'INSERT INTO metadata.{table} ({names}) VALUES ({placeholders})',
                                 (role['id'], *(grant[column] for column in columns)),

@@ -15,13 +15,18 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
-    computed_field,
     field_validator,
     model_validator,
 )
 from pydantic.alias_generators import to_camel
 
 from schemii.common.backends import TargetOperation
+
+if TYPE_CHECKING:
+    # Bare @computed_field wraps the getter in a read-only property.
+    from builtins import property as computed_field
+else:
+    from pydantic import computed_field
 
 ConnectionId = Annotated[str, Field(strict=True, pattern=r"^(?:pg|file|sqlite|work)_[0-9a-f]{32}$")]
 ConnectionMode = Literal["server", "read_only", "read_write"]
@@ -215,6 +220,7 @@ class ResolvedFile(ManagedProfile, ABC):
 
 
 class ManagedWorkingProfile(ManagedWorkingMetadata, ManagedProfile):
+    backend: Literal["sqlite"]
     id: str = Field(strict=True, pattern=r"^work_[0-9a-f]{32}$")
 
     @property
@@ -232,6 +238,7 @@ class ResolvedWorkingCopy(ManagedWorkingProfile, ResolvedFile):
 class ManagedSnapshotProfile(ManagedSnapshotMetadata, ManagedProfile):
     """Public metadata for one immutable, Schemii-owned snapshot binding."""
 
+    backend: Literal["sqlite"]
     id: str = Field(strict=True, pattern=r"^sqlite_[0-9a-f]{32}$")
     mode: Literal["read_only"] = "read_only"
 
@@ -381,12 +388,10 @@ class ConnectionDescription(_ConnectionModel):
     can_check_outcome: bool = False
 
     @computed_field
-    @property
     def database(self) -> str:
         return self.profile.database
 
     @computed_field
-    @property
     def generation(self) -> str | None:
         # Preserve all 63 bits through JavaScript without changing legacy profiles.
         if isinstance(self.profile, (ManagedSnapshotProfile, ManagedFileProfile)):
