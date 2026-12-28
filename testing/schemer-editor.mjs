@@ -102,6 +102,20 @@ await offlineReport(response, async page => {
     - document.querySelector('.dashboard-library').getBoundingClientRect().bottom);
   assert.ok(gap > 0 && gap < 30);
 
+  // Retiring the session between a model read and the create command
+  // must close the editor without sending another dashboard mutation.
+  await button('Create dashboard').click();
+  await page.getByLabel('Dashboard name').fill('Retired draft');
+  await choose('Schemoo model', 'Order books');
+  await page.route('**/api/v1/schemoo/models/m', async route => {
+    await page.evaluate(() => window.dispatchEvent(new Event('schemii:sessionchange')));
+    await route.fulfill({ json: model });
+  }, { times: 1 });
+  await page.locator('.dashboard-dialog .primary').click();
+  await expect(page.locator('.dashboard-dialog')).toHaveCount(0);
+  await page.waitForLoadState('networkidle');
+  assert.equal(posts, 1);
+
   viewer = true; created = null;
   await page.goto('https://schemer.invalid/schemer');
   await expect(button('Refresh dashboard')).toBeVisible();

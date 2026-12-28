@@ -9,16 +9,18 @@ function revealEntry(host, reveal) {
   host.scrollBy(offset('left', 'right'), offset('top', 'bottom'));
 }
 
-export function createDashboardLibrary(host, navigate) {
+export function createDashboardLibrary(host, navigate, signal) {
   // Resizing the rail can move the current entry out of view when the list
   // becomes a horizontal strip. Don't reset manual browsing on a data refresh.
   let width;
-  new ResizeObserver(([entry]) => {
+  const observer = new ResizeObserver(([entry]) => {
     if (entry.contentRect.width === width) return;
     width = entry.contentRect.width;
     const current = host.querySelector('[aria-current=page]');
     if (current) revealEntry(host, current);
-  }).observe(host);
+  });
+  observer.observe(host);
+  signal.addEventListener('abort', () => observer.disconnect(), { once: true });
 
   return function render(library, selected, author, blocked) {
     const previous = [...host.children];
