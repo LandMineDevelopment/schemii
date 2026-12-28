@@ -42,7 +42,8 @@ class Peer:
         body = body or {}
         self.pool.sent.append((self.runtime, path, body.get("id")))
         if path == "/claims":
-            return {"id": str(uuid4())}
+            self.pool.last_claim = str(uuid4())
+            return {"id": self.pool.last_claim}
         if path == "/claims/stop":
             return {"status": "joined"}
         if path == "/models":
@@ -132,6 +133,7 @@ def cancel_unavailable(state, issued):
     for _ in range(3):
         login(state)
     assert refused(ApiProblem, login, state).code == "pi_login_capacity"
+    assert pool.sent[-1] == (ref, "/claims/stop", pool.last_claim)
     assert cancel(ticket, request, actor) == {"status": "cancelled"}
     state.pi.reap()
 

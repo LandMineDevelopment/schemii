@@ -1,6 +1,6 @@
 """App-only directory of live Pi calls. Never hold a cursor across private I/O."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from uuid import UUID, uuid4
 
 from schemii.common.ai.credential_lease import CredentialChanged
@@ -15,6 +15,28 @@ def _expired():
     return ApiProblem(
         404, "pi_login_missing", "This sign-in is unavailable. Start a fresh sign-in."
     )
+
+
+def _stop_claim(client, actor, kind, ticket):
+    receipt = client.call(
+        "/claims/stop",
+        {"operation": kind, "owner": actor, "id": str(ticket)},
+        timeout=1,
+    )
+    return receipt.get("status") == "joined"
+
+
+@contextmanager
+def _claim(client, actor, kind):
+    ticket = client.call("/claims", {"owner": actor, "operation": kind})["id"]
+    try:
+        yield ticket
+    except BaseException:
+        # No provider work has been sent. Release only after metadata rollback.
+        # The short native deadline covers a lost withdrawal acknowledgement.
+        with suppress(ApiProblem):
+            _stop_claim(client, actor, kind, ticket)
+        raise
 
 
 class PiBindings:
@@ -114,23 +136,22 @@ class PiBindings:
         ):
             raise MembershipLost("A running turn is required")
         client = self.pool.select(kind, lease.provider_id, model)
-        request = UUID(
-            client.call("/claims", {"owner": actor, "operation": kind})["id"]
-        )
+        with _claim(client, actor, kind) as ticket:
+            request = UUID(ticket)
 
-        def bind(cursor):
-            self._insert(
-                cursor,
-                client,
-                kind,
-                actor,
-                request,
-                timeout + 5,
-                lease=lease,
-                parent=parent,
-            )
+            def bind(cursor):
+                self._insert(
+                    cursor,
+                    client,
+                    kind,
+                    actor,
+                    request,
+                    timeout + 5,
+                    lease=lease,
+                    parent=parent,
+                )
 
-        lease.dispatch(timeout, bind=bind)
+            lease.dispatch(timeout, bind=bind)
         return client, request
 
     def finish(self, cursor, reference, request):
@@ -228,10 +249,7 @@ class PiBindings:
         actor = body["owner"]
         if path == "/logins":
             client = self.pool.select("login")
-            ticket = client.call("/claims", {"operation": "login", "owner": actor})[
-                "id"
-            ]
-            with self._cursor() as c:
+            with _claim(client, actor, "login") as ticket, self._cursor() as c:
                 c.execute(
                     """SELECT 1 FROM metadata.ai_credentials WHERE owner_id=%s
                        AND credential_id='codex-prototype' AND provider_id='openai-codex'
@@ -329,16 +347,7 @@ class PiBindings:
         if not row["joined"] and row["operation"] != "models":
             try:
                 client = self.pool.resolve(RuntimeRef(row["pi_route"], row["pi_boot"]))
-                receipt = client.call(
-                    "/claims/stop",
-                    {
-                        "operation": row["operation"],
-                        "id": str(row["id"]),
-                        "owner": row["actor"],
-                    },
-                    timeout=1,
-                )
-                if receipt.get("status") != "joined":
+                if not _stop_claim(client, row["actor"], row["operation"], row["id"]):
                     return False
             except ApiProblem:
                 return False
