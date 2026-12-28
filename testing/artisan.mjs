@@ -350,7 +350,16 @@ async function sweep(browser, width, mobile) {
     ["workspaces", "[data-open]", "#workspaces-dialog .workspace-empty"],
     ["connections", "[data-connect]", '#connections-count:text-is("0 connections")'],
   ]) {
+    // The workspace list can already be empty while diagram discovery is in flight.
+    // Wait for this opening's response and render before Escape retires the picker.
+    const discovery = name === "workspaces" && page.waitForResponse(response =>
+      response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/schemii/snapshot-workspaces");
     await locate(`.workspace-welcome ${trigger}`).click();
+    if (discovery) {
+      const diagrams = await discovery;
+      assert(Array.isArray((await diagrams.json()).workspaces));
+      await expect(locate("#snapshot-reload")).toBeEnabled();
+    }
     await view(name, ready);
     await page.keyboard.press("Escape");
     await expect(locate("dialog:modal")).toHaveCount(0);

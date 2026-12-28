@@ -1,5 +1,6 @@
 """Offline COPY response and session cleanup regressions. Run with PYTHONPATH=src."""
 
+import asyncio
 import threading
 import unittest
 from contextlib import nullcontext
@@ -7,12 +8,32 @@ from unittest.mock import Mock, patch
 
 import anyio
 
-from schemii.common.backends.errors import ConsoleCancelledError
+from schemii.common.api.errors import ApiProblem
+from schemii.common.backends.errors import ConsoleCancelledError, CommitUncertainError
+from schemii.common.connections.handoff import Intent
+from schemii.common.metadata.membership import MembershipLost
+from schemii.common.query_executions.commands import Commands
+from schemii.product_placement import resolve
+from schemii.schemii.console.copy_upload import transfer
 from schemii.schemii.console.raw_session import (
     RawSessionService,
     SqlCreate,
     download_copy_direct,
 )
+
+
+class SessionPlacementTest(unittest.TestCase):
+    def test_retired_and_blocked_sessions_are_distinct(self):
+        cursor = Mock()
+        for action in ("view", "close"):
+            request = Intent("retained.session." + action, "raw_session", "workspace")
+            cursor.fetchone.return_value = None
+            with self.assertRaises(ApiProblem) as expired:
+                resolve(Mock(), cursor, "actor", None, request)
+            self.assertEqual(expired.exception.status_code, 410)
+            cursor.fetchone.return_value = {"blocked": True}
+            with self.assertRaises(MembershipLost):
+                resolve(Mock(), cursor, "actor", None, request)
 
 
 class CopyDownloadTest(unittest.IsolatedAsyncioTestCase):
@@ -101,6 +122,94 @@ class CopyDownloadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.stream("read"), b"first")
         self.assertEqual(self.ticket["status"], "failed")
         self.raw.cancel.assert_called_once_with()
+
+    def test_previous_stop_does_not_follow_a_reused_session(self):
+        self.manager.claim(self.session)
+        self.session["currentExecutionId"] = "old"
+        revision = self.session["revision"]
+        self.manager.release(self.session)
+        self.manager.claim(self.session)
+        self.session["currentExecutionId"] = "next"
+        self.assertFalse(self.manager.cancel(self.session, execution="old"))
+        self.assertFalse(self.manager.cancel(self.session, revision=revision))
+        self.raw.cancel.assert_not_called()
+        self.assertFalse(self.session["cancelled"].is_set())
+        self.assertTrue(self.manager.cancel(self.session, execution="next"))
+        self.raw.cancel.assert_called_once()
+        self.assertEqual(self.ticket["status"], "ready")
+        self.manager.release(self.session)
+
+    async def test_blocked_upload_joins_after_stop(self):
+        waiting, joined = asyncio.Event(), asyncio.Event()
+
+        async def chunks():
+            try:
+                waiting.set()
+                await asyncio.Future()
+                yield b"never"
+            finally:
+                joined.set()
+
+        self.raw.copy_upload.side_effect = lambda _, data, **kw: next(data)
+        self.ticket.update(direction="upload")
+        request = Mock(stream=chunks)
+        controls = Commands()
+        key = controls.reserve("actor", "upload")
+        live = controls.claim("actor", key, "upload")
+        with live.listen():
+            task = asyncio.create_task(
+                transfer(
+                    self.manager,
+                    self.session,
+                    self.ticket,
+                    request,
+                    None,
+                    None,
+                    nullcontext,
+                )
+            )
+            await asyncio.wait_for(waiting.wait(), 1)
+            self.assertEqual(controls.status("actor", key, stop=True), "requested")
+            with self.assertRaises(ApiProblem) as failure:
+                await asyncio.wait_for(task, 1)
+            self.assertEqual(failure.exception.status_code, 409)
+            self.assertTrue(joined.is_set())
+        live.finish()
+        self.assertEqual(controls.status("actor", key), "confirmed")
+        self.assert_released()
+
+    async def test_late_stop_cannot_overwrite_a_write_outcome(self):
+        controls = Commands()
+        for state in ("completed", "unconfirmed"):
+            self.ticket.update(status="ready", direction="upload")
+            key = controls.reserve("actor", "upload")
+            live = controls.claim("actor", key, "upload")
+
+            def accepted(*args, **kwargs):
+                controls.status("actor", key, stop=True)
+                if state == "unconfirmed":
+                    raise CommitUncertainError(migration=False)
+                return {"command": "COPY 1"}
+
+            self.raw.copy_upload.side_effect = accepted
+            with live.listen():
+                result = transfer(
+                    self.manager,
+                    self.session,
+                    self.ticket,
+                    Mock(),
+                    None,
+                    None,
+                    nullcontext,
+                )
+                if state == "unconfirmed":
+                    with self.assertRaises(ApiProblem) as error:
+                        await result
+                    self.assertEqual(error.exception.status_code, 502)
+                else:
+                    self.assertEqual((await result)["status"], "succeeded")
+            live.finish()
+            self.assertEqual(controls.status("actor", key), state)
 
     async def test_success(self):
         self.assertEqual(await self.stream(), b"firstsecond")

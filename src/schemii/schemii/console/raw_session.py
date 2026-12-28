@@ -20,7 +20,8 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.api.models import ApiModel
 from schemii.common.api.streams import BINARY_DOWNLOAD, BINARY_UPLOAD
 from schemii.common.connections.operations import TargetBinding, TargetOperation
-from schemii.common.errors import MetadataStorageUnavailableError
+from schemii.common.query_executions.commands import checkpoint, interruptible, registered
+from schemii.common.metadata.locations import retaining
 from schemii.common.metadata.models import Principal, get_current_principal
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.adapter import CopyAccess, RawAccess
@@ -28,6 +29,7 @@ from schemii.common.backends.console import ConsoleStatementValidationError
 from schemii.common.backends.errors import ConsoleCancelledError, CommitUncertainError, GatewayError
 from schemii.schemii.ai.source_decision import ApprovedSource, check_retained_sources
 from .copy_download import CopyDownload
+from .copy_upload import transfer
 from .routes import worker_session_check
 from .service import ConsoleServiceError, check_target, console_access_errors
 
@@ -39,6 +41,10 @@ class SessionCreate(ApiModel):
     console_id: str = Field(pattern=r"^con_[0-9a-f]{32}$")
     expected_workspace_revision: Annotated[int, Field(strict=True, ge=1)]
     expected_settings_revision: Annotated[int, Field(strict=True, ge=1)]
+
+
+class RawStop(ApiModel):
+    execution_id: str = Field(pattern=r"^rex_[a-f0-9]{32}$")
 
 
 class SqlCreate(ApiModel):
@@ -132,6 +138,7 @@ class RawSessionService:
             self._validate_target(owner, workspace, target, binding)
 
         raw = None
+        session_id = "raw_" + secrets.token_hex(16)
         try:
             with (
                 _raw_access_errors(),
@@ -140,13 +147,14 @@ class RawSessionService:
                     expected=binding, check_access=check,
                 ) as use,
                 use.adapter.session(target.namespace) as scoped,
+                retaining("session", session_id, workspace, binding, console=body.console_id),
             ):
                 if not isinstance(scoped, RawAccess):
                     raise BackendUnavailableError()
                 raw = scoped.raw(True, row_limit=self.console.settings(owner).row_page_size,
                                  byte_limit=self.console._page_memory_bytes)
                 check()
-                session = dict(id="raw_" + secrets.token_hex(16), owner=owner, workspaceId=workspace,
+                session = dict(id=session_id, owner=owner, workspaceId=workspace,
                                consoleId=body.console_id, target=target, binding=binding, raw=raw, status="open",
                                dialect=use.adapter.dialect,
                                createdAt=now(), lastUsedAt=now(), used=self._clock(),
@@ -300,6 +308,7 @@ class RawSessionService:
         if is_authorized and not is_authorized():
             raise ConsoleCancelledError()
         self._check_access(session, operation)
+        checkpoint()
         if session["cancelled"].is_set():
             raise ConsoleCancelledError()
 
@@ -364,14 +373,20 @@ class RawSessionService:
                 raise ApiProblem(409, "console_session_cancelled", "Database operation cancelled before execution")
             session["operationStarted"] = True
 
-    def cancel(self, session):
+    def cancel(self, session, *, execution=None, revision=None, abandon=False):
         with session["signalLock"]:
-            session.setdefault("cancelled", threading.Event()).set()
-            for ticket in session["tickets"].values():
-                if ticket["status"] == "ready":
-                    ticket.update(status="failed", errorMessage="COPY transfer cancelled before starting")
-            if session["status"] == "running":
+            if (session["status"] != "running"
+                    or execution is not None and session["currentExecutionId"] != execution
+                    or revision is not None and session["revision"] != revision):
+                return False
+            session["cancelled"].set()
+            if session["operationStarted"]:
                 session["raw"].cancel()
+            elif abandon and execution is not None:
+                session["executions"][execution].update(
+                    status="cancelled", errorMessage="Stopped before dispatch", sqlstate="57014")
+                self.release(session)
+            return True
 
     def validate_policy(self, session, body):
         # Commit policies are explicit user conveniences.
@@ -428,6 +443,13 @@ class RawSessionService:
         return execution
 
     def run(self, session, execution, body, is_authorized=None, *, check_session=None):
+        try:
+            with interruptible(lambda: self.cancel(session, execution=execution["id"])):
+                return self._run(session, execution, body, is_authorized, check_session)
+        except ConsoleCancelledError:
+            self.cancel(session, execution=execution["id"], abandon=True)
+
+    def _run(self, session, execution, body, is_authorized, check_session):
         try:
             self.start_reserved(session)
         except ApiProblem as error:
@@ -598,6 +620,9 @@ class RawSessionService:
         with session["signalLock"]:
             if "expectedRevision" in ticket and session["revision"] != body.expected_revision:
                 raise ApiProblem(409, "console_session_changed", "Review the current session revision")
+            # Bind an ordinary ticket to its issuing revision too. A delayed
+            # browser handoff cannot run inside a subsequent transaction.
+            ticket.setdefault("expectedRevision", session["revision"])
             while len(session["tickets"]) >= 20:
                 session["tickets"].popitem(last=False)
             session["tickets"][ticket["id"]] = ticket
@@ -738,7 +763,16 @@ def owned(request, principal, workspace_id, session_id, validate_target=True):
 @router.get("")
 def list_sessions(workspace_id: str, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
     """List this owner's workspace sessions and bounded SQL history in open transactions."""
-    return service(request).list_sessions(principal.user_id, workspace_id)
+    manager = service(request)
+    if directory := getattr(request.app.state.services.connections, "directory", None):
+        manager.console._require_workspace(principal.user_id, workspace_id)
+        with directory.routes.transaction() as cursor:
+            directory.routes.local.guard(cursor, role="api")
+            cursor.execute("""SELECT resource_id FROM metadata.retained_handles
+                              WHERE actor=%s AND kind='session' AND workspace_id=%s
+                              ORDER BY resource_id""", (principal.user_id, workspace_id))
+            return {"sessionIds": [row["resource_id"] for row in cursor.fetchall()]}
+    return manager.list_sessions(principal.user_id, workspace_id)
 
 
 @router.post("", status_code=201)
@@ -770,7 +804,10 @@ def close_session(workspace_id: str, session_id: str, request: Request, principa
 def create_execution(workspace_id: str, session_id: str, body: SqlCreate, request: Request, background_tasks: BackgroundTasks, principal: Principal = Depends(get_current_principal)) -> dict:
     """Run exact human SQL; automatic commit policies apply only when explicitly selected."""
     session = owned(request, principal, workspace_id, session_id)
-    execution = service(request).reserve(session, body)
+    manager = service(request)
+    execution = manager.reserve(session, body)
+    registered(lambda: manager.cancel(session, execution=execution["id"], abandon=True),
+               lambda: execution["status"])
     background_tasks.add_task(service(request).run, session, execution, body,
                               check_session=worker_session_check(request, principal.user_id))
     return execution.copy()
@@ -806,11 +843,11 @@ def get_activity(workspace_id: str, session_id: str, request: Request, principal
 
 
 @router.post("/{session_id}/cancel")
-def cancel_execution(workspace_id: str, session_id: str, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
-    """Signal this exact retained PostgreSQL connection, including COPY operations."""
+def cancel_execution(workspace_id: str, session_id: str, body: RawStop, request: Request, principal: Principal = Depends(get_current_principal)) -> dict:
+    """Stop one reserved or running command, independently of access to its data."""
     session = owned(request, principal, workspace_id, session_id, False)
-    service(request).cancel(session)
-    return service(request).view(session)
+    requested = service(request).cancel(session, execution=body.execution_id)
+    return {"state": "requested" if requested else "unconfirmed"}
 
 
 @router.post("/{session_id}/copy/uploads", status_code=201)
@@ -827,77 +864,8 @@ async def upload_copy(workspace_id: str, session_id: str, ticket_id: str, reques
     ticket = manager.find_ticket(session, ticket_id, "upload")
     check_session = worker_session_check(request, session["owner"])
 
-    def authorize():
-        manager.check_dispatch(session, check_session, ticket=ticket)
-
-    def start():
-        manager._check_access(session, TargetOperation.BULK_IMPORT)
-        manager.authorize_ticket(ticket)
-        with session["signalLock"]:
-            if ticket["status"] != "ready":
-                raise ApiProblem(409, "console_copy_used", "COPY transfer has already started")
-            manager.claim(session, ticket.get("expectedRevision"))
-            ticket["status"] = "running"
-
-    def chunks():
-        iterator = request.stream()
-        try:
-            while True:
-                try:
-                    chunk = anyio.from_thread.run(iterator.__anext__)
-                except StopAsyncIteration:
-                    return
-                authorize()
-                yield chunk
-        finally:
-            anyio.from_thread.run(iterator.aclose)
-
-    def upload():
-        dispatched = False
-        start()
-        try:
-            with manager.scoped(session, authorize) as scoped:
-                manager.prepare_policy(session, copy_policy(ticket), scoped)
-                authorize()
-                dispatched = True
-                accepted = session["raw"].copy_upload(ticket["sql"], chunks(), session=scoped)
-        except CommitUncertainError as error:
-            # The safe outcome remains available even if the data grant just ended.
-            message = "COPY upload outcome is unknown. Check the target table before uploading again to avoid duplicate rows."
-            ticket.update(status="uncertain", errorMessage=message)
-            raise ApiProblem(502, "console_copy_uncertain", message, details={"status": "uncertain"}) from error
-        except BaseException as error:
-            # A database diagnostic may contain input values or protected schema
-            # details. Keep the ticket generic until every delivery check passes.
-            ticket.update(status="failed", errorMessage="COPY upload interrupted")
-            if isinstance(error, ApiProblem) or not isinstance(error, Exception):
-                raise
-            try:
-                with _raw_access_errors():
-                    authorize()
-            except ConsoleCancelledError as stopped:
-                raise ApiProblem(409, "console_session_cancelled", "COPY upload stopped.") from stopped
-            if isinstance(error, GatewayError):
-                ticket["errorMessage"] = str(error)[:2048]
-            raise ApiProblem(422, "console_copy_failed", ticket["errorMessage"]) from error
-        else:
-            # Preserve the accepted write, but withhold its details after a late denial.
-            ticket["status"] = "succeeded"
-            result = manager.ticket_view(ticket)
-            try:
-                authorize()
-            except (ApiProblem, ConsoleServiceError, MetadataStorageUnavailableError, ConsoleCancelledError):
-                return result
-            return result | accepted
-        finally:
-            try:
-                if dispatched:
-                    manager.track_pending(session, ticket["sql"], ticket["status"],
-                                          private=ticket.get("approvedSources") is not None)
-            finally:
-                manager.release(session)
-
-    return await anyio.to_thread.run_sync(upload)
+    return await transfer(manager, session, ticket, request, check_session,
+                          copy_policy(ticket), _raw_access_errors)
 
 
 @router.post("/{session_id}/copy/downloads", status_code=201)

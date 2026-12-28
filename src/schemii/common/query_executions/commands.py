@@ -12,7 +12,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from schemii.common.backends.errors import ConsoleCancelledError
-from .cancellation import QueryCancellationRegistry, check_query_stop
+from .cancellation import QueryCancellationRegistry, check_query_stop, cancellable_query
 from .errors import ConsoleServiceError
 from .watcher import ControlWatcher, Handle, Intent, Observation
 
@@ -187,6 +187,32 @@ def registered(cancel, status):
         live.cancel, live.status = cancel, status
 
 
+def upload_outcome(*, accepted: bool):
+    """A signal cannot revoke acknowledgement or resolve an ambiguous write."""
+    live = _current.get()
+    if live:
+        live.accepted = accepted
+        live.uncertain = not accepted
+
+
+@contextmanager
+def interruptible(cancel):
+    live = _current.get()
+
+    def stop():
+        cancel()
+        if live:
+            live.stopped = True
+
+    try:
+        with cancellable_query(stop):
+            yield
+    except ConsoleCancelledError:
+        if live:
+            live.stopped = True
+        raise
+
+
 def checkpoint():
     """Call outside pins, before dispatch and after waits or native work."""
     live = _current.get()
@@ -202,6 +228,7 @@ class Live:
     stopped: bool = False
     uncertain: bool = False
     completed: bool = False
+    accepted: bool = False
     cancel: Callable | None = None
     status: Callable | None = None
 
@@ -271,7 +298,9 @@ class Live:
                 status = self.status()
                 if status == "cancelled":
                     self.stopped, self.completed = True, False
-                elif status in {"reserved", "running"}:
+                elif status == "succeeded":
+                    self.completed = True
+                elif status in {"reserved", "running", "uncertain"}:
                     self.uncertain, self.completed = True, False
         except ConsoleServiceError:
             self.uncertain, self.completed = True, False
@@ -286,7 +315,7 @@ class Live:
             if not dispatched:
                 item.observed_at = now
                 outcome = "confirmed"
-            elif self.completed:
+            elif self.accepted or self.completed:
                 outcome = "completed"
             elif item.requested_at and self.stopped and not self.uncertain:
                 item.observed_at = now

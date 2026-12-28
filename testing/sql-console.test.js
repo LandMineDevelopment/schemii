@@ -126,9 +126,13 @@ test("late preference reads preserve edits and cannot replace a newer limit or r
   assert.equal(save.disabled, false);
 });
 
+const controlId = "ctl_" + "e".repeat(32);
+const withControl = fetcher => (url, options) => url.endsWith("/query-controls")
+  ? Response.json({ id: controlId }) : fetcher(url, options);
+
 function copyDialog(t, fetcher) {
   const body = controls(t), events = [], errors = [];
-  install(t, "fetch", fetcher);
+  install(t, "fetch", withControl(fetcher));
   install(t, "showSaveFilePicker", async () => ({
     createWritable: () => new WritableStream({
       write(chunk) { events.push(new TextDecoder().decode(chunk)); },
@@ -154,11 +158,13 @@ test("Stop after a partial write interrupts before cancel returns, keeps failure
     if (url.endsWith("/copy/download")) {
       signal = options.signal;
       assert.equal(options.headers["X-Schemii-Copy-Receipt"], "required");
+      assert.equal(options.headers["Query-Control"], controlId);
       return new Response(new ReadableStream({ start(controller) {
         controller.enqueue(new TextEncoder().encode("partial"));
       } }), { headers });
     }
-    if (url.endsWith("/cancel")) return new Promise(resolve => { resolveCancel = resolve; });
+    if (url.endsWith(controlId) && options.method === "DELETE")
+      return new Promise(resolve => { resolveCancel = resolve; });
     return Response.json(session);
   });
   for (const succeeded of [true, false]) {
@@ -170,15 +176,15 @@ test("Stop after a partial write interrupts before cancel returns, keeps failure
     await settle();
     assert.deepEqual(ui.events.splice(0), ["partial", "aborted"]);
     assert.equal(ui.download.disabled, true);
-    assert.deepEqual(calls.splice(0), ["download", "cancel"]);
-    resolveCancel(succeeded ? Response.json(session) : Response.json({ error: { message: "Cancel failed" } }, { status: 503 }));
+    assert.deepEqual(calls.splice(0), ["download", controlId]);
+    resolveCancel(succeeded ? Response.json({ state: "confirmed" }) : Response.json({ error: { message: "Cancel failed" } }, { status: 503 }));
     await Promise.all([transfer, stopping]);
-    assert.deepEqual(calls.splice(0), ["session"]);
+    assert.deepEqual(calls.splice(0), succeeded ? ["session"] : [controlId, "session"]);
     assert.equal(ui.download.disabled, false);
     assert.match(ui.status.textContent, /interrupted/);
     assert.equal(document.activeElement.textContent, "Close");
-    assert.deepEqual(ui.errors.map(error => error.message), succeeded ? [] : ["Cancel failed"]);
-    if (!succeeded) assert.match(ui.error.textContent, /Cancel failed/);
+    assert.equal(ui.errors.length, succeeded ? 0 : 1);
+    if (!succeeded) assert.match(ui.error.textContent, /could not be confirmed/);
   }
 });
 
@@ -238,6 +244,7 @@ test("transactions require a fresh eligible list, recover automatically and reta
   assert.ok(commit.disabled && rollback.disabled);
   commit.onclick();
   assert.equal(body.children.length, 1);
+  await settle();
   answer(Response.json({ error: { message: "Unavailable" } }, { status: 503 }));
   await settle();
   assert.match(body.find(node => node.role === "alert").textContent, /reconnect/);
@@ -246,6 +253,7 @@ test("transactions require a fresh eligible list, recover automatically and reta
   assert.equal(body.children.length, 1);
   async function respond(sessions) {
     const loaded = poll();
+    await settle();
     answer(Response.json({ sessions }));
     await loaded;
   }
@@ -262,6 +270,32 @@ test("transactions require a fresh eligible list, recover automatically and reta
   assert.deepEqual(counts, [null, 1, 1, 0]);
   lookup("Close").onclick();
   await completion;
+});
+
+test("unavailable owner leaves healthy transactions usable without permitting group actions", async t => {
+  const body = controls(t), counts = [];
+  let offline = true;
+  install(t, "fetch", async url => {
+    const id = url.split("/").at(-1);
+    if (id === "sessions") return Response.json({ sessionIds: ["first", "second"] });
+    if (offline && id === "first") return Response.json({ error: { code: "owner_unavailable" } }, { status: 503 });
+    return Response.json({ ...session, id, transactionStatus: "intrans", revision: 1 });
+  });
+  const closed = openConsoleTransactions({ workspaceId: "work", onCount: count => counts.push(count) });
+  const lookup = label => body.find(node => node.textContent === label);
+  await settle();
+  assert.ok(lookup("1 confirmed open · 1 session unavailable"));
+  assert.equal(lookup("Commit").disabled, false);
+  assert.ok(lookup("Commit all").disabled && lookup("Roll back all").disabled);
+  lookup("Commit all").onclick();
+  assert.equal(body.children.length, 1);
+  offline = false;
+  await lookup("Refresh").onclick();
+  assert.ok(lookup("2 open transactions"));
+  assert.ok(!lookup("Commit all").disabled && !lookup("Roll back all").disabled);
+  assert.deepEqual(counts, [null, 2]);
+  lookup("Close").onclick();
+  await closed;
 });
 
 function writeConsole(t, api, confirm = null) {
@@ -301,14 +335,14 @@ test("COPY upload preserves its receipt, returns focus and updates the badge thr
     listRawSessions: async () => ({ sessions: [current] }),
     closeRawSession: async () => { current = session; },
   }, value => { review = value; });
-  install(t, "fetch", async url => {
+  install(t, "fetch", withControl(async url => {
     if (url.endsWith("uploads")) return Response.json({ id: "upload" });
     if (url.endsWith("uploads/upload")) {
       current = { ...session, transactionStatus: "intrans" };
       return Response.json({ command: "COPY 2", transactionStatus: "intrans", status: "succeeded" });
     }
     return Response.json(current);
-  });
+  }));
   ui.editor.setDraft("COPY demo FROM STDIN");
   const closed = ui.copy.onclick();
   await settle();
@@ -339,11 +373,11 @@ test("COPY upload preserves its receipt, returns focus and updates the badge thr
 test("an unresolved COPY state exposes a session check that never executes the draft", async t => {
   let checks = 0;
   const ui = writeConsole(t, { getRawSession: async () => { checks++; return session; }, runRawSql: assert.fail });
-  install(t, "fetch", async url => {
+  install(t, "fetch", withControl(async url => {
     if (url.endsWith("download")) return new Response("data", { headers });
     if (url.endsWith("status")) return Response.json({ status: "succeeded", id: "transfer" });
     return Response.json({ ...session, status: "running" });
-  });
+  }));
   install(t, "showSaveFilePicker", async () => ({ createWritable: () => new WritableStream() }));
   ui.editor.setDraft("COPY demo TO STDOUT");
   const closed = ui.copy.onclick();
@@ -404,7 +438,8 @@ test("Run hands keyboard focus to Stop and back unless the user leaves, and the 
   for (const move of [false, true]) {
     ui.runButton.focus();
     ui.runButton.emit("click");
-    assert.equal(ui.runButton["aria-disabled"], "true");
+    assert.ok(ui.runButton.disabled && ui.runButton.hidden);
+    assert.equal(document.activeElement, ui.cancelButton);
     await settle();
     assert.equal(document.activeElement, ui.cancelButton);
     if (move) ui.draft.focus();

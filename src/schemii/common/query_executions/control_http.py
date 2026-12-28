@@ -38,13 +38,27 @@ _QUERY = re.compile(
 )
 
 
+_RAW = r"/api/v1/schemii/workspaces/[\w-]+/console/sessions/[\w-]+/"
+_FILE = r"/api/v1/schemii/snapshot-workspaces/[\w-]+/reads"
+_DOWNLOAD = re.compile(_RAW + r"copy/downloads/cpy_[a-f0-9]{32}")
+_UPLOAD = re.compile(_RAW + r"copy/uploads/cpy_[a-f0-9]{32}")
+_RAW_COMMAND = re.compile(_RAW + r"(?:executions|explain|copy/download)")
+_READ = re.compile(_FILE + r"(?:/[\w-]+/run)?")
+_FILE_GET = re.compile(_FILE + r"/[\w-]+(?:/export\.csv)?")
+
+
 class Intent(BaseModel, extra="forbid"):
     path: str = Field(max_length=1536)
-    method: Literal["POST", "GET"]
+    method: Literal["POST", "GET", "PUT"]
 
 
 def _allowed(method, path):
-    return (_RESULT if method == "GET" else _QUERY).fullmatch(path)
+    patterns = {
+        "GET": (_RESULT, _DOWNLOAD, _FILE_GET),
+        "PUT": (_UPLOAD,),
+        "POST": (_QUERY, _RAW_COMMAND, _READ),
+    }
+    return any(pattern.fullmatch(path) for pattern in patterns.get(method, ()))
 
 
 def _commands(request) -> Commands:
@@ -138,20 +152,22 @@ class QueryControlMiddleware:
         request = Request(scope, receive)
         method, path = request.method, scope["path"]
         keys = request.headers.getlist("query-control")
-        if not keys and not path.endswith(("/export", "/export.csv")):
+        download = _DOWNLOAD.fullmatch(path)
+        export = download or path.endswith(("/export", "/export.csv"))
+        if not keys and not export:
             return await self.app(scope, receive, send)
         try:
             if (
                 method in {"POST", "GET"}
-                and path.endswith(("/export", "/export.csv"))
+                and export
                 and request.headers.get("content-type", "").startswith(
                     "application/x-www-form-urlencoded"
                 )
-                and (_QUERY.fullmatch(path) or _RESULT.fullmatch(path))
+                and (_allowed("GET", path) or _allowed("POST", path))
             ):
                 form, receive = await _form(request, receive)
                 keys += form
-                if form and _RESULT.fullmatch(path):
+                if form and _allowed("GET", path):
                     method = "GET"
                     scope = dict(scope, method=method)
         except ApiProblem as error:
@@ -162,7 +178,6 @@ class QueryControlMiddleware:
             if (
                 len(keys) != 1
                 or not _ID.fullmatch(keys[0])
-                or method not in ("POST", "GET")
                 or not _allowed(method, path)
             ):
                 raise ApiProblem(422, "control_invalid", "Check the request control.")
@@ -194,7 +209,7 @@ class QueryControlMiddleware:
             headers = message["type"] == "http.response.start"
             if headers:
                 code = message["status"]
-            if code < 400:
+            if code < 400 and not live.accepted:
                 await _work(live.check)
             await send(message)
             if headers:

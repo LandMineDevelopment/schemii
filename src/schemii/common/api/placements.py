@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from urllib.parse import parse_qsl
 
 import anyio
 from fastapi import APIRouter, Depends, Request
@@ -14,7 +15,7 @@ from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import BackendUnavailableError, TargetOperation as Op
 from schemii.common.connections.directory import Directory
 from schemii.common.connections.enrollment import Enrollment
-from schemii.common.connections.handoff import Handoffs, Intent, Resolve
+from schemii.common.connections.handoff import Handoffs, Intent, Pinned, Resolve
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.membership import MembershipLost
@@ -32,6 +33,28 @@ class RequestIntent(ApiModel):
     purpose: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")
     resource: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
     item: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+def _page(request: Request, result: Pinned) -> bytes:
+    values = request.headers.getlist("query-page")
+    if not values:
+        return b""
+    if len(values) != 1 or len(values[0]) > 2048 or result.method != "GET":
+        raise PermissionError
+    parent = result.path.rsplit("/", 2)[-2]
+    if parent == "reads":
+        keys = {"offset", "limit"}
+    elif parent == "results":
+        keys = {"cursor", "page_size"}
+    else:
+        raise PermissionError
+    try:
+        query = values[0].encode("ascii")
+        for key, _ in parse_qsl(values[0], keep_blank_values=True, strict_parsing=True, max_num_fields=2):
+            keys.remove(key)
+    except (KeyError, ValueError):
+        raise PermissionError from None
+    return query
 
 
 class OwnerRequests(Ingress):
@@ -71,6 +94,17 @@ class OwnerRequests(Ingress):
             )
         except (ConnectionTargetForbiddenError, BackendUnavailableError):
             raise MembershipLost() from None
+        upload = isinstance(result, Pinned) and result.method == "PUT"
+        if request.scope.get("copy_upload", False) != upload:
+            raise PermissionError
+        receipt = request.headers.getlist("x-schemii-copy-receipt")
+        if receipt and not (
+            receipt == ["required"] and isinstance(result, Pinned) and result.method == "POST"
+            and result.path.endswith("/copy/download")
+        ):
+            raise PermissionError
+        if isinstance(result, Pinned):
+            return Forward(result.path, result.method, _page(request, result), nullcontext())
         if isinstance(result, Enrollment):
             request.state.enrollment = (result, decision, session)
             return Forward(result.path, "POST", b"", nullcontext())

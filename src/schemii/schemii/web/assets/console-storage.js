@@ -25,13 +25,13 @@ function consoleStorageKey(workspaceId, kind) {
   return `schemii.sql.${kind}.${workspaceId}`;
 }
 
-export function consoleIdForWorkspace(workspaceId) {
+export function consoleIdForWorkspace(workspaceId, { renew = false } = {}) {
   if (!workspaceId) return browserIdentifier("con", 16);
   const key = consoleStorageKey(workspaceId, "console-id");
-  const stored = storedValue(key);
+  const stored = renew ? null : storedValue(key);
   if (/^con_[0-9a-f]{32}$/.test(stored || "")) return stored;
   const identifier = browserIdentifier("con", 16);
-  storeValue(key, identifier);
+  if (!storeValue(key, identifier) && renew) storeValue(key, null);
   return identifier;
 }
 

@@ -27,6 +27,7 @@ from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.backends.budgets import ReadBudget, ReadCancellation
 from schemii.common.backends.files import SnapshotReadError
 from schemii.common.tasks import join
+from schemii.common.query_executions.commands import interruptible
 from schemii.schemii.workspaces.snapshot_routes import Service, WorkspaceId
 from schemii.schemii.workspaces.store import WorkspaceNotFoundError
 
@@ -276,6 +277,11 @@ class _ReadResponse(Response):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         delivery = anyio.CancelScope()
         budget = ReadBudget.start(cancel=_ResponseCancellation(delivery))
+        with interruptible(budget.cancel.cancel):
+            await self._deliver(scope, receive, send, delivery, budget)
+
+    async def _deliver(self, scope: Scope, receive: Receive, send: Send,
+                       delivery: anyio.CancelScope, budget: ReadBudget) -> None:
         reads = self.service.reads
         publication = self.service.publication
         started = False

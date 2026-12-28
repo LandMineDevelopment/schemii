@@ -257,7 +257,7 @@ export function createConsoleRun({
     reset();
     const owner = { generation, session, explain: explain === null ? null : { sql: source, analyze: explain } };
     activity.start();
-    if (!session) command = new QueryControl();
+    command = new QueryControl();
     busy = true;
     updateControls();
     renderStatus("submitting");
@@ -270,7 +270,7 @@ export function createConsoleRun({
       const binding = { consoleId, expectedWorkspaceRevision: current.revision, expectedSettingsRevision: policy.revision };
       let submitted;
       if (session) {
-        submitted = await session.submit(current, binding, source, generation, explain, control);
+        submitted = await session.submit(current, binding, source, generation, explain, control, command);
       } else if (owner.explain) {
         owner.explain.settings = policy;
         submitted = await api.explainConsoleQuery(current.id, { ...binding, sql: source, analyze: explain }, { control: command });
@@ -330,7 +330,7 @@ export function createConsoleRun({
     try {
       const local = command;
       const stop = local && (local.booking || !operationExecutionId) ? local.stop()
-        : execution?.sessionId && execution.id === id ? api.cancelRawSession(current.id, execution.sessionId).then(() => "requested")
+        : execution?.sessionId && execution.id === id ? api.cancelRawSession(current.id, execution.sessionId, id).then(receipt => receipt.state)
         : api.cancelConsoleExecution(current.id, id).then(receiptState);
       settingsRead?.abort();
       if (info) info.stopped = stop.then(state => state === "confirmed", () => false);
@@ -391,7 +391,7 @@ export function createConsoleRun({
   return {
     locked, getGeneration, exclusive, submit, cancel, select, duringOperation, watchExport,
     reset, pause, resume,
-    identify(id) { consoleId = consoleIdForWorkspace(id); },
+    identify(id, options) { consoleId = consoleIdForWorkspace(id, options); },
     get consoleId() { return consoleId; },
     get busy() { return busy; },
     get active() { return operationActive(); },

@@ -73,6 +73,15 @@ export async function queryJson(path, { signal, ...options }) {
   } finally { detach(); }
 }
 
+// File uploads retain their native streaming body and progress events.
+export async function transferRequest(path, method, control, signal, body) {
+  const id = await control.reserve(path, method);
+  const action = await ownerAction(path, method, body, signal);
+  signal?.throwIfAborted();
+  control.ensureActive();
+  return { url: action || path, method: action ? 'POST' : method, headers: { 'Query-Control': id } };
+}
+
 export async function controlledDownload(path, { body, signal, current, control, update }) {
   const method = body === undefined ? 'GET' : 'POST';
   const detach = control.listen(signal);

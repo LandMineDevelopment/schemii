@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 
+import { ApiError } from "#common/http.js";
 import { createSqlConsole } from "../src/schemii/schemii/web/assets/sql-console.js";
 import { api } from "../src/schemii/schemii/web/assets/api.js";
 import { Control, install, library } from "./console-fixture.js";
@@ -145,6 +146,7 @@ test("uncertain restore checks the original session, commits only once and retir
   data.set(key, "replacement");
   closed();
   await settle();
+  assert.equal(typeof writes[0].pop().stop, "function");
   assert.deepEqual(writes, [["work", session.id, "COMMIT", "manual", 7]]);
   assert.equal(data.get(key), "replacement");
 });
@@ -153,8 +155,13 @@ for (const action of ["commit", "rollback"]) test(`${action} needs a fresh revie
   const id = "raw_" + "c".repeat(32), sent = [], errors = [];
   let revision = 3, approve, settings;
   install(t, "sessionStorage", { getItem: key => key.includes("raw-session-id") ? id : null, setItem() {}, removeItem() {} });
-  install(t, "fetch", async (_, { body }) => {
+  install(t, "fetch", async (url, { body, headers }) => {
     const request = JSON.parse(body);
+    if (url.endsWith("/query-controls")) {
+      assert.equal(request.path, `/api/v1/schemii/workspaces/work/console/sessions/${id}/executions`);
+      return Response.json({ id: "ctl_" + "e".repeat(32) });
+    }
+    assert.equal(headers["Query-Control"], "ctl_" + "e".repeat(32));
     sent.push(request);
     if (request.expectedRevision !== revision) {
       return Response.json({ error: { code: "console_session_changed", message: "Transaction changed after review." } }, { status: 409 });
@@ -257,4 +264,55 @@ test("teardown dismisses an open library review and disables its stale confirmat
   assert.equal(modal.open, false);
   await approve.onclick();
   assert.equal(ui.savedQueries.children.length, 0);
+});
+
+for (const lost of [false, true]) test(`saved raw session is ${lost ? "unreachable" : "expired"}`, async t => {
+  const key = "schemii.sql.raw-session-id.work";
+  const consoleKey = "schemii.sql.console-id.work", original = "con_" + "2".repeat(32);
+  const data = new Map([[key, "raw_" + "1".repeat(32)], [consoleKey, original]]);
+  install(t, "sessionStorage", { getItem: k => data.get(k), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) });
+  let review;
+  const calls = [];
+  const ui = consoleUI(t, {
+    createRawSession: async (_, { consoleId }) => {
+      calls.push(consoleId);
+      throw new ApiError("unavailable", { status: 503, code: "owner_unavailable" });
+    },
+    getRawSession: async () => {
+      calls.push("status");
+      throw new ApiError("unavailable", lost ? { status: 503, code: "owner_unavailable" } : { status: 410 });
+    },
+    closeRawSession: async () => calls.push("disconnect"), runRawSql: async () => calls.push("sql"),
+  }, {
+    confirm: decision => { review = decision; }, onError: failure => assert.equal(failure.code, "owner_unavailable"),
+    writeModeToggleButton: new Control(), transactionStatus: new Control(), commitButton: new Control(), rollbackButton: new Control(),
+  });
+  await settle();
+  assert.equal(data.has(key), lost);
+  if (lost) {
+    assert.equal(ui.runButton["aria-label"], "Check session");
+    ui.writeModeToggleButton.emit("click");
+    await settle();
+    assert.match(review.message, /may still be open/);
+    assert.ok(data.has(key));
+    assert.equal(data.get(consoleKey), original);
+    await review.callback();
+    await review.callback();
+  }
+  assert.equal(data.has(key), false);
+  assert.equal(ui.writeModeToggleButton["aria-pressed"], "false");
+  assert.deepEqual(calls.splice(0), lost ? ["status", "status"] : ["status"]);
+  const next = data.get(consoleKey);
+  assert.match(next, /^con_[0-9a-f]{32}$/);
+  assert.equal(next !== original, lost);
+  for (const reload of [false, true]) {
+    if (reload) {
+      ui.editor.syncWorkspace(null);
+      ui.editor.syncWorkspace(ui.workspace);
+      await settle();
+    }
+    ui.writeModeToggleButton.emit("click");
+    await ui.editor.run();
+    assert.deepEqual(calls.splice(0), [next]);
+  }
 });

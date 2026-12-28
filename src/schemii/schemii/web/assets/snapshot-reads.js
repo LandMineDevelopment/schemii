@@ -1,5 +1,6 @@
 import { createQueryPlanView, MAX_PLAN_NODES, parseQueryPlan } from "#common/query-plan.js";
 import { downloadContent } from "#common/ui.js";
+import { stopText } from "#common/query-control.js";
 import { snapshotReadApi, SNAPSHOT_PAGE_SIZE } from "./api.js";
 import { renderSnapshotPage, validSnapshotPage } from "./snapshot-results.js";
 
@@ -39,7 +40,7 @@ const remaining = read => Math.min(read.expiresAt - Date.now(), read.deadline - 
 // A reservation, its run, and every delivery share one cancellation boundary.
 // Retire on replacement even if a response wins the race with abort().
 export function createSnapshotReader(api, { workspace, render, invalidate, canExplain, download = downloadContent }) {
-  let active = null;
+  let active = null, revision = 0;
   let busy = null;
   let page = null;
   let notice = "";
@@ -64,7 +65,18 @@ export function createSnapshotReader(api, { workspace, render, invalidate, canEx
     }
   }
 
+  async function stop() {
+    const read = active;
+    if (!read || !busy) return;
+    const outcome = api.stop?.(read.controller.signal);
+    clear(stopText("requested"));
+    const expected = revision;
+    const state = await outcome;
+    if (revision === expected && !active && workspace() === read.workspace) update(null, stopText(state));
+  }
+
   function clear(notice = "") {
+    revision++;
     const read = active;
     active = page = null;
     if (read) {
@@ -186,7 +198,7 @@ export function createSnapshotReader(api, { workspace, render, invalidate, canEx
     });
   }
 
-  return { run, turn, exportCsv, clear, refresh,
+  return { run, turn, exportCsv, stop, clear, refresh,
     canDownload: record => record === page && active && current(active) };
 }
 
@@ -291,7 +303,7 @@ export function bindSnapshotReads({ workspace, invalidate, canExport, canExplain
   get("run").addEventListener("click", () => run());
   get("explain").addEventListener("click", () => run(true));
   get("retry").addEventListener("click", () => run());
-  cancel.addEventListener("click", () => reader.clear("Cancellation requested."));
+  cancel.addEventListener("click", () => reader.stop());
   get("previous").addEventListener("click", () => reader.turn(-1));
   get("next").addEventListener("click", () => reader.turn(1));
   get("export").addEventListener("click", () => { if (canExport()) reader.exportCsv(); });

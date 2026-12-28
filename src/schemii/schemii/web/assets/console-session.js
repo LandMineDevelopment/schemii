@@ -11,6 +11,8 @@ function transactionOpen(transaction) {
 
 function sessionOpen(session) { return Boolean(session && session.status !== "closed"); }
 
+function sessionGone(error) { return error instanceof ApiError && [404, 410].includes(error.status); }
+
 function sessionUncertain(session) { return sessionOpen(session) && !sessionSettled(session); }
 
 // Mounted only for the writable console. Raw session controls share the
@@ -110,7 +112,7 @@ export function createConsoleSession({
     try {
       next = await api.getRawSession(current.id, id, { signal: scope.signal });
     } catch (error) {
-      if (!(error instanceof ApiError && [404, 410].includes(error.status))) throw error;
+      if (!sessionGone(error)) throw error;
       next = null;
     }
     if (expected !== getGeneration() || transaction?.id !== id) return;
@@ -127,9 +129,14 @@ export function createConsoleSession({
     });
     if (expected !== getGeneration()) return;
     const unknown = transaction?.status === "open" && transaction.transactionStatus === "unknown";
-    if (onUnknown && (failure || unknown)) return onUnknown(transaction);
+    if (onUnknown && (failure || unknown)) return onUnknown(transaction, failure);
     if (failure) return onError(failure);
     void refreshBadge();
+    if (!sessionOpen(transaction)) {
+      isWrite = false;
+      updateControls();
+      return showToast("The session ended. Verify the last transaction before repeating any work.");
+    }
     showToast(sessionUncertain(transaction)
       ? "Session status is still unconfirmed. Check again before continuing."
       : "Session refreshed. Review the transaction before continuing.");
@@ -147,15 +154,16 @@ export function createConsoleSession({
     return transaction;
   }
 
-  async function submit(current, binding, source, owner, explain, control) {
+  async function submit(current, binding, source, owner, explain, control, command) {
     const commitMode = control ? "manual" : bar.selectedCommitMode();
     // Finish only the reviewed session. Never reopen it after the settings read.
     const session = control?.reviewed ?? await ensure(current, binding, owner);
+    command?.ensureActive();
     if (!session || owner !== getGeneration()) return null;
     try {
       return explain === null
-        ? await api.runRawSql(current.id, session.id, source, commitMode, control?.revision)
-        : await api.explainRawSql(current.id, session.id, source, explain, commitMode);
+        ? await api.runRawSql(current.id, session.id, source, commitMode, control?.revision, command)
+        : await api.explainRawSql(current.id, session.id, source, explain, commitMode, command);
     } catch (error) {
       // A transport failure after dispatch cannot prove the write was rejected.
       const uncertain = !error.status || error.status === 408 || error.status >= 500 || error.code === "invalid_response";
@@ -204,7 +212,7 @@ export function createConsoleSession({
         } else storeRawSessionId(current.id, null);
       } catch (error) {
         if (expected !== getGeneration()) return;
-        if (error instanceof ApiError && [404, 410].includes(error.status)) {
+        if (sessionGone(error)) {
           storeRawSessionId(current.id, null);
         } else {
           transaction = { id, status: "open", transactionStatus: "unknown" };
@@ -219,22 +227,29 @@ export function createConsoleSession({
     if (!target() || locked() || next === isWrite) return;
     if (next) { isWrite = true; updateControls(); return; }
     const expected = getGeneration(), session = transaction;
-    const leave = reviewed => {
+    const leave = (reviewed, detach = false) => {
       if (expected !== getGeneration() || reviewed !== transaction) return;
       return exclusive(async owner => {
         const id = target()?.id;
         if (!id) return;
-        if (sessionOpen(reviewed)) {
+        if (!detach && sessionOpen(reviewed)) {
           try { await api.closeRawSession(id, reviewed.id); }
           catch (error) {
-            if (owner === getGeneration()) transaction = { ...reviewed, transactionStatus: "unknown" };
-            throw error;
+            if (!sessionGone(error)) {
+              if (owner === getGeneration()) transaction = { ...reviewed, transactionStatus: "unknown" };
+              throw error;
+            }
           }
         }
         if (owner !== getGeneration()) return;
         transaction = null;
-        storeRawSessionId(id, null);
+        if (rawSessionId(id) === reviewed?.id) storeRawSessionId(id, null);
         isWrite = false;
+        if (detach) {
+          // The unreachable session still owns its original console reservation.
+          runner.identify(id, { renew: true });
+          showToast("Tab detached. Check the previous transaction outcome before repeating any work.");
+        }
         void refreshBadge();
       });
     };
@@ -242,8 +257,15 @@ export function createConsoleSession({
       // A connection change can prevent status reads while the owner can
       // still close the old session. Never infer that it is idle.
       if (typeof confirm !== "function") return reconcile();
-      return reconcile(reviewed => {
+      return reconcile((reviewed, failure) => {
         if (reviewed?.id !== session.id) return;
+        if (failure?.code === "owner_unavailable") {
+          return confirm({
+            title: "Detach from the unavailable session?",
+            message: "This only removes the session from this tab. The transaction may still be open. Verify its outcome before repeating any work.",
+            label: "Detach this tab", callback: () => leave(reviewed, true),
+          });
+        }
         confirm({
           title: "Disconnect write session?",
           message: "Session status could not be verified. Disconnecting rolls back any uncommitted changes. Previously committed changes remain.",

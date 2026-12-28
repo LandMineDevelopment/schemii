@@ -5,11 +5,51 @@ export function observeRouting(response) {
   if (response.headers?.get?.('X-Schemii-Placement') === '1') enabled = true;
 }
 
+function retained(key, method) {
+  const match = /^(?:schemii\/(?:workspaces\/([^/]+)\/console\/(sessions|transactions|executions)|snapshot-workspaces\/([^/]+)\/reads)|common\/query-executions)\/([^/]+)(.*)$/.exec(key);
+  if (!match) return;
+  const [, workspace, family, diagram, resource, tail] = match;
+  const kind = diagram ? 'read' : ({ sessions: 'session', transactions: 'transaction', executions: 'execution' })[family] || 'common';
+  const item = id => [workspace || diagram, id].filter(Boolean).join(':') || undefined;
+  const action = (name, id) => ({ purpose: `retained.${kind}.${name}`, resource, item: item(id) });
+  const route = method + ' ' + tail;
+  if (kind === 'read') {
+    const code = { 'GET ': 'page', 'POST /run': 'run', 'DELETE ': 'close', 'GET /export.csv': 'export' }[route];
+    if (code) return action(code);
+  } else if (kind === 'session') {
+    const code = {
+      'GET ': 'view', 'DELETE ': 'close', 'GET /activity': 'activity', 'POST /cancel': 'stop',
+      'POST /executions': 'run', 'POST /explain': 'plan', 'POST /copy/uploads': 'upload',
+      'POST /copy/downloads': 'download', 'POST /copy/download': 'stream',
+    }[route];
+    if (code) return action(code);
+    const command = /^GET \/executions\/([^/]+)$/.exec(route);
+    if (command) return action('status', command[1]);
+    const upload = /^PUT \/copy\/uploads\/([^/]+)$/.exec(route);
+    if (upload) return action('put', upload[1]);
+    const download = /^GET \/copy\/downloads\/([^/]+)(\/status)?$/.exec(route);
+    if (download) return action(download[2] ? 'receipt' : 'save', download[1]);
+  } else if (kind === 'transaction') {
+    const code = { 'POST /executions': 'run', 'POST /commit': 'commit', 'POST /rollback': 'rollback' }[route];
+    if (code) return action(code);
+  } else if (method === 'GET') {
+    if (!tail) return action('view');
+    if (kind === 'common' && tail === '/activity') return action('activity');
+    const result = /^\/results\/([^/]+)(\/export\.csv)?$/.exec(tail);
+    if (result) return action(result[2] ? 'export' : 'page', result[1]);
+  }
+}
+
 function selector(path, method, body) {
-  if (!path.startsWith('/api/v1/') || !['GET', 'POST', 'PUT', 'PATCH'].includes(method)) return;
+  if (!path.startsWith('/api/v1/')) return;
   const { pathname, searchParams } = new URL(path, 'https://schemii.invalid');
   const key = pathname.slice('/api/v1/'.length);
   const intent = (purpose, resource, item) => ({ purpose, resource, item });
+  const pinned = retained(key, method);
+  if (pinned) return pinned;
+  if (!['GET', 'POST', 'PUT', 'PATCH'].includes(method)) return;
+  const reserve = /^schemii\/snapshot-workspaces\/([^/]+)\/reads$/.exec(key);
+  if (reserve && method === 'POST') return intent('diagram.' + body?.operation, reserve[1]);
   const model = /^schemoo\/models\/([^/]+)(?:\/(layout|explore))?$/.exec(key);
   if (method === 'PATCH') {
     if (model && !model[2]) return intent('model.patch', model[1]);
@@ -63,5 +103,6 @@ export async function placement(path, method, body, reserve) {
   if (typeof receipt?.reservation !== 'string' || !/^[a-f0-9]{32}$/.test(receipt.reservation)) {
     throw new Error('No valid owner was selected. Refresh to reconnect.');
   }
-  return `/api/v1/common/operations/${receipt.reservation}/dispatch`;
+  const upload = selection.purpose === 'retained.session.put' ? '/upload' : '';
+  return `/api/v1/common/operations/${receipt.reservation}/dispatch${upload}`;
 }
