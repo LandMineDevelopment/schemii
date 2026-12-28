@@ -4,7 +4,7 @@ from contextvars import Context
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from owner_permits import permits, refused
+from owner_permits import permits, provision, refused
 from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.conversation_store import ConversationStore
 from schemii.common.ai.turns import Attempt, LANE
@@ -338,6 +338,7 @@ def exercise_attachment(owners, call, caller, remote, chat, stage):
 
     nodes = tuple(dict.fromkeys((caller, remote)))
     call(caller, actor)
+    call(caller, provision)
     owners.call(nodes, owner_custody.setup)
     call(remote, owner_files.publish)
     stamp, saved = call(remote, owner_custody.start, uuid4())
