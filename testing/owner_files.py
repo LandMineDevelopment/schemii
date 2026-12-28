@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from secrets import token_hex
 
@@ -15,10 +16,13 @@ from schemii.common.auth.store import FILE_FLAGS
 from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.registry import BackendRegistry
 from schemii.common.backends.results import Statement
+from schemii.common.connections.directory import Directory
 from schemii.common.connections.file_routes import FileRoutes
+from schemii.common.connections.handoff import Handoffs, Intent
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.routing import ReservationConflict, Routes
+from schemii.product_placement import resolve
 
 
 def setup(state):
@@ -48,6 +52,10 @@ def setup(state):
         [replace(p, open=None, files=None) for p in owner.backends.immutable()]
     )
     state.remote = FileRoutes(routes, caller)
+    owner.directory = Directory(routes, owner)
+    caller.directory = Directory(routes, caller)
+    state.picker = Handoffs(caller.directory, partial(resolve, caller))
+    state.preview = Handoffs(owner.directory, partial(resolve, owner))
 
 
 def publish(state):
@@ -58,7 +66,7 @@ def publish(state):
             user_ids=[ACTOR],
             connections=[],
             dashboards=[],
-            capabilities=[PROVISION_CAPABILITY, "schemii:access"],
+            capabilities=[PROVISION_CAPABILITY, "schemii:access", "schemoo:access"],
         )
     visible = state.publications.enter_context(state.public.publications.serving())
     assert len(visible) >= 2 and visible == state.public.publications.refresh()
@@ -102,7 +110,7 @@ def consume(state, key, register):
                     connection_id=result.id,
                     owner_id=SCHEMII_CONNECTION_OWNER_ID,
                     allow_authoring=True,
-                    **dict.fromkeys(FILE_FLAGS, False),
+                    **{flag: flag == "allow_analytics" for flag in FILE_FLAGS},
                 )
             )
         return result.id
@@ -113,6 +121,36 @@ def consume(state, key, register):
         (result,) = db.execute((Statement("SELECT title FROM notes WHERE id=2"),))
         assert result.rows == (("Café",),)
     return target.binding.identity.resource.backend
+
+
+def choose(state, profile):
+    state.ledger.renew(state.member)
+    api = state.picker
+    ui = api.directory.connections.for_product("schemoo")
+    visible = ui.get(ACTOR, profile)
+    assert api.directory.offers([visible])[profile]
+    operation = api.issue(ACTOR, state.file_session, Intent("model.catalog", profile, "main"))
+    return api.directory.routes.reserve(
+        operation, lambda cursor, key, *, locked: api.place(
+            cursor, ACTOR, key, locked=locked, session=state.file_session
+        ),
+    )
+
+
+def accept(state, key):
+    state.ledger.renew(state.member)
+    api = state.preview
+    dispatch = api.directory.routes.consume(
+        key, lambda cursor, op, *, locked: api.place(
+            cursor, ACTOR, op, locked=locked, session=state.file_session
+        ),
+    )
+    action = api.receive(state.file_session, dispatch)
+    refused(ReservationConflict, api.receive, state.file_session, dispatch)
+    ui = api.directory.connections.for_product("schemoo")
+    profile = action.plan.binding.identity.profile_id
+    with api.deliver(action, dispatch), ui.use_operation(ACTOR, profile, Op.MODEL_READ) as target:
+        return target.adapter.identity.resource.backend
 
 
 def revoke(state, key):
@@ -184,6 +222,7 @@ def exercise_files(owners, members):
             key = issue(backend)
             profile = profiles[backend] = run(owner, consume, key, True)
             assert run(owner, consume, issue(backend, profile), False) == backend
+            assert run(owner, accept, run(caller, choose, profile)) == backend
         alias = run(owner, consume, issue("duckdb"), True)
         assert alias != profiles["duckdb"]
         run(owner, revoke, issue("duckdb", alias))

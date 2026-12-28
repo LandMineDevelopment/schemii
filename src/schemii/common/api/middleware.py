@@ -105,6 +105,8 @@ class RequestContextMiddleware:
             headers["Cache-Control"] = "no-store" if getattr(getattr(request.app.state, "auth", None), "enabled", False) else "no-cache"
         else:
             headers["Cache-Control"] = "no-store"
+        if path.startswith("/api/v1/") and getattr(request.app.state, "owner_ingress", None):
+            headers["X-Schemii-Placement"] = "1"
         headers["Permissions-Policy"] = (
             "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
         )

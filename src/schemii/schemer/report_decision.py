@@ -302,7 +302,6 @@ _DECISION = """
            to_jsonb(p) AS profile, to_jsonb(source) AS source
            {opening_columns}
     FROM metadata.auth_accounts a
-    JOIN metadata.auth_sessions s ON s.user_id = a.user_id
     CROSS JOIN (
         SELECT count(*) > 0 AS granted,
                count(DISTINCT (owner_id, connection_id)) > 1 AS ambiguous
@@ -316,13 +315,52 @@ _DECISION = """
     LEFT JOIN metadata.postgres_connections source
       ON source.owner_id = COALESCE(m.connection_owner_id, m.owner_id) AND source.id = m.connection_id
     WHERE a.user_id = %(actor)s AND NOT a.disabled
-      AND s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM now())
+      {session}
 """
+
+_SESSION = """AND EXISTS (
+    SELECT FROM metadata.auth_sessions s WHERE s.user_id = a.user_id
+      AND s.token_hash = %(token)s AND s.expires_at > extract(epoch FROM clock_timestamp())
+)"""
+
+
+def report_placement(connections, actor, row, *, export):
+    """A dashboard-only reader never borrows an author's profile or role."""
+    from schemii.common.connections.operations import OperationPlacement, TargetOperation, TargetPermissions
+    from .access import _decision_profiles, _match_source
+
+    profile, source = _decision_profiles(row)
+    grant = dict(row["source_grant"], can_export=row["can_export"], grant_revision=row["grant_revision"])
+    if (profile.owner_id != SCHEMII_CONNECTION_OWNER_ID or profile.id != row["connection_id"]
+            or grant["role_id"] != row["role_id"]):
+        raise PermissionError
+    rights = TargetPermissions.from_grant(profile.id, grant, report_only=True)
+    extra = (TargetOperation.REPORT_EXPORT,) if export else ()
+    binding = connections.check_profile_operation(
+        actor, "schemer", profile, TargetOperation.REPORT_READ, grant=grant, report_only=True, also=extra)
+    _match_source(connections, source, binding)
+    provider = connections.backends.saved_registration(profile)
+    return OperationPlacement.describe(provider, binding, rights, (TargetOperation.REPORT_READ, *extra),
+                                       frozenset(), False)
+
+
+def placed_report(cursor, actor, session, dashboard, *, export, drill):
+    """Re-use the exact report choice on the session-pinned control cursor."""
+    session.require_on_cursor(cursor, actor, pin=True)
+    cursor.execute(_DECISION.format(opening_columns="", session=" FOR SHARE OF a"),
+                   dict(actor=actor, dashboard=dashboard, role=None, pool=SCHEMII_CONNECTION_OWNER_ID,
+                        export=export, drill=drill))
+    row = cursor.fetchone()
+    if (not row or not row["granted"] or row["ambiguous"] or not row["role_id"]
+            or not row["has_access"] or not row["connected"] or row["dashboard_revision"] is None):
+        raise PermissionError
+    return row
 
 
 # Only opening needs the dashboard document and credential presence. All checks
 # compare both physical identities in the same snapshot as the role decision.
 _OPEN = _DECISION.format(
+    session=_SESSION,
     opening_columns="""
         , to_jsonb(d) AS dashboard, EXISTS (
               SELECT 1 FROM metadata.postgres_connection_credentials cred
@@ -330,7 +368,7 @@ _OPEN = _DECISION.format(
           ) AS credential_stored
     """,
 )
-_CHECK = _DECISION.format(opening_columns="")
+_CHECK = _DECISION.format(opening_columns="", session=_SESSION)
 
 
 def read_decision(

@@ -147,7 +147,9 @@ class _ReportTarget:
             self.binding = binding.reference
             self.connection_owner_id = binding.identity.owner_id
             registration = self.services.connections.backends.saved_registration(profile)
-            self.supports_export = TargetOperation.REPORT_EXPORT in registration.operations
+            operations = (registration.placement.operations if self.services.connections.directory
+                          else registration.operations)
+            self.supports_export = TargetOperation.REPORT_EXPORT in operations
         return binding
 
     @contextmanager

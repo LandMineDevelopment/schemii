@@ -188,19 +188,19 @@ class FileRoutes:
                 revision,
             )
 
-    def _issue(
+    def select(
         self,
         cursor: Any,
-        actor: str,
+        operation: UUID,
         backend: str,
         version: int,
         key: str | int,
         generation: int | None,
-        revision: int,
+        *,
+        locked: bool,
         plan: OperationPlacement | None = None,
-        actions: tuple[Op, ...] = (),
         edition: Edition | None = None,
-    ) -> UUID:
+    ) -> dict:
         member = self.publications.member
         if (
             type(key) is not str
@@ -210,12 +210,11 @@ class FileRoutes:
             raise BackendUnavailableError()
         operations = values(plan.requirement.operations) if plan else []
         traits = values(plan.requirement.traits) if plan else []
-        operation = uuid4()
         # Start at a fresh point on the route index. A single compatible offer
         # must implement the entire request. Live capacity is still checked at open.
         cursor.execute(
             """
-            SELECT f.*, p.operations, p.traits, p.publication
+            SELECT f.*, p.operations, p.traits, p.publication,p.route_id,p.incarnation
         """
             + LIVE
             + """
@@ -223,7 +222,7 @@ class FileRoutes:
               AND f.profile_version=%s AND f.resource_id=%s AND f.generation=%s
               AND p.operations @> %s::text[] AND p.traits @> %s::text[]
             ORDER BY p.route_id < %s, p.route_id LIMIT 1
-        """,
+        """ + (" FOR SHARE OF f,p" if locked else ""),
             (
                 member.deployment_id,
                 member.epoch,
@@ -239,6 +238,23 @@ class FileRoutes:
         row = cursor.fetchone()
         if not row or (edition and _edition(row) != edition):
             raise MembershipLost("No eligible publication")
+        return row
+
+    def _issue(
+        self,
+        cursor: Any,
+        actor: str,
+        backend: str,
+        version: int,
+        key: str | int,
+        generation: int | None,
+        revision: int,
+        plan: OperationPlacement | None = None,
+        actions: tuple[Op, ...] = (),
+        edition: Edition | None = None,
+    ) -> UUID:
+        operation = uuid4()
+        row=self.select(cursor,operation,backend,version,key,generation,plan=plan,edition=edition,locked=True)
         binding = plan.binding if plan else None
         cursor.execute(
             """
@@ -257,7 +273,7 @@ class FileRoutes:
                 revision,
                 binding.identity.revision if binding else generation,
                 [op.value for op in actions],
-                traits,
+                values(plan.requirement.traits) if plan else [],
             ),
         )
         cursor.execute("""

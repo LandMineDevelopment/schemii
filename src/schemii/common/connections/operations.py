@@ -330,7 +330,7 @@ def product_permitted(product: str, operation: TargetOperation, *, managed: bool
     )
 
 
-def _dependencies(
+def dependencies(
     product: str, operation: TargetOperation, managed: bool,
 ) -> frozenset[TargetOperation]:
     """The executing provider must offer the product's own read path too."""
@@ -352,7 +352,7 @@ def supported_operation(
 ) -> bool:
     return (
         type(operation) is TargetOperation
-        and _dependencies(product, operation, managed) <= supported
+        and dependencies(product, operation, managed) <= supported
     )
 
 
@@ -405,7 +405,7 @@ class OperationPlacement:
     ) -> OperationPlacement:
         managed = binding.identity.owner_id == SCHEMII_CONNECTION_OWNER_ID
         needed = frozenset(
-            item for op in operations for item in _dependencies(binding.product, op, managed)
+            item for op in operations for item in dependencies(binding.product, op, managed)
         )
         required = provider.placement.required(needed, traits)
         if required is None:
