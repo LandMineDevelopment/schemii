@@ -48,7 +48,7 @@ def _open(
     adapter.confirm()
 
 
-def register(config: AdminConfig) -> tuple[Registration, ...]:
+def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
     # Keep saved profiles identifiable after retirement. Only a verified
     # launcher mount can enable the runtime or trigger a native driver import.
     files = None

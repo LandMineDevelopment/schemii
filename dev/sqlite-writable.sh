@@ -36,7 +36,9 @@ writable_manage() {
 }
 
 writable_prepare() {
-  writable_selection="$(writable_operator --mount)" || fail "could not verify writable SQLite storage"
+  # Compose needs the bind and pin for build. Only read the manifest while an
+  # earlier deployment may be serving. Full verification follows quiescence.
+  writable_selection="$(writable_operator --select)" || fail "could not verify writable SQLite storage"
   IFS=$'\t' read -r SCHEMII_WRITABLE_GID SCHEMII_SQLITE_WRITABLE_PIN SCHEMII_WRITABLE_DIRECTORY <<< "$writable_selection"
   [[ "$SCHEMII_WRITABLE_GID" =~ ^[0-9]+$ && "$SCHEMII_SQLITE_WRITABLE_PIN" =~ ^[0-9a-f]{64}$ &&
      "$SCHEMII_WRITABLE_DIRECTORY" == /* ]] || fail "invalid writable SQLite selection"
@@ -47,13 +49,4 @@ writable_check_identity() {
   local current
   current="$(writable_operator --mount)" && [[ "$current" == "$writable_selection" ]] ||
     fail "writable SQLite storage changed during startup"
-}
-
-writable_probe_image() {
-  writable_check_identity
-  if ! docker "${compose_args[@]}" run --rm --no-deps -T schemii python -m schemii.common.sqlite.preflight writable
-  then
-    fail "SQLite writable image preflight failed; the running deployment was left unchanged"
-  fi
-  writable_check_identity
 }

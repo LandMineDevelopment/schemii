@@ -318,8 +318,22 @@ owns the manifest and database files. The application's supplementary group
 allows file updates and journal creation. Sticky database directories protect
 the operator-owned files from removal by the service.
 
-The launcher checks the inventory, physical file identities and rollback
-headers. The image probe checks access under the service identity and uses a
+The launcher reads only the manifest to select the bind and pin before
+building. After stopping the previous service it verifies the inventory,
+physical file identities and rollback headers. If that check or the service
+probe fails, the old process has already stopped. Resolve the cause before
+starting again, or start with the writable mount disabled for status access.
+
+The serving process exclusively locks the active directory and each working
+directory before probing. It keeps those locks until the last SQLite
+connection closes, including during shutdown. A competing owner on the same
+host gets `working_busy` even with a different metadata database. Stop the
+other owner and confirm shutdown before restarting. This requires the same
+local filesystem and kernel. Never share a writable mount across hosts or
+start an older release while the store is in use. An operator list is still
+available without taking the write lock.
+
+The image probe checks access under the service identity and uses a
 **disposable database** in each working directory to verify journal creation
 and rollback. It never opens the working database through SQLite. A missing or
 replaced file, unexpected directory entry or incompatible sidecar blocks

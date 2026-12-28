@@ -51,7 +51,9 @@ _PROVIDERS = (
 class _Provider(Protocol):
     MANAGED_FILE_VERSIONS: tuple[int, ...]
 
-    def register(self, config: AdminConfig) -> tuple[Registration, ...]: ...
+    def register(
+        self, config: AdminConfig, *, serving: bool
+    ) -> tuple[Registration, ...]: ...
 
     def dialect(self, version: int) -> Dialect: ...
 
@@ -265,11 +267,13 @@ class BackendRegistry:
     """Live runtimes owned by one application. Never cache resolved credentials."""
 
     @classmethod
-    def from_config(cls, config: AdminConfig) -> BackendRegistry:
+    def from_config(
+        cls, config: AdminConfig, *, serving: bool = False
+    ) -> BackendRegistry:
         registrations = []
         with ExitStack() as startup:
             for entry in _PROVIDERS:
-                for item in _provider(entry.name).register(config):
+                for item in _provider(entry.name).register(config, serving=serving):
                     if item.close is not None:
                         startup.callback(item.close)
                     if item.backend != entry.name:

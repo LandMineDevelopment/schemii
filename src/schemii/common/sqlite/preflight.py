@@ -60,9 +60,10 @@ if __name__ == "__main__":
             sys.exit("SQLite feature, mount or snapshot validation failed")
     elif sys.argv[1:] == ["writable"]:
         try:
-            from .writable import probe_image
+            from .writable import mounted_image
 
-            print(f"SQLite {probe_image()} writable storage probe passed")
+            with mounted_image() as (version, _):
+                print(f"SQLite {version} writable storage probe passed")
         except Exception:
             sys.exit("SQLite writable feature, mount or storage validation failed")
     else:

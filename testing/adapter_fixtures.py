@@ -11,6 +11,9 @@ from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from secrets import token_urlsafe
 from time import monotonic
 
@@ -173,6 +176,22 @@ def access(*profiles, managed, writer=None):
     return dict(direct_access=dict(capabilities=CAPS, connections=grants))
 
 
+def check_demo(state, writer):
+    run_path("/demo-fixture.py")  # Import only. Reset owns a separate database.
+    demo = run_path("/prepare.py")
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        demo["write_private"](root / "writer", writer, create=True)
+        payload = demo["request_payload"](root, "conformance", "writer", root / "writer")
+    assert "PGHOSTADDR" not in os.environ
+    with patch.dict(os.environ, PGHOSTADDR="127.0.0.1"):  # Resolve demo-postgres only here.
+        saved = demo["provision"](payload, services=state.services, auth=state.auth)
+        workspace = state.services.workspaces.get(saved["user_id"], saved["workspace_id"])
+        assert workspace.connection_id == saved["connection_id"]
+        payload["resources"] = saved
+        assert demo["provision"](payload, services=state.services, auth=state.auth) == saved
+
+
 def setup_admin(api, admin, root):
     body = dict(**root, display_name="Admin", setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
@@ -314,12 +333,24 @@ def _restarted(api, origin, env, root, files, progress):
         _restart_files(api, origin, admin.app, root, files, progress)
 
 
+def check_store_contention(origin, key):
+    from schemii.common.backends.files import WorkingError
+    from working_claims import application, settings
+
+    # Different metadata databases admit both servers. The same underlying
+    # physical store must still refuse a second owner before any native open.
+    try:
+        with application(origin, settings("claims", key)):
+            raise AssertionError("second deployment accepted a shared writable store")
+    except WorkingError as error:
+        assert error.code == "working_busy"
+
+
 def check_managed(api, origin, timings):
     from datetime import datetime, timezone
-    from unittest.mock import patch
     from schemii.common.ai.conversation_store import ConversationStore
     from schemii.common.metadata.serving import AlreadyServing
-    from schemii.main import create_services
+    from schemii.services import create_services
     from working_claims import application, claim_settings, restart, stage
 
     progress = ManagedProgress()

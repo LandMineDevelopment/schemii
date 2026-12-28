@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 import os
+from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
@@ -263,8 +264,42 @@ class WorkingFiles:
                 TargetOperation.MIGRATION_APPLY,
                 TargetOperation.AI_WRITE,
             }
-        # A change of launcher selection requires a new runtime.
-        self._pin = os.environ["SCHEMII_SQLITE_WRITABLE_PIN"]
+        self._owner = os.getpid()
+        self._lease = ExitStack()
+        self._gate = Lock()
+        self._connections = 0
+        self._selection: str | None = None
+
+    def start(self) -> None:
+        _, self._selection = self._lease.enter_context(writable.mounted_image())
+
+    @property
+    def _pin(self) -> str:
+        if self._selection is None or self._owner != os.getpid():
+            raise WorkingError("working_unavailable")
+        return self._selection
+
+    def close(self) -> None:
+        with self._gate:
+            self._selection = None
+            if not self._connections:
+                self._lease.close()
+
+    @contextmanager
+    def _borrow(self) -> Iterator[None]:
+        # Reject new work immediately. Keep the store locked until the last
+        # already-open native connection has finished its rollback and close.
+        with self._gate:
+            if self._selection is None:
+                raise WorkingError("working_unavailable")
+            self._connections += 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._connections -= 1
+                if not self._connections and self._selection is None:
+                    self._lease.close()
 
     @staticmethod
     def identity_for(profile: BaseModel) -> TargetIdentity:
@@ -346,7 +381,7 @@ class WorkingFiles:
             write is not False and type(write) is not WriteTransaction
         ):
             raise WorkingError("working_denied")
-        with _diagnostics(budget):
+        with self._borrow(), _diagnostics(budget):
             file = self._verify(target, budget)
             # query_only is too late to prevent SQLite's hot-journal
             # recovery. Only a durable claimant may even open mode=rw.

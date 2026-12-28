@@ -171,7 +171,7 @@ def provision(payload: dict, *, services=None, auth=None) -> dict:
     from schemii.common.connections.access import CredentialMismatchError
     from schemii.common.connections.models import PostgresConnectionCreate
     from schemii.common.connections.operations import TargetChangedError, TargetOperation
-    from schemii.main import create_services
+    from schemii.services import create_services
     from schemii.schemii.catalog.service import inspect_workspace_catalog
     from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
