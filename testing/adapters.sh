@@ -7,8 +7,11 @@ if [[ $# != 1 ]]; then
   case "${2-}:$#" in
     --managed:2|--assistant:2) ;;
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
-    --owners:3) [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count" ;;
-    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N" ;;
+    --owners:3|--owners:4)
+      [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count"
+      [[ $# == 3 || ${4-} == --files ]] || fail "--owners N accepts only --files"
+      ;;
+    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N [--files]" ;;
   esac
 fi
 set +x
@@ -198,6 +201,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_permits.py,dst=/testing/owner_permits.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_routes.py,dst=/testing/owner_routes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_ingress.py,dst=/testing/owner_ingress.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_files.py,dst=/testing/owner_files.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
@@ -206,7 +210,7 @@ SQL
       (cd /run/schemii/managed && sha256sum --strict --quiet -c /run/inputs)
       python -m schemii.common.sqlite.preflight snapshots >&2
       python -m schemii.common.sqlite.preflight writable >&2
-      if [ "${1-}" = --owners ]; then exec python /testing/test_owners.py "$2"; fi
+      if [ "${1-}" = --owners ]; then shift; exec python /testing/test_owners.py "$@"; fi
       exec python /testing/test_adapters.py "$@"' adapters "$@")
   timeout --foreground -k 1 "$((adapter_seconds + 3))" docker start -a "$suite" &
   wait "$!"

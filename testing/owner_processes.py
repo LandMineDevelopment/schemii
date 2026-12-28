@@ -1,6 +1,8 @@
 """Spawn independent fixture owners. Only the controller emits a success record."""
 
-from contextlib import closing, suppress
+import json
+import sys
+from contextlib import closing, contextmanager, suppress
 from multiprocessing import get_context
 from multiprocessing.connection import wait
 from os import getpid
@@ -157,3 +159,49 @@ class Owners:
                 process.close()
             self._members.clear()
             self.reaped = True
+
+
+def run_scenario(count, suite, exercise):
+    started = monotonic()
+    report = dict(
+        suite=suite,
+        requested=count,
+        status="failed",
+        stage="setup",
+        timings_ms={},
+        cohorts={},
+        workers_reaped=False,
+    )
+
+    @contextmanager
+    def stage(name):
+        report["stage"] = name
+        begin = monotonic()
+        print(
+            json.dumps(dict(stage=name, elapsed_ms=round((begin - started) * 1000))),
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            yield
+            report["last_completed"] = name
+        finally:
+            report["timings_ms"][name] = round((monotonic() - begin) * 1000, 3)
+
+    try:
+        if not __debug__ or count < 1:
+            raise RuntimeError("requires assertions and a positive process count")
+        exercise(report, stage, started + 22)
+        report.update(status="passed", stage="complete")
+    except Exception as error:
+        report["error"] = type(error).__name__
+        if isinstance(error, WorkerFailure):
+            report["worker_error"] = str(error)
+        print(
+            json.dumps(dict(stage=report["stage"], error=report["error"])),
+            file=sys.stderr,
+            flush=True,
+        )
+    report["elapsed_ms"] = round((monotonic() - started) * 1000, 3)
+    print(json.dumps(report), flush=True)
+    return int(report["status"] != "passed")

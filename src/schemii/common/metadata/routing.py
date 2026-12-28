@@ -54,7 +54,8 @@ class Routes:
         self.membership, self.local = membership, local
 
     @contextmanager
-    def _transaction(self) -> Iterator[Any]:
+    def transaction(self) -> Iterator[Any]:
+        """Bounded control checkout. Guard membership before any mutation."""
         try:
             with self.membership.connections() as db, db.cursor() as cursor:
                 cursor.execute("SET LOCAL lock_timeout = '200ms'")
@@ -88,7 +89,7 @@ class Routes:
         guard()
 
     def reserve(self, operation: UUID, authorize: Authorize) -> UUID:
-        with self._transaction() as cursor:
+        with self.transaction() as cursor:
             choice = authorize(cursor, operation, locked=False)
             self._check(cursor, Dispatch(operation, choice), authorize, receiving=False)
             reservation = uuid4()
@@ -128,7 +129,7 @@ class Routes:
     def _load(
         self, reservation: UUID, authorize: Authorize, *, receiving: bool
     ) -> Dispatch:
-        with self._transaction() as cursor:
+        with self.transaction() as cursor:
             cursor.execute(
                 "SELECT * FROM metadata.owner_routes WHERE reservation = %s",
                 (reservation,),

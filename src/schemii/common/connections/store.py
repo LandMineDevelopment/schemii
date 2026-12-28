@@ -151,7 +151,7 @@ class ConnectionRepository(Protocol):
 
     def list_files(self, profile_type: type[FileProfile]) -> builtins.list[FileProfile]: ...
 
-    def resolve_file(self, connection_id: str) -> ResolvedFile: ...
+    def resolve_file(self, connection_id: str, *, cursor: Any = None) -> ResolvedFile: ...
 
     def pin_working(self, profile: ResolvedWorkingCopy) -> AbstractContextManager[Any | None]: ...
 
@@ -275,7 +275,9 @@ class InMemoryConnectionRepository:
             ]
         return sorted(profiles, key=lambda profile: (profile.name.casefold(), profile.id))
 
-    def resolve_file(self, connection_id: str) -> ResolvedFile:
+    def resolve_file(self, connection_id: str, *, cursor: Any = None) -> ResolvedFile:
+        if cursor is not None:
+            raise ConnectionStorageUnavailableError("Durable metadata required")
         with self._lock:
             current = self._files.get(connection_id)
             if current is None:

@@ -14,6 +14,7 @@ from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.files import SnapshotError, WorkingError
 from schemii.common.backends.placement import Locality, PlacementPolicy, SessionTrait
 from schemii.common.backends.registry import Registration
+from schemii.common.connections.models import ResolvedManagedSnapshot
 
 from . import writable
 from .adapter import SQLiteAdapter
@@ -54,6 +55,12 @@ def _open(
         raise
 
 
+def _proof(target: BaseModel) -> bytes:
+    if type(target) is not ResolvedManagedSnapshot:
+        raise BackendUnavailableError()
+    return bytes.fromhex(target.sha256)
+
+
 def _registration(
     policy: type[SnapshotFiles] | type[WorkingFiles],
     files: SnapshotFiles | WorkingFiles | None,
@@ -83,6 +90,7 @@ def _registration(
         ),
         local_operations=files.operations if files is not None else policy.operations,
         identity_for=policy.identity_for,
+        immutable_proof=_proof if policy is SnapshotFiles else None,
         open=partial(_open, files) if files is not None else None,
         files=files,
         close=files.close if isinstance(files, WorkingFiles) else None,
