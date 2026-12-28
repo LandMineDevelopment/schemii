@@ -87,11 +87,11 @@ export function renderPermissionBundles(container, actions, modes, { attribute =
   return { setBusy(value) { busy = value; container.querySelectorAll("input, select, button").forEach(control => { control.disabled = busy; }); refresh(); } };
 }
 
-export function bindContextSelection(fieldset) {
+export function bindContextSelection(fieldset, { signal } = {}) {
   const children = [...fieldset.querySelectorAll("input[name]")];
   const all = fieldset.querySelector("[data-context-select-all]");
   const refresh = () => { const count = children.filter(input => input.checked).length; all.checked = count === children.length; all.indeterminate = count > 0 && count < children.length; };
-  all.addEventListener("change", () => { children.forEach(input => { input.checked = all.checked; }); refresh(); });
-  children.forEach(input => input.addEventListener("change", refresh));
+  all.addEventListener("change", () => { children.forEach(input => { input.checked = all.checked; }); refresh(); }, { signal });
+  children.forEach(input => input.addEventListener("change", refresh, { signal }));
   return refresh;
 }
