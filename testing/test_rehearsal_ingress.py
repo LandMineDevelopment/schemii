@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request
 from schemii.common.api.errors import ApiProblem
 from schemii.common.api.routes import router
 from schemii.common.metadata.membership import MemberRef, MembershipLost
-from schemii.rehearsal_ingress import IngressDirectory, serve
+from schemii.fleet_ingress import Discovery, IngressDirectory, serve
 
 
 class RehearsalTests(IsolatedAsyncioTestCase):
@@ -85,20 +85,31 @@ class RehearsalTests(IsolatedAsyncioTestCase):
             )
             return messages[0]["status"], json.loads(messages[1]["body"]).get("reason")
 
-        with patch.dict(os.environ, {"SCHEMII_PRIVATE_REHEARSAL": "0"}):
-            with self.assertRaises(RuntimeError):
-                async with serve(app, member, concurrency=1):
-                    self.fail("ordinary deployment admitted")
         self.assertEqual(await probe(), (200, None))
         with (
             patch.dict(os.environ, {"SCHEMII_PRIVATE_REHEARSAL": "1"}),
             patch("socket.getaddrinfo", self.addresses),
         ):
             with self.assertRaises(RuntimeError):
-                async with serve(app, member, concurrency=1):
+                async with serve(app, member, discovery=None, concurrency=1):
                     self.fail("node-local authentication admitted")
             app.state.auth.store.factory = member.membership.connections
-            async with serve(app, member, concurrency=1) as ingress:
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(RuntimeError):
+                    async with serve(app, member, discovery=None, concurrency=1):
+                        self.fail("implicit private defaults admitted")
+                owner = f"shard-{self.ref.route_id.hex}.cluster.test"
+                dns = Discovery(owner=owner, ingress="edge.cluster.test")
+                self.records[owner + "."] = self.records[self.alias]
+                self.records["edge.cluster.test."] = ["10.1.2.3"]
+                async with serve(app, member, discovery=dns, concurrency=1) as operator:
+                    self.assertEqual(await probe(), (200, None))
+                    self.assertEqual(
+                        await operator.addresses(), frozenset(["10.1.2.3"])
+                    )
+                    self.records["edge.cluster.test."] = []
+                    self.assertEqual(await probe(), (503, "ingress_unavailable"))
+            async with serve(app, member, discovery=None, concurrency=1) as ingress:
                 self.assertIs(sources.directory, ingress.handoffs.directory)
                 self.assertEqual(await probe(), (200, None))
 
@@ -143,7 +154,9 @@ class RehearsalTests(IsolatedAsyncioTestCase):
                 self.assertTrue(release.wait(2))
             return self.addresses(name, *args)
 
-        resolver = IngressDirectory(self.ref.route_id)
+        resolver = IngressDirectory(
+            Discovery(owner=self.alias[:-1], ingress="schemii-ingress")
+        )
         with patch("socket.getaddrinfo", delayed):
             try:
                 caller = asyncio.create_task(resolver())

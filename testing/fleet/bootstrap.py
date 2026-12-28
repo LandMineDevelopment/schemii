@@ -1,9 +1,19 @@
 """One-shot, empty-database rehearsal bootstrap on the isolated database network."""
 
 from contextlib import nullcontext
-from uuid import UUID
 
-from report import ADMIN, SECRETS, check, emit, fleet, metadata, run, stage
+from report import (
+    ADMIN,
+    PACKAGES,
+    SECRETS,
+    check,
+    contract_for,
+    emit,
+    fleet,
+    metadata,
+    run,
+    stage,
+)
 
 
 def seed_analytics():
@@ -29,7 +39,7 @@ def seed_analytics():
     emit(rows=count)
 
 
-def install_privileges(db):
+def install_privileges(db, single):
     # The sole migration login creates and owns these schemas. No running app
     # sees its credential. The compatibility records are not application data.
     from psycopg import sql
@@ -37,6 +47,8 @@ def install_privileges(db):
     runtime = sql.SQL(
         "schemii_metadata_ordinary,schemii_metadata_control,schemii_metadata_recovery"
     )
+    if single:
+        runtime += sql.SQL(",schemii_metadata_single")
     domains = sql.SQL("metadata,schemii,schemoo,schemer")
     for statement in (
         "GRANT USAGE ON SCHEMA {0} TO {1}",
@@ -55,26 +67,18 @@ def install_privileges(db):
     )
 
 
-def main():
+def main(profile="cluster"):
     stage("bootstrap-gate")
     from schemii.common.auth.routes import Setup
     from schemii.common.auth.service import AuthService
     from schemii.common.metadata.capacity import MetadataBudget
     from schemii.common.metadata.database import MetadataMigrator, packaged_migrations
-    from schemii.common.metadata.membership import ClusterContract, SERVING_LOCK
+    from schemii.common.metadata.membership import SERVING_LOCK
 
     config = fleet()
-    packages = tuple(
-        f"schemii.{name}.metadata.migrations"
-        for name in ("common", "schemii", "schemoo", "schemer")
-    )
-    contract = ClusterContract.for_packages(
-        packages,
-        deployment_id=UUID(config["deployment_id"]),
-        epoch=config["epoch"],
-        key_version=config["key_version"],
-        policy_version=config["policy_version"],
-    )
+    single = "single_route" in config
+    check(profile == ("single" if single else "cluster"), "wrong_bootstrap_profile")
+    contract = contract_for(config, 1)
     with metadata("migration") as db:
         row = db.execute(
             """SELECT current_user AS login,current_database() AS db,
@@ -92,19 +96,21 @@ def main():
             ),
             "requires_fresh_exclusive_database",
         )
-        budget = MetadataBudget()
+        expected = MetadataBudget().roles
+        if single:
+            expected["schemii_metadata_single"] = 16
         roles = db.execute(
             """SELECT rolname,rolconnlimit FROM pg_roles
             WHERE rolname=ANY(%s) AND rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
                 OR rolreplication OR rolbypassrls OR rolinherit)""",
-            (list(budget.roles),),
+            (list(expected),),
         ).fetchall()
         check(
-            {r["rolname"]: r["rolconnlimit"] for r in roles} == budget.roles,
+            {r["rolname"]: r["rolconnlimit"] for r in roles} == expected,
             "metadata_role_limits",
         )
         stage("bootstrap-migrate")
-        count = MetadataMigrator(packaged_migrations(packages)).migrate(db)
+        count = MetadataMigrator(packaged_migrations(PACKAGES)).migrate(db)
         check(
             db.execute(
                 """UPDATE metadata.deployment SET phase='upgrading',deployment_id=%s
@@ -130,7 +136,7 @@ def main():
         auth = AuthService(lambda: nullcontext(db), enabled=True, setup_token=token)
         auth.create_user(account, setup_token=token)
         stage("bootstrap-capacity")
-        install_privileges(db)
+        install_privileges(db, single)
         for lane, actor, resource in (
             ("target", None, 8),
             ("monitor", None, 2),
@@ -152,10 +158,11 @@ def main():
         )
         check(
             db.execute(
-                """UPDATE metadata.deployment SET profile='cluster',phase='open',
+                """UPDATE metadata.deployment SET profile=%s,phase='open',
             protocol=%s,schema_digest=%s,policy_version=%s,key_version=%s
             WHERE deployment_id=%s AND epoch=%s AND phase='upgrading' AND profile='single'""",
                 (
+                    profile,
                     contract.protocol,
                     contract.schema_digest,
                     contract.policy_version,
@@ -168,7 +175,7 @@ def main():
             "bootstrap_fence",
         )
         db.commit()
-        emit(epoch=contract.epoch, protocol=contract.protocol)
+        emit(profile=profile, epoch=contract.epoch, protocol=contract.protocol)
 
 
 if __name__ == "__main__":

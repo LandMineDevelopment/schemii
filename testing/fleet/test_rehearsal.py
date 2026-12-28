@@ -14,7 +14,11 @@ from plan import ROOT, cluster, credentials, fleet, listener, provision, publish
 class Rehearsal(unittest.TestCase):
     def test_independent_members_and_secrets(self):
         contract = json.loads((ROOT / "dev/runtime-contract.json").read_text())
-        for app_count, pi_count, ports in ((1, 1, [8111]), (5, 3, [8112, 8113])):
+        for app_count, pi_count, ports, single in (
+            (1, 1, [8111], False),
+            (5, 3, [8112, 8113], False),
+            (3, 2, [8114, 8115], True),
+        ):
             with (
                 self.subTest(members=(app_count, pi_count, len(ports))),
                 TemporaryDirectory() as root,
@@ -36,7 +40,7 @@ class Rehearsal(unittest.TestCase):
                     {"snapshot_id": "notes", "generation": 1},
                     {"writable_id": "mine"},
                 )
-                plan = cluster(state, data, contract, mounts, ports)
+                plan = cluster(state, data, contract, mounts, ports, single=single)
                 services = plan["services"]
                 self.assertEqual(
                     [
@@ -68,6 +72,8 @@ class Rehearsal(unittest.TestCase):
                 roles = {
                     f"schemii_metadata_{k}" for k in budget if k != "administrative"
                 }
+                if single:
+                    roles.add("schemii_metadata_single")
                 self.assertTrue(plan["networks"]["database"]["internal"])
                 for name, db, logins in (
                     ("metadata-postgres", "schemii", roles),

@@ -63,6 +63,8 @@ def run(main):
                 "observe.py",
                 "report.py",
                 "bootstrap.py",
+                "upgrade.py",
+                "transition.py",
                 "listener.py",
             }:
                 locations.append(f"{file}#{frame.tb_lineno}")
@@ -81,11 +83,20 @@ def run(main):
 def fleet(path=CONFIG):
     config = json.loads(path.read_bytes())
     apps = config["apps"]
+    operator = "single_route" in config
     check(
-        config["epoch"] == 1 and apps and config["origins"] and config["pi"],
+        type(config["epoch"]) is int
+        and config["epoch"] == (2 if operator else 1)
+        and apps
+        and config["origins"]
+        and config["pi"],
         "missing_cohort",
     )
-    check(len({a["route_id"] for a in apps}) == len(apps), "duplicate_route")
+    routes = [a["route_id"] for a in apps]
+    if operator:
+        routes.append(config["single_route"])
+    check(len(set(routes)) == len(routes), "duplicate_route")
+    check(len({a["service_id"] for a in apps}) == len(apps), "duplicate_service")
     check(
         [i for i, a in enumerate(apps) if a["store_authority"]] == [len(apps) - 1],
         "wrong_file_owner",
@@ -94,10 +105,29 @@ def fleet(path=CONFIG):
         config["deployment_id"],
         apps[-1]["store_authority"],
         *config["pi"],
-        *(x[k] for x in apps for k in ("service_id", "route_id")),
+        *routes,
+        *(x["service_id"] for x in apps),
     ]:
         check(str(UUID(key)) == key and UUID(key).int, "invalid_identity")
     return config
+
+
+PACKAGES = tuple(
+    f"schemii.{name}.metadata.migrations"
+    for name in ("common", "schemii", "schemoo", "schemer")
+)
+
+
+def contract_for(config, epoch):
+    from schemii.common.metadata.membership import ClusterContract
+
+    return ClusterContract.for_packages(
+        PACKAGES,
+        deployment_id=UUID(config["deployment_id"]),
+        epoch=epoch,
+        key_version=config["key_version"],
+        policy_version=config["policy_version"],
+    )
 
 
 def surviving(values, phase):

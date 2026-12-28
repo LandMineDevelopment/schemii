@@ -47,8 +47,8 @@ from schemii.common.metadata.migrations import (
 from schemii.common.query_executions.control_http import QueryControlMiddleware, router as controls_router
 from schemii.common.query_executions.routes import router as query_executions_router
 from schemii.common.tasks import join
+from schemii.fleet import Fleet, load_profile
 from schemii.lifespan import ServingMiddleware, running
-from schemii.rehearsal import Rehearsal
 from schemii.schemer import ai_tools as schemer_ai_tools
 from schemii.schemer.admission import (
     ReportAdmission,
@@ -328,7 +328,12 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         runtime = runtime_config or RuntimeConfig.from_env()
         admin = services.admin_config if services else AdminConfig.from_env()
-        fleet = Rehearsal.load(runtime)
+        profile = load_profile(runtime)
+        if profile and (services is not None or developer_inspection):
+            raise RuntimeError(
+                "A governed deployment requires its own durable services"
+            )
+        fleet = profile if isinstance(profile, Fleet) else None
         migrations = (
             COMMON_METADATA_MIGRATION_PACKAGE,
             SCHEMII_METADATA_MIGRATION_PACKAGE,
@@ -337,14 +342,21 @@ def create_app(
         )
         async with AsyncExitStack() as resources:
             if fleet:
-                if services is not None or developer_inspection:
-                    raise RuntimeError("The isolated fleet requires its own durable services")
-                metadata = await resources.enter_async_context(fleet.admit(admin, migrations))
+                metadata = await resources.enter_async_context(
+                    fleet.admit(admin, migrations)
+                )
             else:
                 metadata = services.metadata if services else build_metadata(admin)
                 if not isinstance(metadata.serving, ServingOwner):
                     raise RuntimeError("No fleet admission")
-                await resources.enter_async_context(metadata.serving.admit(migrations))
+                if profile and not metadata.durable:
+                    raise RuntimeError(
+                        "A governed deployment requires durable metadata"
+                    )
+                expected = profile.contract(migrations) if profile else None
+                await resources.enter_async_context(
+                    metadata.serving.admit(migrations, expected=expected)
+                )
 
             async def close_services(active: ApplicationServices) -> None:
                 await join(asyncio.create_task(asyncio.to_thread(active.close)))
@@ -355,7 +367,10 @@ def create_app(
                 )
                 resources.push_async_callback(close_services, active)
                 if fleet:
-                    return replace(active, pi_pool=RuntimePool.from_env(private_rehearsal=True))
+                    pool = RuntimePool.from_env(
+                        private_rehearsal=fleet.discovery is None
+                    )
+                    return replace(active, pi_pool=pool)
                 return active
 
             # Mount verification can block. Finish registering cleanup even
