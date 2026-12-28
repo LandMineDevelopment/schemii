@@ -12,7 +12,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from schemii.common.backends.errors import ConsoleCancelledError
-from .cancellation import QueryCancellationRegistry
+from .cancellation import QueryCancellationRegistry, check_query_stop
 from .errors import ConsoleServiceError
 from .watcher import ControlWatcher, Handle, Intent, Observation
 
@@ -249,10 +249,16 @@ class Live:
                 finally:
                     if watcher:
                         watcher.forget(self.handle)
+                    # A cancelled driver can exit via an error response, with no
+                    # more frames to checkpoint. Inspect this exact scope on join.
+                    try:
+                        check_query_stop()
+                    except ConsoleCancelledError:
+                        self.stopped = True
         finally:
             _current.reset(token)
 
-    def finish(self):
+    def finish(self, dispatched=True):
         # Run only after the producer and every registered signal have joined.
         # No other metadata checkout while the command row is locked.
         try:
@@ -277,7 +283,10 @@ class Live:
             if not self._match(item, lost):
                 return
             outcome = "unconfirmed"
-            if self.completed:
+            if not dispatched:
+                item.observed_at = now
+                outcome = "confirmed"
+            elif self.completed:
                 outcome = "completed"
             elif item.requested_at and self.stopped and not self.uncertain:
                 item.observed_at = now

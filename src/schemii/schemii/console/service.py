@@ -1415,6 +1415,8 @@ class ConsoleService:
             return page
         except GatewayError as error:
             self._reads.retire(owner_id, record.execution.workspace_id, execution_id)
+            if isinstance(error, ConsoleCancelledError):
+                raise ConsoleServiceError(410, "console_result_gone", "Delivery stopped.") from error
             raise gateway_error(error) from error
         except Exception:
             self._reads.retire(owner_id, record.execution.workspace_id, execution_id)

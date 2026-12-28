@@ -167,9 +167,15 @@ class QueryControlMiddleware:
             ):
                 raise ApiProblem(422, "control_invalid", "Check the request control.")
             actor = get_current_principal(request).user_id
-            live = await _work(
+            claim = asyncio.create_task(asyncio.to_thread(
                 _commands(request).claim, actor, keys[0], method + " " + path
-            )
+            ))
+            try:
+                live = await join(claim)
+            except asyncio.CancelledError:
+                # join waited for the native write. No handler consumed its claim.
+                await _work(claim.result().finish, False)
+                raise
         except MetadataStorageUnavailableError as error:
             return await metadata_storage_error_response(request, error)(
                 scope, receive, send
@@ -203,7 +209,7 @@ class QueryControlMiddleware:
                 await _work(live.check)
                 await self.app(scope, receive, deliver)
                 # The last body may precede a managed background execution.
-                live.completed = sent and code < 400 and not live.stopped
+                live.completed = sent and code < 400
         except ConsoleCancelledError:
             if started:
                 # Never send an empty final frame after a partial CSV.
