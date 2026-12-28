@@ -29,6 +29,7 @@ from .models import (
 from .operations import (
     FILE_WRITES,
     AuthorizedTarget,
+    OperationPlacement,
     OperationScope,
     TargetBinding,
     TargetChangedError,
@@ -141,6 +142,12 @@ class Decision:
     permissions: TargetPermissions = TargetPermissions()
     file: ResolvedFile | None = field(default=None, repr=False)
     required: tuple[str, ...] = ()
+    placement: OperationPlacement | None = None
+
+    def require_placement(self) -> OperationPlacement:
+        if self.placement is None:
+            raise BackendUnavailableError()
+        return self.placement
 
     def validate_file(self, connections: ConnectionService, budget: ReadBudget) -> None:
         """Validate the resolved file outside metadata locks. Recheck the decision after I/O."""
@@ -154,7 +161,7 @@ class Decision:
 
     def require_current(self, current: Decision) -> TargetBinding:
         self.binding.require_current(current.binding)
-        if self.file != current.file:
+        if self.file != current.file or self.placement != current.placement:
             raise TargetChangedError()
         if self.permissions != current.permissions:
             raise ConnectionNotFoundError("Connection access changed")

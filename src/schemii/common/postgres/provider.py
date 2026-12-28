@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from schemii.common.admin_config import AdminConfig
 from schemii.common.backends import BackendUnavailableError
+from schemii.common.backends.placement import Locality, PlacementPolicy, SessionTrait
 from schemii.common.backends.registry import Registration
 from schemii.common.connections.models import (
     PostgresConnectionProfile,
@@ -45,7 +46,20 @@ def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
             profile_type=PostgresConnectionProfile,
             resolved_type=ResolvedPostgresConnection,
             profile_version=1,
-            operations=PostgresAdapter.operations,
+            placement=PlacementPolicy(
+                Locality.NETWORK,
+                PostgresAdapter.operations,
+                frozenset(
+                    {
+                        SessionTrait.RETAINED,
+                        SessionTrait.PINNED_REPORT,
+                        SessionTrait.RAW,
+                        SessionTrait.COPY,
+                        SessionTrait.SQL_BATCH,
+                        SessionTrait.DDL,
+                    }
+                ),
+            ),
             identity_for=identity_for,
             open=open_target,
             close=runtime.close,

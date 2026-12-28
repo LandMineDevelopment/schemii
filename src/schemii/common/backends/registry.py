@@ -24,6 +24,7 @@ from schemii.common.connections.models import (
 
 from . import BackendUnavailableError, TargetIdentity, TargetOperation, TargetResource
 from .adapter import AnalysisDialect, ConsoleDialect, DatabaseAdapter, Dialect
+from .placement import Locality, PlacementPolicy, ResourceOffer
 
 if TYPE_CHECKING:
     from schemii.common.admin_config import AdminConfig
@@ -172,12 +173,13 @@ class Registration:
     profile_type: type[BaseModel]
     resolved_type: type[BaseModel]
     profile_version: int
-    operations: frozenset[TargetOperation]
+    placement: PlacementPolicy
     identity_for: Callable[[BaseModel], TargetIdentity]
     open: (
         Callable[[BaseModel, OperationScope], AbstractContextManager[DatabaseAdapter]]
         | None
     )
+    local_operations: frozenset[TargetOperation] | None = None
     files: ManagedFiles | None = None
     close: Callable[[], None] | None = None
     diagnostics: Callable[..., dict] | None = None
@@ -185,6 +187,20 @@ class Registration:
     register_retained_connection_reclaimer: Callable[[Reclaimer], None] | None = None
     mode: ConnectionMode = "server"
     namespace: str | None = None
+
+    @property
+    def operations(self) -> frozenset[TargetOperation]:
+        return self.placement.operations if self.local_operations is None else self.local_operations
+
+    def offer(self, resource: TargetResource) -> ResourceOffer:
+        """Describe local support. Live publication also needs owner and storage proof."""
+        if (
+            self.open is None
+            or type(resource) is not TargetResource
+            or resource.backend != self.backend
+        ):
+            raise BackendUnavailableError()
+        return self.placement.offer(resource, self.profile_version, self.operations)
 
     def __post_init__(self) -> None:
         if (
@@ -207,7 +223,10 @@ class Registration:
                     or "\x00" in self.namespace
                 )
             )
+            or type(self.placement) is not PlacementPolicy
+            or (self.mode == "server" and self.placement.locality is not Locality.NETWORK)
             or type(self.operations) is not frozenset
+            or not self.operations <= self.placement.operations
             or not all(type(item) is TargetOperation for item in self.operations)
             or not callable(self.identity_for)
             or any(
@@ -224,7 +243,10 @@ class Registration:
             raise BackendUnavailableError()
         if self.mode != "server":
             if (
-                _FILE_SHAPES.get(self.profile_type) != (self.resolved_type, self.mode)
+                self.placement.locality is not (
+                    Locality.IMMUTABLE if self.mode == "read_only" else Locality.EXCLUSIVE
+                )
+                or _FILE_SHAPES.get(self.profile_type) != (self.resolved_type, self.mode)
                 or self.namespace != file_namespace(self.backend, self.profile_version)
                 or (self.open is not None and self.files is None)
                 or (
@@ -236,7 +258,7 @@ class Registration:
             if self.mode == "read_only":
                 from schemii.common.connections.operations import FILE_WRITES
 
-                if self.operations & FILE_WRITES or self.operations & {
+                if self.placement.operations & FILE_WRITES or self.placement.operations & {
                     TargetOperation.RAW_SESSION,
                     TargetOperation.AI_WRITE,
                     TargetOperation.MIGRATION_REVIEW,
