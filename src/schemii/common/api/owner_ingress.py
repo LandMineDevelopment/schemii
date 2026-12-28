@@ -1,0 +1,163 @@
+"""Trusted ingress handoffs. Stateless paths and durable controls bypass this layer."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+from ipaddress import ip_address
+from typing import Any, Protocol
+from uuid import UUID
+
+import anyio
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from schemii.common.auth.service import COOKIE
+from schemii.common.auth.sessions import SessionEndedError, WriteSession
+from schemii.common.errors import MetadataStorageUnavailableError
+from schemii.common.metadata.routing import (
+    Dispatch,
+    ReservationConflict,
+    Routes,
+    Selection,
+)
+from schemii.common.tasks import join
+
+from .errors import ApiProblem, _response
+from .origins import same_origin
+
+_CONTROL = "/_schemii/resolve"
+_ACTION = re.compile(r"/api/v1/common/operations/([a-f0-9]{32})/(reserve|dispatch)")
+
+
+class Placement(Protocol):
+    def __call__(
+        self, cursor: Any, actor: str, operation: UUID, *, locked: bool
+    ) -> Selection: ...
+
+
+class Ingress:
+    """Construct only after admission, using verified private ingress addresses."""
+
+    def __init__(
+        self,
+        peers: frozenset[str],
+        routes: Routes,
+        place: Placement,
+        dispatch: Callable[[Request, Dispatch], Awaitable[Response]],
+        *,
+        concurrency: int,
+    ):
+        if not peers or concurrency <= 0:
+            raise ValueError("Expected trusted peers and positive routing capacity")
+        self.peers = frozenset(str(ip_address(peer)) for peer in peers)
+        self.routes, self.place, self.dispatch = routes, place, dispatch
+        self.control = anyio.CapacityLimiter(concurrency)
+        self.slots = asyncio.BoundedSemaphore(concurrency)
+
+    def _route(
+        self, session: WriteSession, action: str, key: UUID
+    ) -> Dispatch | Response:
+        def authorize(cursor: Any, operation: UUID, *, locked: bool) -> Selection:
+            actor = session.actor_on_cursor(cursor, pin=locked)
+            selected = self.place(cursor, actor, operation, locked=locked)
+            if selected.actor != actor:
+                raise PermissionError
+            if locked:
+                session.require_on_cursor(cursor, actor, pin=True)
+            return selected
+
+        if action == "resolve":
+            owner = self.routes.resolve(key, authorize)
+            return Response(
+                status_code=204, headers={"X-Schemii-Owner": owner.route_id.hex}
+            )
+        if action == "reserve":
+            reservation = self.routes.reserve(key, authorize)
+            return JSONResponse({"reservation": reservation.hex}, status_code=201)
+        return self.routes.consume(key, authorize)
+
+    async def admit(self, request: Request, action: str, raw_key: str) -> Response:
+        headers = request.headers
+        if (
+            not request.client
+            or request.client.host not in self.peers
+            or headers.getlist("x-schemii-hop") != [action]
+            or headers.getlist("x-schemii-owner")
+            or (action != "resolve" and headers.getlist("x-schemii-reservation"))
+            or request.method != "POST"
+            or request.scope.get("query_string")
+            or not re.fullmatch(r"[a-f0-9]{32}", raw_key)
+            or not same_origin(headers)
+        ):
+            raise ApiProblem(403, "route_denied", "Handoff denied.")
+        token = request.cookies.get(COOKIE)
+        if not token:
+            raise SessionEndedError
+        if self.slots.locked():
+            raise MetadataStorageUnavailableError("Routing busy")
+        session = WriteSession(request.app.state.auth, token)
+        async with self.slots:
+            task = anyio.to_thread.run_sync(
+                self._route, session, action, UUID(raw_key), limiter=self.control
+            )
+            result = await join(asyncio.create_task(task))
+        if isinstance(result, Response):
+            return result
+        local = self.routes.local
+        if not local.live or local.ref != result.selection.ticket.owner:
+            raise MetadataStorageUnavailableError("Lost operation owner")
+        # Only the exact receiver gets a readable Request. Product admission and
+        # write/outcome guards still apply before touching or committing a target.
+        response = await self.dispatch(request, result)
+        if 300 <= response.status_code < 400:
+            raise ApiProblem(503, "owner_unavailable", "Check the operation status.")
+        return response
+
+
+class OwnerIngressMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+        match = _ACTION.fullmatch(path)
+        if path != _CONTROL and not match:
+            return await self.app(scope, receive, send)
+        request = Request(scope, receive)
+        ingress: Ingress | None = getattr(request.app.state, "owner_ingress", None)
+        if not ingress:
+            return await Response(status_code=404)(scope, receive, send)
+        if match:
+            key, action = match.groups()
+        else:
+            keys = request.headers.getlist("x-schemii-reservation")
+            key, action = keys[0] if len(keys) == 1 else "", "resolve"
+        try:
+            response = await ingress.admit(request, action, key)
+        except SessionEndedError:
+            response = _response(
+                request, ApiProblem(401, "session_ended", "Sign in required.")
+            )
+        except PermissionError:
+            response = _response(
+                request, ApiProblem(403, "route_denied", "Handoff denied.")
+            )
+        except ReservationConflict:
+            response = _response(
+                request,
+                ApiProblem(409, "route_conflict", "Check the operation status."),
+            )
+        except MetadataStorageUnavailableError:
+            response = _response(
+                request,
+                ApiProblem(503, "owner_unavailable", "Check the operation status."),
+            )
+        except ApiProblem as problem:
+            response = _response(request, problem)
+        response.headers["Cache-Control"] = "no-store"
+        await response(scope, receive, send)

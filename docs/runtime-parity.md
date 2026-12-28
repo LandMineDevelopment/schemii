@@ -105,6 +105,28 @@ redirects and checks mutations against the same HTTPS origin. The private
 loopback readiness probe is independent. Drain streams before replacing
 ingress and the application together when changing names.
 
+## Private operation routing
+
+The default application has no routing runtime. Only the owners rehearsal
+installs one. Ordinary requests, durable Stop and status stay on the balanced
+upstream. The private deployment must bind each ingress to a verified private
+source address, reserve the metadata control lane, and publish each route UUID as
+a unique `schemii-route-<32 lowercase hex digits>` DNS alias on the private app
+network. The discovery domain and membership must be under one trusted operator.
+Never point an alias at another ingress, a shared load balancer or a public host.
+Keep it reachable through drain until the operation ends. The app uses the socket
+peer and ignores forwarded identity.
+
+A product first authorizes a request and records its opaque operation ID.
+The same-origin reserve POST binds that ID to one actor and placement for 30
+seconds. A dispatch POST carries the reservation ID in the URL and keeps all
+control data in the body. Before forwarding it, nginx performs a bodyless,
+private authorization check. The exact receiver rechecks session, permission,
+generation and membership and consumes the reservation before reading the body.
+An existing permit can continue during drain. There is no automatic replay,
+redirection or cursor migration. On ambiguous delivery, check the operation's
+durable status. A consumed reservation alone proves no target outcome.
+
 ## HTTPS socket budget
 
 The shared Compose ingress stays at one nginx worker, 0.5 CPU and 128 MiB.

@@ -388,6 +388,15 @@ def exercise(report, stage, deadline):
             from owner_permits import exercise_permits, recover_permits
 
             stranded = exercise_permits(owners, members, profile)
+        with stage("owner-routing"):
+            from owner_routes import exercise_routes, replaced
+
+            pending = exercise_routes(owners, members, joined, stranded)
+            report["route_destinations"] = len(members)
+        with stage("private-ingress"):
+            from owner_ingress import exercise_ingress
+
+            owners.call(initial, exercise_ingress, managed)
         with stage("forced-loss"):
             victim = initial[0]
             owners.call(initial, interruptible)
@@ -408,6 +417,8 @@ def exercise(report, stage, deadline):
             )
             owners.call((members[0],), validate_membership, tuple(joined.values()))
             owners.call(members, verify_marker, "old")
+        with stage("route-replacement"):
+            owners.call(report["replacements"], replaced, *pending)
         with stage("permit-recovery"):
             report["permits"] = recover_permits(owners, members, stranded)
         with stage("expiry"):
