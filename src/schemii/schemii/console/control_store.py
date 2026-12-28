@@ -11,6 +11,7 @@ from schemii.common.backends.errors import ConsoleCancelledError
 from schemii.common.metadata.database import METADATA_FAILURES
 from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.permits import Owner
+from schemii.common.query_executions.commands import Commands
 from schemii.common.query_executions.errors import ConsoleServiceError
 from schemii.common.query_executions.watcher import Handle, Intent, Observation
 
@@ -48,6 +49,14 @@ class ManagedControls:
                 "execution_control_unavailable",
                 "Could not confirm the operation. Check its status.",
             ) from error
+
+    def commands(self, watcher) -> Commands:
+        return Commands(
+            transaction=lambda: self._open(self.control),
+            runtime_id=self.runtime_id,
+            epoch=self.ref.epoch,
+            watcher=watcher,
+        )
 
     def assert_live(self) -> None:
         """Recheck ownership after other blocking work, immediately before commit."""
@@ -131,6 +140,7 @@ class ManagedControls:
     def poll(self, handles: tuple[Handle, ...]) -> dict[Handle, Intent]:
         # One indexed batch. A deleted receipt or different generation is a
         # missing handle. The caller shuts down that exact local operation.
+        ids = [key.id for key in handles]
         with self._open(self.control) as cursor:
             cursor.execute(
                 """
@@ -141,8 +151,13 @@ class ManagedControls:
                   FROM schemii.console_executions e
                  WHERE e.runtime_id=%s AND e.id=ANY(%s)
                    AND e.owner_lost_at IS NULL
+                UNION ALL
+                SELECT id, generation, requested_at IS NOT NULL, ARRAY[]::text[]
+                  FROM metadata.query_controls
+                 WHERE runtime_id=%s AND id=ANY(%s)
+                   AND finished_at IS NULL AND expires_at>clock_timestamp()
             """,
-                (self.runtime_id, [key.id for key in handles]),
+                (self.runtime_id, ids, self.runtime_id, ids),
             )
             return {
                 Handle(row["id"], row["generation"]): Intent(

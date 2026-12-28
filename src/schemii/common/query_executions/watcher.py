@@ -58,6 +58,11 @@ class ControlWatcher:
                 self._thread.start()
             self._condition.notify()
 
+    def forget(self, handle: Handle) -> None:
+        """Remove a request after all its consumers have joined."""
+        with self._condition:
+            self._active.pop(handle, None)
+
     def _run(self) -> None:
         while True:
             with self._condition:

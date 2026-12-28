@@ -41,6 +41,7 @@ from schemii.common.frontend import COMMON_IMPORT_MAP, install_common_frontend
 from schemii.common.metadata.migrations import (
     MIGRATION_PACKAGE as COMMON_METADATA_MIGRATION_PACKAGE,
 )
+from schemii.common.query_executions.control_http import QueryControlMiddleware, router as controls_router
 from schemii.common.query_executions.routes import router as query_executions_router
 from schemii.common.tasks import join
 from schemii.lifespan import ServingMiddleware, running
@@ -374,10 +375,11 @@ def create_app(
         if "schemii:access" not in identity.capabilities:
             application.state.snapshot_reads.retire_actor(identity.user["id"])
 
+    application.add_middleware(ReportAdmissionMiddleware)
+    application.add_middleware(QueryControlMiddleware)
     application.add_middleware(
         AuthenticationMiddleware, run_native=run_native, on_denied=on_denied
     )
-    application.add_middleware(ReportAdmissionMiddleware)
     application.add_middleware(ServingMiddleware)
     from schemii.common.api.placements import router as placements
     application.include_router(placements, prefix="/api/v1", include_in_schema=False)
@@ -389,6 +391,7 @@ def create_app(
     application.include_router(pi_router)
     application.include_router(activity_router)
     application.include_router(query_executions_router, prefix="/api/v1/common")
+    application.include_router(controls_router, prefix="/api/v1/common")
     application.include_router(schemoo_ai_router)
     application.include_router(schemer_ai_router)
     install_api_middleware(
