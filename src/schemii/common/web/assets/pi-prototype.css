@@ -13,6 +13,10 @@ section {
   margin: 24px 0; padding: clamp(16px, 4vw, 24px);
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg);
 }
+#status.error {
+  padding: 10px 12px; border-left: 3px solid var(--danger-line); border-radius: var(--radius-sm);
+  background: var(--danger-bg); color: var(--danger); font-weight: 550;
+}
 #device { margin: 16px 0; padding: 14px; border-radius: var(--radius); background: var(--canvas); }
 #device p:first-child { margin-top: 0; }
 #device p:last-child { margin-bottom: 0; }
