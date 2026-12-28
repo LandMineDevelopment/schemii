@@ -1,50 +1,55 @@
 import { createIconButton } from "./ui.js";
 
-let handoff;
-
-export function canAttachWorking() {
-  return handoff && new URL(location.href).searchParams.has("workspace");
-}
-
-export function askWorking({ connectionId, name }, plan) {
-  const source = { connectionId };
-  if (plan) {
-    const { workspaceId, revision, reviewId, digest } = plan;
-    source.review = { workspaceId, revision, reviewId, digest };
-  }
-  const label = plan ? `Reviewed rebuild of ${plan.table} on ${name}` : `Readable schema of ${name}`;
-  return handoff(source, label);
-}
-
-export function bindWorkingAssistant(elements, open, available, notice) {
+export function bindWorkingAssistant({
+  attachment, notice, input, panel, open, available, workspaceId, setNotice, signal,
+}) {
+  let generation = 0;
   const scope = "Use a personal OpenAI or Codex model. Only the attached copy is in scope. A rebuild requires your approval.";
   let source;
-  const clear = () => {
-    if (source && elements.notice.textContent === scope) notice("");
+  function clear() {
+    generation++;
+    if (source && notice.textContent === scope) setNotice("");
     source = undefined;
-    elements.attachment.hidden = true;
-    elements.attachment.replaceChildren();
-  };
-  handoff = async (next, label) => {
+    attachment.hidden = true;
+    attachment.replaceChildren();
+  }
+
+  function canAttach() {
+    return !signal.aborted && Boolean(workspaceId());
+  }
+
+  async function ask({ connectionId, name }, plan) {
+    if (!canAttach()) return;
+    const workspace = workspaceId();
+    const next = { connectionId };
+    if (plan) {
+      const { workspaceId, revision, reviewId, digest } = plan;
+      next.review = { workspaceId, revision, reviewId, digest };
+    }
+    const label = plan ? `Reviewed rebuild of ${plan.table} on ${name}` : `Readable schema of ${name}`;
     if (!available()) {
-      if (elements.notice.hidden) notice("Finish the current request, then attach the working copy again.");
+      if (notice.hidden) setNotice("Finish the current request, then attach the working copy again.");
       return;
     }
     clear();
+    const current = generation;
     const opened = await open();
-    if (!opened || !available() || !elements.panel.classList.contains("open")) return;
+    if (generation !== current || workspace !== workspaceId()) return;
+    if (!opened || !available() || !panel.classList.contains("open")) return;
     source = next;
     const copy = document.createElement("span");
     copy.textContent = `${label} · Next message only`;
     const remove = createIconButton({ icon: "close", label: "Remove working copy", className: "compact" });
-    remove.addEventListener("click", () => { clear(); elements.input.focus(); });
-    elements.attachment.replaceChildren(copy, remove);
-    elements.attachment.hidden = false;
-    notice(scope);
-  };
-  window.addEventListener("schemii:sessionchange", clear);
-  window.addEventListener("schemii:logout", clear);
-  return { clear, get source() { return source; } };
+    remove.addEventListener("click", () => { clear(); input.focus(); });
+    attachment.replaceChildren(copy, remove);
+    attachment.hidden = false;
+    setNotice(scope);
+  }
+
+  window.addEventListener("schemii:sessionchange", clear, { signal });
+  window.addEventListener("schemii:logout", clear, { signal });
+  signal.addEventListener("abort", clear, { once: true });
+  return { ask, canAttach, clear, get source() { return source; } };
 }
 
 export function workingReview(details, add, wrapper) {

@@ -37,7 +37,8 @@ async function mount(page, product) {
       account: { user: { username: "test" }, capabilities: [] },
     });
     if (product === "schemii") {
-      await import("/assets/ai-assistant.js");
+      const { mountAssistant } = await import("/assets/ai-assistant.js");
+      mountAssistant();
       const views = document.querySelector('[data-layer="views"]');
       views.onclick = () => views.setAttribute("aria-pressed", "true");
       const { bindToolScrolling } = await import("/assets/workspace-toolbar.js");
@@ -181,7 +182,7 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
       messages: [{ id, turnId: id, role: "user", text, sequence: 1 }],
     });
     const state = window.fixture = { reads: [], logins: [] };
-    api.setAssistantDesignSavedHandler(() => new Promise(resolve => { state.resumeDesign = resolve; }));
+    api.mountAssistant({ onDesignSaved: () => new Promise(resolve => { state.resumeDesign = resolve; }) });
     window.fetch = async (path, { method, body }) => {
       const { pathname, searchParams } = new URL(path, location.href);
       if (pathname.endsWith("/status")) return Response.json({ providers: [{ id: "openai-codex", name: "Codex" }] });
@@ -247,5 +248,83 @@ test("Schemii retires late polls, revoked approvals and a closed device login", 
   await page.evaluate(() => fixture.login());
   await page.waitForFunction(() => fixture.logins.length);
   assert.deepEqual(await page.evaluate(() => fixture.logins), ["DELETE"]);
+  assert.deepEqual(errors, []);
+});
+
+test("working approval recovery survives an interrupted submission and remount without replay", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: phone });
+  page.setDefaultTimeout(2000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await loadPage(page, "schemii");
+  const pending = await page.evaluate(async () => {
+    const { initializeUi } = await import("/assets/common/ui.js");
+    initializeUi();
+    const { mountAssistant } = await import("/assets/ai-assistant.js");
+    if (document.querySelector(".ai-model-picker")) throw new Error("Import mounted the panel");
+    const chatId = "chat_" + "a".repeat(32), id = "prop_" + "b".repeat(32);
+    const chat = { id: chatId, title: "Saved", workspaceId: "test", revision: 4, status: "waiting_approval", providerId: "openai" };
+    const review = { workspaceId: "diagram", reviewId: "11111111-1111-4111-8111-111111111111", revision: 7, digest: "review" };
+    const proposal = {
+      chatId, id, turnId: "turn", revision: 2, status: "pending", capability: "design", actionType: "app_action",
+      details: { operation: "working_apply", args: { connectionId: "work_notes", review },
+        reviewContext: { actorId: "author", columns: [], additions: [], existingRows: 9, requiredBytes: 100 } },
+      digest: "submitted", summary: "Rebuild",
+    };
+    const state = window.approval = { attempts: [], reads: 0, lists: 0, mountAssistant };
+    window.fetch = async (path, { method, body }) => {
+      if (method === "POST") {
+        state.attempts.push([path, JSON.parse(body)]);
+        throw new Error("Connection interrupted");
+      }
+      if (path.includes("/chats?")) { state.lists++; return Response.json({ chats: [chat] }); }
+      if (!path.includes("/activity?")) return Response.json({});
+      if (++state.reads === 2) throw new Error("Could not read status");
+      return Response.json({ status: chat.status, turnId: "turn", nextSequence: 2, messages: [],
+        proposals: [proposal], operations: [], events: [] });
+    };
+    state.owner = mountAssistant();
+    await state.owner.working.ask({ connectionId: "work_notes", name: "Notes" }, { ...review, table: "Items" });
+    return { attempt: chatId + "/" + id, path: `/api/v1/schemii/ai/chats/${chatId}/proposals/${id}/executions` };
+  });
+  await expect(page.locator("#ai-assistant-attachment")).toContainText("Reviewed rebuild of Items");
+  await page.clock.install();
+  const submit = async () => {
+    await page.locator("[data-apply]").evaluate(node => node.click());
+    await page.clock.fastForward(400);
+    await page.locator("#ai-proposal-confirm").evaluate(node => {
+      if (node.disabled) throw new Error("Approval did not arm");
+      node.click();
+    });
+  };
+  await submit();
+  const notice = page.locator("#ai-assistant-notice");
+  await expect(notice).toContainText("Retry only refreshes");
+  await notice.getByRole("button", { name: "Retry" }).click();
+  await expect(notice.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(notice).toContainText("Check outcome");
+  await page.evaluate(() => {
+    approval.owner.destroy();
+    approval.owner.destroy();
+    if (document.querySelector(".ai-model-picker") || approval.owner.working.canAttach()) throw new Error("Stale mount");
+    if (!document.querySelector("#ai-assistant-activity")) throw new Error("Missing activity tracker after teardown");
+    approval.owner = approval.mountAssistant();
+    document.querySelector("#ai-assistant-button").click();
+  });
+  await expect(page.locator(".ai-model-picker")).toHaveCount(2);
+  await expect(page.locator("#ai-assistant-attachment")).toBeHidden();
+  await submit();
+  await expect(notice).toContainText("Check the existing outcome");
+  const state = await page.evaluate(() => ({
+    attempts: approval.attempts, lists: approval.lists, reads: approval.reads, stored: Object.values(localStorage),
+  }));
+  assert.deepEqual(state.attempts, [[pending.path, {
+    expectedChatRevision: 4, expectedProposalRevision: 2, proposalDigest: "submitted", confirmed: true,
+  }]]);
+  assert.equal(state.lists, 2);
+  assert.equal(state.reads, 4);
+  assert.ok(state.stored.includes(pending.attempt));
   assert.deepEqual(errors, []);
 });

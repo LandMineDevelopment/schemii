@@ -2,6 +2,7 @@ import { createSearchableSelect } from "./searchable-select.js";
 
 /** Keep model persistence on the original select; refresh its popup on each opening. */
 export function enhanceModelPicker(select, { refresh, label = select.getAttribute("aria-label") || "AI model" }) {
+  const original = ["hidden", "required", "aria-hidden", "tabindex"].map(name => [name, select.getAttribute(name)]);
   const picker = createSearchableSelect({
     label, displayLabel: true, placeholder: "Choose an AI model", required: select.required,
     noResultsText: "No matching AI models. Clear the search or check provider settings.",
@@ -38,5 +39,15 @@ export function enhanceModelPicker(select, { refresh, label = select.getAttribut
   observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
   select.addEventListener("change", sync);
   sync();
-  return Object.freeze({ ...picker, sync, destroy() { observer.disconnect(); select.removeEventListener("change", sync); picker.destroy(); } });
+  function destroy() {
+    observer.disconnect();
+    select.removeEventListener("change", sync);
+    picker.destroy();
+    picker.root.remove();
+    for (const [name, value] of original) {
+      if (value === null) select.removeAttribute(name);
+      else select.setAttribute(name, value);
+    }
+  }
+  return Object.freeze({ ...picker, sync, destroy });
 }
