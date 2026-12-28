@@ -35,12 +35,23 @@ class ServingMiddleware:
                     )
                     status = ReadinessResponse(
                         ready=False,
+                        reason=(
+                            "owner_lost"
+                            if metadata and not metadata.serving.live
+                            else "draining"
+                            if hasattr(state, "accepting")
+                            else "starting"
+                        ),
                         metadata=metadata.storage if metadata else "unavailable",
                         persistence=("durable" if metadata.durable else "memory")
                         if metadata
                         else "unavailable",
                     )
-                    response = JSONResponse(status.model_dump(), status_code=503)
+                    response = JSONResponse(
+                        status.model_dump(),
+                        status_code=503,
+                        headers={"Retry-After": "1"},
+                    )
                 else:
                     response = not_serving_response(Request(scope))
                 return await response(scope, receive, send)
@@ -106,7 +117,7 @@ async def running(application: FastAPI) -> AsyncIterator[None]:
             raise RuntimeError("Lost ownership during startup")
         services.migrations.set_execution_waker(worker.notify)
         cleanup.callback(services.migrations.set_execution_waker, None)
-        workers = [
+        workers: list[CredentialExpiryWorker | ModelCatalogWorker] = [
             CredentialExpiryWorker(
                 services.metadata.ai_credentials,
                 enabled=services.admin_config.ai.credential_expiration_enabled,

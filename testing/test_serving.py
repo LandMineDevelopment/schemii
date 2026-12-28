@@ -24,7 +24,10 @@ class ServingTest(IsolatedAsyncioTestCase):
         with closing(TestClient(create_app(), base_url="https://localhost")) as client:
             probe = client.get("/api/v1/readiness")
             self.assertEqual(probe.status_code, 503)
-            self.assertFalse(ReadinessResponse.model_validate(probe.json()).ready)
+            status = ReadinessResponse.model_validate(probe.json())
+            self.assertFalse(status.ready)
+            self.assertEqual(status.reason, "starting")
+            self.assertEqual(probe.headers["retry-after"], "1")
             response = client.get("/api/v1/session")
             self.assertEqual(response.status_code, 503)
             error = ApiErrorResponse.model_validate(response.json()).error
@@ -102,6 +105,7 @@ class ServingTest(IsolatedAsyncioTestCase):
             session = factory.return_value.return_value
             session.execute.return_value.fetchone.side_effect = [
                 {"admitted": True},
+                {"installed": False},
                 {"owned": True},
                 {"owned": False},
             ]

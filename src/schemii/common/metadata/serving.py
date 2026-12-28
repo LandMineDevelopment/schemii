@@ -10,9 +10,9 @@ from typing import Any, AsyncIterator, Callable, Iterator
 
 from .config import MetadataConfig
 from .database import MetadataConnectionFactory, MetadataMigrator, packaged_migrations
+from .membership import SERVING_LOCK
 
 # Separate from the short migration lock. The owning session is never pooled.
-_SERVING_LOCK = 0x534348454D5356
 _PROBE_SECONDS = 1
 _MAX_AGE = 5
 
@@ -69,8 +69,10 @@ class ServingOwner:
                 WHERE pid = pg_backend_pid() AND locktype = 'advisory'
                   AND mode = 'ExclusiveLock' AND granted AND objsubid = 1
                   AND classid = %s AND objid = %s
+            ) AND EXISTS (
+                SELECT FROM metadata.deployment WHERE profile = 'single' AND phase = 'open'
             ) AS owned""",
-            (_SERVING_LOCK >> 32, _SERVING_LOCK & 0xFFFFFFFF),
+            (SERVING_LOCK >> 32, SERVING_LOCK & 0xFFFFFFFF),
         ).fetchone()
         if not row["owned"]:
             raise RuntimeError("Metadata serving lock lost")
@@ -128,12 +130,24 @@ class ServingOwner:
             )
             connection = stack.enter_context(closing(owners()))
             row = connection.execute(
-                "SELECT pg_try_advisory_lock(%s) AS admitted", (_SERVING_LOCK,)
+                "SELECT pg_try_advisory_lock(%s) AS admitted", (SERVING_LOCK,)
             ).fetchone()
             if not row["admitted"]:
                 raise AlreadyServing(
                     "Another Schemii server owns this metadata database"
                 )
+            # A cluster never holds this session lock between joins. Even with
+            # no live peers, its durable profile excludes all single recovery.
+            gate = connection.execute(
+                "SELECT to_regclass('metadata.deployment') IS NOT NULL AS installed"
+            ).fetchone()
+            if (
+                gate["installed"]
+                and not connection.execute(
+                    "SELECT 1 FROM metadata.deployment WHERE profile = 'single' AND phase = 'open'"
+                ).fetchone()
+            ):
+                raise AlreadyServing("Deployment does not admit a single server")
             # Keep the same physical session across migration commits.
             MetadataMigrator(packaged_migrations(packages)).migrate(connection)
             connection.autocommit = True
