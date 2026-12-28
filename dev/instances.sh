@@ -428,3 +428,61 @@ print("required" if status["setup_required"] else "complete")
   fi
   printf 'First administrator created.\n'
 )
+
+# Validate the dedicated directory before binding it into the app or probe.
+# The native provider then pins the physical publication and all its bytes.
+instance_duckdb_identity() (
+  local dir="$duckdb_directory" file="$duckdb_directory/duckdb" gid
+  [[ -n "$instance_name" && "$dir" == /* && "$dir" != *[[:cntrl:]]* &&
+     -d "$dir" && "$(realpath -e -- "$dir")" == "$dir" && -f "$file" && ! -L "$file" ]] || return 1
+  unset GLOBIGNORE
+  shopt -s dotglob nullglob
+  local entries=("$dir"/*)
+  (( ${#entries[@]} == 1 )) || return 1
+  gid=$(id -g "$UID") || return 1
+  [[ "$(stat -c '%u:%g:%a' -- "$dir")" == "$UID:$gid:550" &&
+     "$(stat -c '%u:%g:%a:%h' -- "$file")" == "$UID:$gid:440:1" ]] || return 1
+  [[ -s "$file" && $(stat -c %s -- "$file") -le 67108864 ]] || return 1
+  printf '%s:' "$gid"
+  stat -c '%d:%i:%z:%s' -- "$dir" "$file"
+)
+
+instance_prepare_storage() {
+  if (( sqlite_snapshots )); then
+    source "$ROOT_DIR/dev/sqlite-snapshots.sh"
+    snapshot_prepare
+  fi
+  if (( sqlite_writable )); then writable_prepare; fi
+  if [[ -n "$duckdb_directory" ]]; then
+    duckdb_stamp=$(instance_duckdb_identity) || fail "use an offline DuckDB publication as described in docs/duckdb.md"
+    export SCHEMII_DUCKDB_DIRECTORY="$duckdb_directory" SCHEMII_DUCKDB_GID="${duckdb_stamp%%:*}"
+    export SCHEMII_DUCKDB_BINDING=preflight
+  fi
+}
+
+instance_storage_overlays() {
+  if (( sqlite_snapshots )); then compose_args+=(--file "$ROOT_DIR/dev/compose.snapshots.yaml"); fi
+  if (( sqlite_writable )); then compose_args+=(--file "$ROOT_DIR/dev/compose.writable.yaml"); fi
+  if [[ -n "$duckdb_directory" ]]; then compose_args+=(--file "$ROOT_DIR/dev/compose.duckdb.yaml"); fi
+}
+
+instance_duckdb_check() {
+  local current
+  current=$(instance_duckdb_identity) && [[ "$current" == "$duckdb_stamp" ]] ||
+    fail "the DuckDB publication changed during startup"
+}
+
+instance_duckdb_probe() {
+  local verified
+  instance_duckdb_check
+  verified=$(docker "${compose_args[@]}" run --rm --no-deps -T schemii python -m schemii.common.duckdb.preflight) &&
+    [[ "$verified" =~ ^resource_[a-f0-9]{32}:[1-9][0-9]{0,15}$ ]] ||
+    fail "DuckDB image preflight failed before application replacement"
+  instance_duckdb_check
+  export SCHEMII_DUCKDB_BINDING="$verified"
+}
+
+instance_duckdb_reference() {
+  printf 'DuckDB reference for POST /api/v1/admin/schemii-snapshots: {"backend":"duckdb","profileVersion":1,"resourceId":"%s","generation":%s}\n' \
+    "${SCHEMII_DUCKDB_BINDING%:*}" "${SCHEMII_DUCKDB_BINDING#*:}"
+}

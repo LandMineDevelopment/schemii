@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 from hashlib import sha256
 import logging
+import os
 from typing import TYPE_CHECKING
 
 from schemii.common.backends import BackendUnavailableError
@@ -62,6 +63,7 @@ def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
     # Keep saved profiles identifiable after retirement. Only a verified
     # launcher mount can enable the runtime or trigger a native driver import.
     files = None
+    expected = os.environ.get("SCHEMII_DUCKDB_BINDING")
     try:
         DATABASE.lstat()
         files = DuckFiles()
@@ -74,6 +76,8 @@ def register(config: AdminConfig, *, serving: bool) -> tuple[Registration, ...]:
             else "snapshot_unavailable"
         )
         logging.getLogger(__name__).warning("DuckDB mount disabled (%s)", code)
+    if expected is not None and (files is None or files.publication != expected):
+        raise BackendUnavailableError()
     return (
         Registration(
             backend="duckdb",

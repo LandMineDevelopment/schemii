@@ -1,0 +1,14 @@
+# Selected by start.sh only for an explicitly named publication.
+services:
+  schemii:
+    environment:
+      SCHEMII_DUCKDB_BINDING: "${SCHEMII_DUCKDB_BINDING:?missing verified DuckDB publication}"
+    group_add:
+      - "${SCHEMII_DUCKDB_GID:?missing reader group}"
+    volumes:
+      - type: bind
+        source: "${SCHEMII_DUCKDB_DIRECTORY:?missing publication}"
+        target: /run/schemii/managed
+        read_only: true
+        bind:
+          create_host_path: false
