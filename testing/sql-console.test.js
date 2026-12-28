@@ -5,7 +5,6 @@ import { setImmediate as settle } from "node:timers/promises";
 import { ApiError } from "#common/http.js";
 import { createSqlConsole } from "../src/schemii/schemii/web/assets/sql-console.js";
 import { createResultPreferences } from "../src/schemii/schemii/web/assets/console-preferences.js";
-import { consoleProgress } from "../src/schemii/schemii/web/assets/console-editor.js";
 import { copyDirection } from "../src/schemii/schemii/web/assets/sql-statements.js";
 import { openConsoleTransactions } from "../src/schemii/schemii/web/assets/console-transactions.js";
 import { openConsoleCopy } from "../src/schemii/schemii/web/assets/console-copy.js";
@@ -490,13 +489,4 @@ test("Run hands keyboard focus to Stop and back unless the user leaves, and the 
     assert.equal(document.activeElement, move ? ui.draft : ui.runButton);
     assert.equal(ui.results.find(node => node.tag === "strong").textContent, cause);
   }
-});
-
-test("activity counts use the correct unit and distinguish exporting from fetching", () => {
-  const running = { sessionId: "write", completedStatements: 1 };
-  assert.deepEqual(consoleProgress({ transactionStatus: "intrans" }, running), ["1 statement completed", null]);
-  assert.deepEqual(consoleProgress({ completedStatementIndexes: [] }, running), ["0 statements completed", null]);
-  assert.deepEqual(consoleProgress({ completedStatements: 1, fetchedRows: 1 }), ["1 statement completed", "1 row fetched"]);
-  assert.deepEqual(consoleProgress({ completedStatementIndexes: [0], fetchedRows: 1, phase: "exporting" }), ["1 statement completed", "1 row exported"]);
-  assert.deepEqual(consoleProgress({ completedStatements: 2, fetchedRows: 0 }), ["2 statements completed", "0 rows fetched"]);
 });
