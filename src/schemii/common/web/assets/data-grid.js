@@ -9,7 +9,7 @@ export function formatDataCell(value) {
 
 export function displayDataCell(value) {
   // Preserve the original for copy and download. Quote only ambiguous text.
-  if (typeof value === "string" && (!value || /^\s|\s$|\s{2}|[\t\r\n]/u.test(value))) {
+  if (typeof value === "string" && (!value || value === "NULL" || /^"|^\s|\s$|\s{2}|[\t\r\n]/u.test(value))) {
     return JSON.stringify(value);
   }
   return formatDataCell(value);

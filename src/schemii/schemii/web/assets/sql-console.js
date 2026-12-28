@@ -800,6 +800,7 @@ export function createSqlConsole({
     draft.readOnly = active || busy;
     if (queryTabs) queryTabs.inert = active || busy;
     if (queryDrawerToggle) queryDrawerToggle.disabled = active || busy || !available(current);
+    view.updateDownload();
     updateModeControls();
   }
 
@@ -827,6 +828,7 @@ export function createSqlConsole({
     rename(tab, value) { tab.label = tabName(activeQuery().resultTabs, value, tab, true); },
   });
   const view = createResultView({
+    managedAvailable: () => workspace() && !busy && !operationActive(),
     results, onPaneRequest, exportResult, retry: (tab, next) => paging.retry(tab, next),
     onCompare(record) {
       comparisonPlan = record;
@@ -1477,12 +1479,11 @@ export function createSqlConsole({
 
   function exportResult(tab) {
     const current = workspace();
-    if (tab !== selectedTab(activeQuery()) || tab.resultSet.cancellation) return;
-    if (tab?.rawSessionId && tab.page) {
+    if (tab !== selectedTab(activeQuery()) || !view.canDownload(tab)) return;
+    if (tab.rawSessionId) {
       downloadArtifact("displayed-result.csv", new Blob([rawResultCsv(tab.page)], { type: "text/csv" }));
       return;
     }
-    if (!current || !tab?.executionId || !tab?.summary?.id || busy || operationActive()) return;
     const link = element("a", { attrs: {
       href: api.consoleResultExportUrl(current.id, tab.executionId, tab.summary.id),
       download: `${tab.label.replace(/[^a-z0-9_-]+/gi, "-") || "result"}.csv`,
