@@ -41,7 +41,7 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
       for (const id of pending) if (!entries.has(id)) active++;
       return { limit: maxTotal, active };
     },
-    start(input = {}) {
+    start(input = {}, id = randomUUID()) {
       prune();
       const { owner, credentialId, generation } = input;
       if (Object.keys(input).some(key => !['owner', 'credentialId', 'generation'].includes(key)) ||
@@ -50,7 +50,7 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
       if (entries.size >= maxTotal || [...entries.values()].filter(e => e.owner === owner).length >= maxPerOwner) {
         throw new LoginError('busy');
       }
-      const entry = { id: randomUUID(), owner, credentialId, generation, status: 'pending',
+      const entry = { id, owner, credentialId, generation, status: 'pending',
         expiresAt: now() + ttlMs, controller: new AbortController() };
       entry.timer = setTimeout(() => remove(entry), ttlMs);
       entry.timer.unref?.();

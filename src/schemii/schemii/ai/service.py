@@ -410,24 +410,18 @@ class AiService:
         turn, session_id = self.repository.cancel_turn(owner, chat_id, turn_id)
         self._discard_stream((owner, chat_id, turn_id))
         self._query_cancellation.cancel(owner, chat_id, turn_id)
+        label = "Response stopped"
         if session_id and self.runtime is not None:
             try:
-                self.runtime.cancel(owner, turn_id)
+                if self.runtime.cancel(owner, turn_id) is False:
+                    label = "Response stopped. Provider shutdown is unconfirmed."
                 self.repository.clear_chat_runtime(owner, chat_id, session_id)
             except PiError:
-                pass
+                label = "Response stopped. Provider shutdown is unconfirmed."
         try:
-            self.repository.add_event(
-                owner,
-                chat_id,
-                "status",
-                {
-                    "turnId": turn_id,
-                    "stage": "response",
-                    "state": "cancelled",
-                    "label": "Turn stopped",
-                },
-            )
+            self.repository.add_event(owner, chat_id, "status", {
+                "turnId": turn_id, "stage": "response", "state": "cancelled", "label": label,
+            })
         except Exception:
             pass
         return turn

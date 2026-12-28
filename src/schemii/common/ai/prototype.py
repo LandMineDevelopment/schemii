@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 
+from schemii.common.ai.pi_bindings import PiBindings
 from schemii.common.ai.pi_pool import PiClient as PiClient
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
@@ -55,8 +56,11 @@ def poll(login_id: str, request: Request, principal: Principal = Depends(get_cur
     client, store = _services(request)
     result = client.call("/logins/status", {"owner": principal.user_id, "id": login_id})
     if result.get("status") == "succeeded":
-        saved = store.install(principal.user_id, result["credentialId"], "openai-codex",
-                           result["credential"], result["generation"])
+        if isinstance(client, PiBindings):
+            saved = client.install(principal.user_id, login_id, store, result)
+        else:
+            saved = store.install(principal.user_id, result["credentialId"], "openai-codex",
+                                result["credential"], result["generation"])
         if not saved:
             raise ApiProblem(409, "pi_login_superseded", "This sign-in was replaced, disconnected, or expired after inactivity. Start a fresh sign-in.")
         # Once encrypted storage owns the credential, remove the login service's

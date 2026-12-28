@@ -307,11 +307,13 @@ class PostgresAiCredentialStore(_Encryption):
             return _metadata(cursor.fetchone())
 
     def install(self, owner: str, credential_id: str, provider_id: str,
-             credential: dict[str, Any], expected_generation: int) -> bool:
+             credential: dict[str, Any], expected_generation: int, *, guard=None) -> bool:
         _validate(owner, credential_id, provider_id)
         encrypted = self._encrypt(owner, credential_id, provider_id, credential)
         with self._transaction() as cursor:
             if self._owner_activity(cursor, owner):
+                return False
+            if guard and not guard(cursor):
                 return False
             cursor.execute("""
                 UPDATE metadata.ai_credentials SET ciphertext = %s, nonce = %s,

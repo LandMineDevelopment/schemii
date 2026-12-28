@@ -309,9 +309,17 @@ class TurnOwners:
                 raise MembershipLost("Turn owner changed")
             settle(cursor, key)
             if self.permits:
-                # The attempt, exact permit and all its slots retire in one transaction.
+                # An interrupted transport never proves native termination.
+                cursor.execute(
+                    """UPDATE metadata.pi_calls SET stopping=true,next_probe=clock_timestamp()
+                         WHERE parent=%s AND NOT joined""",
+                    (key.id,),
+                )
+                confirmed = cursor.rowcount == 0
                 if not self.permits.finish_in(
-                    cursor, Ticket(self.permits.ref, key.id, generation), confirmed=True
+                    cursor,
+                    Ticket(self.permits.ref, key.id, generation),
+                    confirmed=confirmed,
                 ):
                     raise MembershipLost("Assistant capacity owner changed")
 
@@ -355,6 +363,11 @@ class TurnOwners:
                 continue
             cursor.execute(
                 "DELETE FROM metadata.ai_attempts WHERE attempt=%s", (row["attempt"],)
+            )
+            cursor.execute(
+                """UPDATE metadata.pi_calls SET stopping=true,next_probe=clock_timestamp()
+                     WHERE parent=%s AND NOT joined""",
+                (row["attempt"],),
             )
             result.append(
                 Attempt(

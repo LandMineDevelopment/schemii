@@ -9,9 +9,9 @@ if [[ $# != 1 ]]; then
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
     --owners:3|--owners:4)
       [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count"
-      [[ $# == 3 || ${4-} =~ ^--(files|bulk|bulk-recovery|controls|turns|credentials)$ ]] || fail "unknown owner verification mode"
+      [[ $# == 3 || ${4-} =~ ^--(files|bulk|bulk-recovery|controls|turns|credentials|pi)$ ]] || fail "unknown owner verification mode"
       ;;
-    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials]" ;;
+    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi]" ;;
   esac
 fi
 set +x
@@ -210,6 +210,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_profiles.py,dst=/testing/owner_profiles.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_turns.py,dst=/testing/owner_turns.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_credentials.py,dst=/testing/owner_credentials.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_pi.py,dst=/testing/owner_pi.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

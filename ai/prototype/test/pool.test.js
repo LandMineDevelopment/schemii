@@ -21,10 +21,24 @@ test('Pi membership is explicit, finite, and fenced at each boot', () => {
   const member = PiMember.fromEnv(env);
   assert.notEqual(PiMember.fromEnv(env).identity, member.identity);
   const login = { limit: 1, active: 0 };
-  const released = Array.from({ length: 4 }, () => member.admit('/models/refresh', login));
+  const action = { owner: 'actor', operation: 'refresh' };
+  const slots = Array.from({ length: 4 }, () => member.claim(action, login));
   assert.equal(member.offer(login).available.work, 0);
-  assert.equal(member.admit('/turns', login), undefined);
-  released.forEach(done => done());
+  assert.equal(member.claim({ ...action, operation: 'turn' }, login), undefined);
+  const [first, second, ...others] = slots;
+  assert.equal(member.stop({ ...action, ...first }).status, 'joined');
+  assert.equal(member.start('/models/refresh', { owner: action.owner, operationId: first.id }), undefined);
+  const input = { owner: action.owner, operationId: second.id };
+  assert.equal(member.start('/turns', input), undefined);
+  const claimed = member.start('/models/refresh', input);
+  assert.equal(member.start('/models/refresh', input), undefined);
+  assert.equal(member.stop({ ...action, ...second, owner: 'wrong' }), undefined);
+  assert.equal(claimed.controller.signal.aborted, false);
+  assert.equal(member.stop({ ...action, ...second }).status, 'requested');
+  assert.equal(claimed.controller.signal.aborted, true);
+  claimed.release();
+  assert.equal(member.stop({ ...action, ...second }).status, 'joined');
+  others.forEach(slot => member.stop({ ...action, ...slot }));
   assert.equal(member.offer(login).available.work, 4);
 });
 
@@ -71,32 +85,38 @@ test('one private caller can probe three members and complete bound controls dur
     const offers = await Promise.all([target, ...others].map(item => item.offer()));
     assert.equal(new Set(offers.map(item => item.bootId)).size, 3);
     assert.equal(offers[0].routeId, member.routeId);
-    assert.equal(offers[0].protocol, 1);
+    assert.equal(offers[0].protocol, 2);
     assert.ok(offers[0].models.some(([provider]) => provider === 'openai'));
     assert.equal((await send('/runtime', undefined, null, 'invalid')).status, 401);
     const login = { owner: 'one', credentialId: 'first', generation: 1 };
     for (const identity of [null, new PiMember(member.routeId).identity, others[0].member.identity,
-      '2/' + member.routeId + '/' + member.bootId]) {
+      '1/' + member.routeId + '/' + member.bootId]) {
       assert.equal((await send('/logins', login, identity)).status, 409);
     }
-    const { id } = (await send('/logins', login)).data;
+    const claim = async (operation, owner) => (await send('/claims', { operation, owner })).data.id;
+    const loginTicket = await claim('login', login.owner);
+    const { id } = (await send('/logins', { ...login, operationId: loginTicket })).data;
     assert.ok(id);
+    assert.equal(id, loginTicket);
     const turn = { owner: 'two', turnId: randomUUID() };
-    const pending = send('/turns', { ...turn, credentialId: 'second', generation: 1, providerId: 'openai',
+    const ticket = await claim('turn', turn.owner);
+    const pending = send('/turns', { ...turn, operationId: ticket, credentialId: 'second', generation: 1, providerId: 'openai',
       modelId: 'gpt-4o-mini', context: { messages: [] }, credential: { type: 'api_key', key: 'scripted' } });
     await runner.started;
     assert.deepEqual((await offer()).available, { work: 0, login: 0 });
-    assert.equal((await send('/models/refresh', {})).status, 429);
+    assert.equal((await send('/claims', { operation: 'refresh', owner: turn.owner })).status, 429);
     member.drain();
     assert.equal((await offer()).draining, true);
-    assert.equal((await send('/turns/cancel', turn)).status, 200);
+    const stop = () => send('/claims/stop', { operation: 'turn', owner: turn.owner, id: ticket });
+    assert.equal((await stop()).data.status, 'requested');
     assert.equal((await pending).data.code, 'cancelled');
-    assert.equal((await send('/turns', {})).status, 429);
+    assert.equal((await stop()).data.status, 'joined');
+    assert.equal((await send('/turns', { ...turn, operationId: ticket })).status, 409);
     assert.equal((await send('/models')).status, 429);
-    assert.equal((await send('/logins/cancel', { owner: login.owner, id })).status, 200);
+    assert.equal((await send('/claims/stop', { operation: 'login', owner: login.owner, id })).status, 200);
     assert.equal((await offer()).quiescent, false);
     oauth.reject(new Error('scripted cancellation'));
     assert.equal((await offer()).quiescent, true);
-    assert.equal((await send('/logins', login)).status, 429);
+    assert.equal((await send('/claims', { operation: 'login', owner: login.owner })).status, 429);
     for (const peer of others) assert.equal((await peer.offer()).draining, false);
   });

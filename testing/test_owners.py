@@ -314,8 +314,10 @@ def exercise(report, stage, deadline):
                 from owner_controls import exercise_controls as exercise_mode
             elif report["suite"] == "owner-turns":
                 from owner_turns import exercise_turns as exercise_mode
-            else:
+            elif report["suite"] == "owner-credentials":
                 from owner_credentials import exercise_credentials as exercise_mode
+            else:
+                from owner_pi import exercise_pi as exercise_mode
 
             exercise_mode(report, stage, owners, members, joined, profile, contract, enroll)
             with stage("reap"):
@@ -416,6 +418,7 @@ MODES = {
     "--controls": "owner-controls",
     "--turns": "owner-turns",
     "--credentials": "owner-credentials",
+    "--pi": "owner-pi",
 }
 
 

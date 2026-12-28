@@ -308,12 +308,12 @@ def admin_delete_zen_role_grant(body: RoleGrant, request: Request, actor: str = 
     return {"deleted": removed}
 
 
-def _shared_models(request):
+def _shared_models(request, actor):
     runtime = request.app.state.ai_service.runtime
     if runtime is None:
         raise ApiProblem(503, "ai_runtime_unavailable", "The AI service is unavailable.")
     try:
-        catalog = runtime._supported_models()
+        catalog = runtime._supported_models(actor)
     except Exception:
         raise ApiProblem(503, "ai_catalog_unavailable", "The AI model catalog is temporarily unavailable.") from None
     return [{"id": item["id"], "name": item.get("name", item["id"]),
@@ -331,7 +331,7 @@ def admin_shared_codex(request: Request, actor: str = Depends(admin)):
     state["sourceConnected"] = any(row["credential_id"] == "codex-prototype" and row["provider_id"] == "openai-codex"
                                    for row in personal)
     try:
-        state["models"] = _shared_models(request)
+        state["models"] = _shared_models(request, actor)
     except ApiProblem:
         state["models"] = []
         state["catalogError"] = "The model catalog is temporarily unavailable. Try again shortly."
@@ -365,7 +365,7 @@ def admin_test_shared_codex(request: Request, actor: str = Depends(admin)):
     if runtime is None:
         raise ApiProblem(503, "ai_runtime_unavailable", "The AI service is unavailable.")
     try:
-        result = runtime.test_instance_codex()
+        result = runtime.test_instance_codex(actor)
     except PiError as error:
         raise ApiProblem(error.status, error.code, str(error)) from error
     request.app.state.auth.audit(actor, "ai.shared_codex.test", "instance")
@@ -375,7 +375,7 @@ def admin_test_shared_codex(request: Request, actor: str = Depends(admin)):
 @shared_codex_router.put("/grants")
 def admin_save_shared_codex_grant(body: SharedCodexGrant, request: Request, actor: str = Depends(admin)):
     _validate_instance_grant(body, request)
-    model = next((item for item in _shared_models(request) if item["id"] == body.modelId), None)
+    model = next((item for item in _shared_models(request, actor) if item["id"] == body.modelId), None)
     if model is None or body.reasoningEffort not in model["reasoningLevels"]:
         raise ApiProblem(422, "ai_grant_model_invalid", "Choose a supported ChatGPT Codex model and reasoning level.")
     result = _instance_store(request).upsert_grant(body.userId, body.product,

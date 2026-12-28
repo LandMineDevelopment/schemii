@@ -205,12 +205,14 @@ class CredentialLease:
             if self._mutable and slot.until - slot.now < self._duration / 2:
                 slot.until = slot.now + self._duration
 
-    def dispatch(self, timeout=10):
+    def dispatch(self, timeout=10, *, bind=None):
         # Bound quiet reads by the actual transport timeout. Long streams renew
         # at existing authority checkpoints, without a thread per credential.
         if self._started or self._finished:
             raise CredentialChanged()
         with self._locked() as slot:
+            if bind:
+                bind(slot.cursor)
             if self._mutable:
                 if slot.pending:
                     raise CredentialChanged()
@@ -218,7 +220,7 @@ class CredentialLease:
                 slot.until, slot.pending = slot.now + self._duration, True
         self._started = True
 
-    def publish(self, event):
+    def publish(self, event, *, finish=None):
         # Cancellation and provider errors may also return rotated credentials.
         if not self._started or self._finished:
             raise CredentialChanged()
@@ -238,7 +240,12 @@ class CredentialLease:
                     raise CredentialChanged()
                 slot.encrypted = self._store._seal(self, value)
                 slot.pending = False
+            deliver = finish(slot.cursor) if finish else True
         self._finished = True
+        if not deliver:
+            # A confirmed stop may return a rotated credential. Commit the
+            # rotation while withholding the cancelled result.
+            raise CredentialChanged()
 
     def share(self, installation):
         """Pin the authenticated source through installation provisioning."""

@@ -1,6 +1,5 @@
 """Owner-scoped Pi transport. Credentials cross only the private sidecar boundary."""
 
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -12,49 +11,13 @@ from schemii.common.ai.authorization import (
     read_instance_grants,
     role_has_instance_scope as role_has_instance_scope,
 )
+from schemii.common.ai.pi_bindings import PiBindings
+from schemii.common.ai.pi_wire import (
+    MESSAGES, PiError as PiError, PiReply as PiReply, decode_reply, runtime_notice, size_error,
+)
 from schemii.common.ai.credential_lease import CredentialBusy, CredentialChanged
 from schemii.common.ai.context import compact_tool_context
 from schemii.common.metadata.limit_events import LimitEventNotice
-
-
-class PiError(RuntimeError):
-    def __init__(self, code, message=None, status=502, *, limit_event=None):
-        self.code = code
-        self.status = status
-        self.limit_event = limit_event
-        super().__init__(message or _MESSAGES.get(code, _MESSAGES["provider_failed"]))
-
-
-_MESSAGES = {
-    "provider_failed": "The AI provider request failed. Retry or reconnect your account.",
-    "provider_request_rejected": "The provider rejected the AI request format. Reconnecting will not fix this; the request needs to be corrected.",
-    "rate_limited": "The selected provider has reached its usage or rate limit. Wait and retry, or explicitly select another available model. No fallback model was used.",
-    "billing_required": "The selected provider requires billing or credits. Check that provider account or explicitly select another model. No fallback model was used.",
-    "provider_access_denied": "The provider denied access. Check your API key, billing setup, or model access, then retry. No fallback model was used.",
-    "credentials_required": "Connect your own provider account before running this request.",
-    "instance_access_denied": "An administrator has not enabled this AI provider for your account, app, and database.",
-    "instance_policy_changed": "The administrator changed this connection's model or reasoning. Start a new response with the current settings.",
-    "credentials_changed": "Your AI credentials were disconnected, replaced, or expired. Reconnect and try again.",
-    "reasoning_unsupported": "The selected model does not support this reasoning effort. Choose an available level or Model default.",
-    "model_unavailable": "This model is not available through the connected provider account. Choose another model; your conversation is kept. No fallback model was used.",
-    "cancelled": "The AI request was cancelled.",
-    "timeout": "The AI request exceeded the configured time limit. Ask a narrower question and retry.",
-    "busy": "AI capacity is currently in use. Wait for a running request to finish.",
-    "context_too_large": "The AI context exceeds the configured size limit. Start a new chat or request fewer rows or a smaller model scope.",
-    "response_too_large": "The AI response exceeds the configured size limit. Ask for a shorter answer or split the work into smaller requests.",
-    "permission_changed": "Assistant permissions changed. Request a new response.",
-    "tool_denied": "The model requested a tool that is not enabled for this turn.",
-    "invalid_response": "The AI runtime returned an invalid response. Try again.",
-    "unavailable": "The AI runtime is temporarily unavailable. Try again shortly.",
-}
-
-
-@dataclass(frozen=True)
-class PiReply:
-    text: str
-    tool_calls: tuple[tuple[str, dict], ...]
-    assistant_message: dict | None = None
-    tool_call_ids: tuple[str, ...] = ()
 
 
 class PiRuntime:
@@ -65,7 +28,8 @@ class PiRuntime:
         self.client, self.store, self.catalog = client, store, catalog
         self.instance_store, self.auth = instance_store, auth
         self.policy = policy or AiPolicy()
-        self._open = opener or client.open
+        self._open = opener
+        self.bindings = client if isinstance(client, PiBindings) else None
         self._catalog_lock = threading.Lock()
         self._supported = None
         self._supported_until = 0
@@ -93,18 +57,27 @@ class PiRuntime:
             "ai_provider_credential", "credential_overlap_guard", 1, 1))
 
     def _discover(self, owner, lease):
-        lease.dispatch()
-        reply = self.client.call("/models/refresh", {
+        body = {
             "owner": owner, "providerId": lease.provider_id,
             "credentialId": lease.credential_id, "generation": lease.generation,
             "credential": lease.credential,
-        })
+        }
+        client = self.client
+        if self.bindings:
+            client, ticket = self.bindings.exchange(owner, lease, "refresh")
+            body.update(operationId=str(ticket), credentialId=str(ticket))
+        else:
+            lease.dispatch()
+        reply = client.call("/models/refresh", body)
         if reply.get("type") not in ("result", "error") or reply.get("generation") != lease.generation:
             raise CredentialChanged()
-        lease.publish(reply)
+        if self.bindings:
+            self.bindings.publish(client, ticket, lease, reply)
+        else:
+            lease.publish(reply)
         if reply.get("type") == "error":
             code = reply.get("code")
-            raise PiError(code if code in _MESSAGES else "provider_failed")
+            raise PiError(code if code in MESSAGES else "provider_failed")
         models = reply.get("models")
         if reply.get("type") != "result" or not isinstance(models, list) or any(
                 not isinstance(item, dict) or item.get("providerId") != lease.provider_id
@@ -160,7 +133,9 @@ class PiRuntime:
             self._model_denials = {key: until for key, until in self._model_denials.items() if until > current}
             self._model_denials[owner, provider_id, generation, model_id] = current + self.policy.catalog_refresh_seconds
 
-    def _supported_models(self):
+    def _supported_models(self, owner=None, provider=None, model=None):
+        if self.bindings:
+            return self.bindings.models(owner, provider, model)
         with self._catalog_lock:
             if self._supported is None or time.monotonic() >= self._supported_until:
                 models = self.client.call("/models")["models"]
@@ -205,9 +180,9 @@ class PiRuntime:
     def status(self, owner, *, refresh=False, zen_scope=None):
         return self._status(owner, refresh=refresh, zen_scope=zen_scope)
 
-    def _status(self, owner, *, refresh=False, zen_scope=None, selected=None):
+    def _status(self, owner, *, refresh=False, zen_scope=None, selected=None, model=None):
         try:
-            supported = self._supported_models()
+            supported = self._supported_models(owner, selected, model)
             credentials = self.store.list(owner)
             refresh_results = {}
             if refresh and self.policy.enabled:
@@ -285,27 +260,30 @@ class PiRuntime:
                     "message": " ".join(errors) or None}
         except Exception:
             return {"enabled": self.policy.enabled, "healthy": False, "providers": [],
-                    "message": _MESSAGES["unavailable"]}
+                    "message": MESSAGES["unavailable"]}
 
     def cancel(self, owner, turn_id):
         try:
+            if self.bindings:
+                return self.bindings.cancel(owner, turn_id)
             self.client.call("/turns/cancel", {"owner": owner, "turnId": turn_id})
+            return True
         except Exception:
-            pass  # Cancellation is best effort; terminal acceptance checks authority again.
+            return False  # Durable cancellation and late-result checks remain authoritative.
 
     def require_available_model(self, owner, provider_id, model_id):
         """Validate the current owner/provider selection before admitting work."""
         if not self.policy.enabled:
             raise PiError("unavailable", status=503)
-        provider = self._provider(owner, provider_id)
+        provider = self._provider(owner, provider_id, model_id)
         model = next((m for m in provider.get("models", []) if m["id"] == model_id
                       and m["status"] == "active"), None)
         if not provider.get("available") or model is None:
             raise PiError("model_unavailable", status=409)
         return model
 
-    def _provider(self, owner, provider_id):
-        status = self._status(owner, selected=provider_id)
+    def _provider(self, owner, provider_id, model=None):
+        status = self._status(owner, selected=provider_id,model=model)
         return next((p for p in status["providers"] if p["id"] == provider_id), {})
 
     def _require_instance_grants(self, owner, zen_scope, provider_id):
@@ -338,7 +316,7 @@ class PiRuntime:
     def require_reasoning_effort(self, owner, provider_id, model_id, reasoning_effort="default"):
         if reasoning_effort == "default":
             return
-        provider = self._provider(owner, provider_id)
+        provider = self._provider(owner, provider_id, model_id)
         model: dict = next((item for item in provider.get("models", []) if item["id"] == model_id), {})
         self._check_reasoning(model, reasoning_effort)
 
@@ -347,16 +325,16 @@ class PiRuntime:
         if reasoning_effort != "default" and reasoning_effort not in model.get("reasoningLevels", ()):
             raise PiError("reasoning_unsupported", status=422)
 
-    def test_instance_codex(self):
+    def test_instance_codex(self, actor="schemii-instance"):
         """Verify the installation credential against Codex's live model endpoint."""
         if self.instance_store is None:
             raise PiError("unavailable", status=503)
         try:
             with self.instance_store.lease("openai-codex") as lease:
                 generation = lease.generation
-                available_ids = self._discover("schemii-instance", lease)
+                available_ids = self._discover(actor, lease)
                 result = {"connected": True, "checkedAt": datetime.now(timezone.utc).isoformat(),
-                          "models": [item for item in self._supported_models()
+                          "models": [item for item in self._supported_models(actor)
                                      if item.get("providerId") == "openai-codex"
                                      and item.get("id") in available_ids]}
                 lease.check()
@@ -397,6 +375,9 @@ class PiRuntime:
                     if key[:2] == (owner, provider_id) and key[2] <= revoked:
                         del cache[key]
         try:
+            if self.bindings:
+                self.bindings.reap()
+                return
             self.client.call("/credentials/remove", {
                 "owner": owner, "credentialId": credential_id, "generation": revoked,
             })
@@ -477,11 +458,29 @@ class PiRuntime:
                 raise PiError("permission_changed", status=409)
             lease.check()
 
-        timer = threading.Timer(self.policy.provider_timeout_seconds, lambda: self.cancel(owner, turn_id))
+        ticket = None
+        def stop():
+            if not self.bindings:
+                self.cancel(owner, turn_id)
+            elif ticket:
+                try:
+                    self.bindings.stop(ticket)
+                except Exception:
+                    # No release on a coordination failure. The durable call
+                    # remains due for cleanup independently of the timer.
+                    return False
+
+        timer = threading.Timer(self.policy.provider_timeout_seconds, stop)
         timer.daemon = True
         try:
-            request = self.client.request("/turns", body, stream=True)
             authority()
+            client = self.client
+            if self.bindings:
+                client, ticket = self.bindings.exchange(owner, lease, "turn",
+                        timeout=self.policy.provider_timeout_seconds + 10, turn=turn_id, model=model_id)
+                body.update(operationId=str(ticket), credentialId=str(ticket), turnId=str(ticket))
+                authority()
+            request = client.request("/turns", body, stream=True)
             timer.start()
             deadline = time.monotonic() + self.policy.provider_timeout_seconds + 10
             # Native replay context has its own bound. Terminal JSON also repeats
@@ -492,8 +491,9 @@ class PiRuntime:
             total = 0
             text_bytes = 0
             next_authority_check = time.monotonic() + 1
-            lease.dispatch(self.policy.provider_timeout_seconds + 10)
-            with self._open(request, timeout=self.policy.provider_timeout_seconds + 10) as response:
+            if not self.bindings:
+                lease.dispatch(self.policy.provider_timeout_seconds + 10)
+            with (self._open or client.open)(request, timeout=self.policy.provider_timeout_seconds + 10) as response:
                 while True:
                     if time.monotonic() >= deadline:
                         raise PiError("timeout", status=504)
@@ -516,97 +516,31 @@ class PiRuntime:
                             raise PiError("invalid_response")
                         text_bytes += len(text.encode())
                         if text_bytes > self.policy.response_bytes:
-                            raise self._size_error("response_bytes", text_bytes, "response_stream")
+                            raise size_error(self.policy, "response_bytes", text_bytes, "response_stream")
                         on_text(text)
                     elif kind in ("result", "error"):
-                        lease.publish(event)
+                        if self.bindings:
+                            self.bindings.publish(client, ticket, lease, event)
+                        else:
+                            lease.publish(event)
                         authority()
                         if kind == "error":
                             code = event.get("code")
                             if code == "model_unavailable":
                                 self._deny_model(owner, provider_id, model_id, lease.generation)
-                            raise PiError(code if code in _MESSAGES else "provider_failed",
-                                          limit_event=self._runtime_notice(event.get("limit")))
-                        text, calls = event.get("text"), event.get("toolCalls", [])
-                        if not isinstance(text, str) or not isinstance(calls, list):
-                            raise PiError("invalid_response")
-                        content_bytes = len(text.encode()) + self._json_bytes(calls)
-                        if content_bytes > self.policy.response_bytes:
-                            raise self._size_error("response_bytes", content_bytes, "response_content")
-                        result = []
-                        for call in calls:
-                            # Transport carries untrusted calls; only the server
-                            # dispatcher authorizes execution and returns useful
-                            # permission denials to the model.
-                            if (not isinstance(call, dict) or not isinstance(call.get("name"), str)
-                                    or not call["name"].strip()):
-                                raise PiError("invalid_response")
-                            if not isinstance(call.get("arguments"), dict):
-                                raise PiError("invalid_response")
-                            result.append((call["name"], call["arguments"]))
-                        message = event.get("assistantMessage")
-                        ids = tuple(call.get("id", "") for call in calls)
-                        if message is not None:
-                            native_bytes = self._json_bytes(message)
-                            if native_bytes > self.policy.context_bytes:
-                                raise self._size_error("context_bytes", native_bytes, "native_response")
-                            if (not isinstance(message, dict) or message.get("role") != "assistant"
-                                    or not isinstance(message.get("content"), list)):
-                                raise PiError("invalid_response")
-                            parts = message["content"]
-                            if any(not isinstance(part, dict) or part.get("type") not in
-                                   {"text", "thinking", "toolCall"} for part in parts):
-                                raise PiError("invalid_response")
-                            replay_calls = [{"id": part.get("id"), "name": part.get("name"),
-                                             "arguments": part.get("arguments")}
-                                            for part in parts if part["type"] == "toolCall"]
-                            replay_text = [part.get("text") for part in parts if part["type"] == "text"]
-                            if (replay_calls != calls or any(not isinstance(item, str) for item in replay_text)
-                                    or "".join(replay_text) != text
-                                    or any(not isinstance(item, str) or not item for item in ids)
-                                    or len(set(ids)) != len(ids)):
-                                raise PiError("invalid_response")
-                        return PiReply(text, tuple(result), message, ids)
+                            raise PiError(code if code in MESSAGES else "provider_failed",
+                                          limit_event=runtime_notice(self.policy, event.get("limit")))
+                        return decode_reply(event,self.policy)
                     else:
                         raise PiError("invalid_response")
         except (PiError, CredentialChanged):
-            self.cancel(owner, turn_id)
+            stop()
             raise
         except Exception:
-            self.cancel(owner, turn_id)
+            stop()
+            if self.bindings:
+                raise PiError("runtime_interrupted", status=503) from None
             raise PiError("provider_failed") from None
         finally:
             timer.cancel()
             body.pop("credential", None)
-
-    @staticmethod
-    def _json_bytes(value):
-        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
-
-    def _size_error(self, name, observed, source):
-        return PiError("context_too_large" if name == "context_bytes" else "response_too_large",
-                       status=413, limit_event=LimitEventNotice(
-                           "ai_" + source, "ai." + name, getattr(self.policy, name), observed))
-
-    def _runtime_notice(self, value):
-        """Trust only numeric, known private-runtime limit descriptors."""
-        if not isinstance(value, dict):
-            return None
-        name = value.get("name")
-        allowed = {"maximum_concurrent_turns": self.policy.maximum_concurrent_turns,
-                   "maximum_concurrent_turns_per_user": self.policy.maximum_concurrent_turns_per_user,
-                   "credential_overlap_guard": 1,
-                   "response_bytes": self.policy.response_bytes,
-                   "context_bytes": self.policy.context_bytes}
-        configured, observed = value.get("configured"), value.get("observed")
-        if (name not in allowed or type(configured) is not int or configured != allowed[name]
-                or type(observed) is not int or observed < 0):
-            return None
-        if name in {"response_bytes", "context_bytes"}:
-            source = value.get("source")
-            if source not in {"request_context", "native_response", "response_stream", "response_content"}:
-                return None
-            return LimitEventNotice("ai_" + source, "ai." + name, configured, observed)
-        credential = name == "credential_overlap_guard"
-        return LimitEventNotice("ai_provider_credential" if credential else "ai_turn",
-                                name if credential else "ai." + name, configured, observed)

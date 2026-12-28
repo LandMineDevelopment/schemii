@@ -425,8 +425,7 @@ class Conversations:
         expected = condition.expected_revision if condition else None
 
         def stop(current):
-            # Check the review under the same store lock as the revision, before
-            # releasing any in-memory continuation or signalling a running turn.
+            # Check the pending review and revision together before signalling Stop.
             if condition and condition.pending_id is not None:
                 if (current["status"] != "waiting_approval"
                         or (current["pending"] or {}).get("id") != condition.pending_id):
@@ -438,7 +437,8 @@ class Conversations:
             self._release_turn(owner, chat_id, value.get("turnId"), "cancelled")
             self.continuations.pop((owner,chat_id),None)
         self._query_cancellation.cancel(owner, chat_id, value.get("turnId"))
-        if self.runtime and value.get("turnId"): self.runtime.cancel(owner,value["turnId"])
+        if self.runtime and value.get("turnId") and self.runtime.cancel(owner,value["turnId"]) is False:
+            value = {**value, "error": "Response stopped. Provider shutdown is unconfirmed."}
         return self._activity(owner, scope, value)
 
     def delete(self, owner, chat_id, scope=None):
