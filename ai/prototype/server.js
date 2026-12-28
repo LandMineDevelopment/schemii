@@ -4,17 +4,20 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { createLoginService, LoginError } from './login.js';
-import { TurnService, supportedModels } from './turns.js';
+import { TurnService, supportedModels, refreshProviders } from './turns.js';
 import { TurnError } from './runtime.js';
+import { PiMember } from './member.js';
 
 const statuses = { invalid_request: 400, unauthorized: 401, not_found: 404,
   busy: 429, body_too_large: 413, internal_error: 500 };
 const digest = value => createHash('sha256').update(value).digest();
 
-export function createHandler({ secret, service = createLoginService(), turns = new TurnService() }) {
+export function createHandler({ secret, member, service = createLoginService(), turns = new TurnService() }) {
   if (typeof secret !== 'string' || !secret.trim()) throw new Error('A sidecar password is required');
   const expected = digest(`Bearer ${secret.trim()}`);
+  const models = member && supportedModels().models.map(({ providerId, id }) => [providerId, id]);
   return async (request, response) => {
+    let release;
     const send = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify(body));
@@ -25,7 +28,16 @@ export function createHandler({ secret, service = createLoginService(), turns = 
         throw new LoginError('unauthorized');
       }
       if (request.method === 'GET' && request.url === '/health') return send(200, { status: 'ok' });
-      if (request.method === 'GET' && request.url === '/models') return send(200, supportedModels());
+      if (member && request.method === 'GET' && request.url === '/runtime') {
+        return send(200, member.offer(service.capacity, models, refreshProviders));
+      }
+      if (request.headers['x-schemii-pi'] !== member?.identity) {
+        return send(409, { error: 'runtime_changed' });
+      }
+      if (request.method === 'GET' && request.url === '/models') {
+        if (member && !member.admit('/models')) throw new LoginError('busy');
+        return send(200, supportedModels());
+      }
       const route = { '/logins': 'start', '/logins/status': 'status', '/logins/cancel': 'cancel' };
       const turnRoutes = ['/turns', '/turns/cancel', '/credentials/remove', '/models/refresh'];
       if (request.method !== 'POST' || (!Object.hasOwn(route, request.url) && !turnRoutes.includes(request.url))) throw new LoginError('not_found');
@@ -42,6 +54,10 @@ export function createHandler({ secret, service = createLoginService(), turns = 
       try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { throw new LoginError('invalid_request'); }
       if (!input || Array.isArray(input) || typeof input !== 'object') throw new LoginError('invalid_request');
+      if (member) {
+        release = member.admit(request.url, service.capacity);
+        if (!release) throw new LoginError('busy');
+      }
       if (request.url === '/turns/cancel') return send(200, turns.cancel(input));
       if (request.url === '/credentials/remove') return send(200, turns.remove(input));
       if (request.url === '/models/refresh') {
@@ -122,14 +138,16 @@ export function createHandler({ secret, service = createLoginService(), turns = 
     } catch (error) {
       const code = (error instanceof LoginError || error instanceof TurnError) && Object.hasOwn(statuses, error.code) ? error.code : 'internal_error';
       if (!response.headersSent && !response.destroyed) send(statuses[code], { error: code });
-    }
+    } finally { release?.(); }
   };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const secret = await readFile(process.env.SCHEMII_PI_PASSWORD_FILE || '/run/secrets/opencode_password', 'utf8');
-    const server = createServer(createHandler({ secret }));
+    const member = PiMember.fromEnv(process.env);
+    const server = createServer(createHandler({ secret, member }));
+    if (member) process.on('SIGUSR2', () => member.drain());
     server.requestTimeout = 15_000;
     server.headersTimeout = 10_000;
     server.on('error', () => { process.stderr.write('Pi sidecar failed to start.\n'); process.exitCode = 1; });

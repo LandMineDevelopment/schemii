@@ -66,6 +66,12 @@
     }
   },
   "readiness": "/api/v1/readiness",
+  "pi_pool": {
+    "protocol": 1,
+    "capacity_default": 4,
+    "capacity_maximum": 1000,
+    "private_port": 4097
+  },
   "dependencies": {
     "python": {
       "annotated-doc": "0.0.5",

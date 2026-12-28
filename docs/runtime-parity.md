@@ -204,3 +204,36 @@ It includes the metadata dump, identity, key probe and original secrets.
    Use only the launcher for stack operations. The [authenticated API smoke](runtime-api-smoke.md)
    requires an explicit origin and a private, test-owned fixture. Keep evidence for
    PostgreSQL, served HTTPS, browser behavior and backup recovery separate.
+
+## Private Pi membership rehearsal
+
+The default stack keeps one authenticated sidecar and the current startup
+dependency. Pool selection is reserved for isolated verification until each
+app operation persists its runtime binding. The private listener has no
+published port, metadata credentials or access to the public ingress.
+
+- Give each listener a distinct canonical UUID in `SCHEMII_PI_ROUTE_ID`.
+  Set `SCHEMII_PI_CAPACITY` to 1–1000 simultaneous turns and model refreshes
+  combined (default 4). Sign-ins retain their own admission limits. Use the
+  existing private `SCHEMII_PI_PASSWORD_FILE` on both sides.
+- Mount an operator-owned directory read-only on each app. Set
+  `SCHEMII_PI_DIRECTORY` to the mount. Atomically replace `routes.json`
+  inside that directory with a JSON object mapping route UUIDs to private
+  HTTPS origins. Pin each origin to one listener. Terminate TLS on its own
+  host with certificates trusted by the apps. Only the isolated same-host
+  rehearsal accepts `http://schemii-pi-<route UUID without hyphens>:4097`
+  on its dedicated network.
+- Add a route after authenticated `GET /runtime` confirms protocol 1,
+  route and fresh boot UUID. A probe advertises available slots and
+  supported models. The listener enforces admission again on dispatch.
+  Retain the selected route and boot for controls. Never retry ambiguous work
+  on a new member.
+- Signal the listener with `SIGUSR2` for a one-way drain. Keep the route
+  until the same boot reports both `draining` and `quiescent`, and the app
+  has reconciled outstanding operations. An unreachable or changed boot
+  provides no evidence of completion.
+- Verify the listener using `./start.sh --name NAME --port auto --test-ai-prototype`.
+  Choose an unused name. The launcher retires the project on exit.
+  The isolated Node suite exercises three private listeners with scripted
+  providers over disposable Unix sockets. Verify selection separately with
+  `PYTHONPATH=src .venv/bin/python -m unittest discover -s testing -p test_pi_pool.py`.

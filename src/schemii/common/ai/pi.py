@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
 import time
-from urllib.request import Request, urlopen
 
 from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.authorization import (
@@ -61,12 +60,12 @@ class PiReply:
 class PiRuntime:
     SHARED_CODEX_ID = "instance-codex"
 
-    def __init__(self, client, store, catalog, policy=None, *, opener=urlopen,
+    def __init__(self, client, store, catalog, policy=None, *, opener=None,
                  instance_store=None, auth=None):
         self.client, self.store, self.catalog = client, store, catalog
         self.instance_store, self.auth = instance_store, auth
         self.policy = policy or AiPolicy()
-        self._open = opener
+        self._open = opener or client.open
         self._catalog_lock = threading.Lock()
         self._supported = None
         self._supported_until = 0
@@ -481,9 +480,7 @@ class PiRuntime:
         timer = threading.Timer(self.policy.provider_timeout_seconds, lambda: self.cancel(owner, turn_id))
         timer.daemon = True
         try:
-            request = Request(self.client.url + "/turns", data=json.dumps(body).encode(),
-                              headers={"Authorization": "Bearer " + self.client._secret,
-                                       "Content-Type": "application/json", "Accept": "application/x-ndjson"})
+            request = self.client.request("/turns", body, stream=True)
             authority()
             timer.start()
             deadline = time.monotonic() + self.policy.provider_timeout_seconds + 10
