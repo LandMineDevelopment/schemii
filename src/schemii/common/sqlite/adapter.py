@@ -30,6 +30,7 @@ from schemii.common.backends.results import (
     UpdateOutcome,
 )
 from schemii.common.backends.schema import ReadableSchema, SchemaModel
+from schemii.common.connections.admission import attached
 from schemii.common.connections.operations import (
     FILE_WRITES,
     OperationScope,
@@ -163,7 +164,10 @@ class SQLiteAdapter:
         self, operation: TargetOperation, budget: ReadBudget
     ) -> Iterator[tuple[sqlite3.Connection, ReadBudget]]:
         self._require(operation)
-        with admit(budget, self._scope.binding.actor_id, self._target.resource):
+        with (
+            admit(budget, self._scope.binding.actor_id, self._target.resource),
+            attached(self._scope.permits, self._scope.binding),
+        ):
             self._require(operation)
             with self._storage._database(self._target, budget, False) as connection:
                 self._require(operation)
@@ -188,7 +192,10 @@ class SQLiteAdapter:
             or not self._write_once.acquire(blocking=False)
         ):
             raise WorkingError("working_denied")
-        with admit(budget, scope.binding.actor_id, self._target.resource):
+        with (
+            admit(budget, scope.binding.actor_id, self._target.resource),
+            attached(scope.permits, scope.binding),
+        ):
             transaction = WriteTransaction(
                 self._storage, self._target, scope, scope.write
             )

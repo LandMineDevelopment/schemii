@@ -55,6 +55,7 @@ from .store import (
 from .working import ManagedWorkingService
 
 if TYPE_CHECKING:
+    from schemii.common.metadata.permits import PermitLedger
     from schemii.common.auth.service import AuthService
 
 
@@ -100,8 +101,10 @@ class ConnectionService:
         *,
         backends: BackendRegistry,
         target_policy: ConnectionTargetPolicy | None = None,
+        permits: PermitLedger | None = None,
     ) -> None:
         self.backends = backends
+        self.permits = permits
         self._repository = repository
         self._dependency_providers = dependency_providers
         self._target_policy = target_policy or AllowAllConnectionTargetPolicy()

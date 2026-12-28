@@ -14,6 +14,7 @@ from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemoo.store import ModelNotFoundError
+from .admission import admit_source
 from .dashboard_models import Dashboard
 from .dashboard_store import DashboardNotFoundError
 from .report_decision import inventory_decision, read_author, read_decision, read_owned_dashboard
@@ -142,6 +143,7 @@ class _ReportTarget:
         except TargetChangedError as error:
             raise _changed() from error
         if self.binding is None:
+            admit_source(binding)
             self.binding = binding.reference
             self.connection_owner_id = binding.identity.owner_id
             registration = self.services.connections.backends.saved_registration(profile)

@@ -209,12 +209,14 @@ def _bind(
     application.state.working_outcomes = WorkingOutcomes(
         active_services.metadata.connection_factory
     )
-    application.state.snapshot_reads = SnapshotReads()
+    application.state.snapshot_reads = SnapshotReads(active_services.connections.permits)
     application.state.auth.watch_snapshot_grants(
         application.state.snapshot_reads.grants_changing
     )
 
-    application.state.report_admission = ReportAdmission()
+    application.state.report_admission = ReportAdmission(
+        permits=active_services.connections.permits
+    )
     application.state.services = active_services
     application.state.pi_client = PiClient.from_env()
     application.state.ai_model_catalog = (

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime
 import json
@@ -25,6 +25,7 @@ from schemii.common.backends.files import (
     result_bytes,
 )
 from schemii.common.backends.results import QueryResult, Row, Statement
+from schemii.common.connections.admission import Claims
 from schemii.common.connections.operations import TargetChangedError
 
 from .adapter import SQLiteSession, _validate
@@ -106,6 +107,11 @@ class _Read:
         self._stream: Export | None = None
         if not _BUFFERS.acquire(blocking=False):
             raise SnapshotReadError("snapshot_busy")
+        try:
+            self._claim = Claims(adapter._scope.permits, self._binding, "retained")
+        except BaseException:
+            _BUFFERS.release()
+            raise
 
     @property
     def results(self) -> tuple[QueryResult, ...]:
@@ -116,30 +122,29 @@ class _Read:
         if self._closed:
             raise SnapshotReadError("snapshot_cancelled")
 
-    def _release_if_idle(self) -> None:
+    def _release_if_idle(self, cleanup: ExitStack) -> None:
         # Called under the lock on the transition to closed or worker exit.
         if self._closed and not self._workers:
             self._rows = ()
             self._results = ()
-            try:
-                if self._stream is not None:
-                    self._stream.close()
-                    self._stream = None
-            finally:
-                _BUFFERS.release()
+            cleanup.callback(self._claim.close)
+            cleanup.callback(_BUFFERS.release)
+            if self._stream is not None:
+                cleanup.callback(self._stream.close)
+                self._stream = None
 
     def close(self) -> None:
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             if not self._closed:
                 self._closed = True
-                self._release_if_idle()
+                self._release_if_idle(cleanup)
 
     def cancel(self) -> None:
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             if self._closed:
                 return
             self._closed = True
-            self._release_if_idle()
+            self._release_if_idle(cleanup)
             # Serialize signals with worker removal. ReadCancellation owns
             # interrupt attachment and waits for the callback before reuse.
             for signal in self._workers:
@@ -191,11 +196,11 @@ class _Read:
                 session._confirm_read(explain=self._explain, export=export)
             finished = True
         finally:
-            with self._lock:
+            with ExitStack() as cleanup, self._lock:
                 self._workers.remove(signal)
                 if not finished:
                     self._closed = True
-                self._release_if_idle()
+                self._release_if_idle(cleanup)
                 if finished:
                     self._check_open()
 

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.files import MAX_BYTES, MAX_ROWS, SnapshotReadError
 from schemii.common.backends.results import QueryResult, Row, Statement
+from schemii.common.connections.admission import attached
 from schemii.common.connections.operations import TargetChangedError
 from schemii.common.query_executions.activity import statement_progress
 
@@ -40,7 +41,8 @@ class Export:
     def __init__(self, session: SQLiteSession, page_bytes: int):
         adapter = session._active
         self._target = adapter._target
-        self._actor = adapter._scope.binding.actor_id
+        self._permit_ledger = adapter._scope.permits
+        self._binding = adapter._scope.binding
         self._storage = adapter._storage
         self._limit = min(page_bytes, MAX_BYTES)
         self._budget = ReadBudget.start(session._budget.deadline)
@@ -159,7 +161,8 @@ class Export:
         try:
             counter = StepCounter()
             with (
-                admit(self._budget, self._actor, self._target.resource, export=True),
+                admit(self._budget, self._binding.actor_id, self._target.resource, export=True),
+                attached(self._permit_ledger, self._binding),
                 self._storage._database(self._target, self._budget, False) as db,
             ):
                 schema = readable(
