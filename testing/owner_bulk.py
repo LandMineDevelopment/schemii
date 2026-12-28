@@ -193,7 +193,7 @@ def complete(state, jobs, maximum, shrinking=False):
             ).fetchall()
             statuses = {r["id"]: r["state"] for r in rows}
             if shrinking and statuses[jobs[0][2]] != "queued":
-                assert all(statuses[j[2]] == "completed" for j in jobs[1:])
+                assert all(statuses[j[2]] == "completed" for j in jobs[1 : maximum + 1])
             return all(statuses[j[2]] == "completed" for j in jobs)
 
     wait_until(done, seconds=9)
@@ -239,22 +239,35 @@ def exercise_bulk(report, stage, owners, members, joined, profile, contract, enr
         assert first["attempt"] in {r["attempt"] for r in running}
         call(policy, 2, n, 1)
         call(unlock)
+        # A single scanner must revisit the unlocked head before a new arrival.
+        # Multiple scanners can legitimately race on different unlocked rows.
+        if n == 1:
+            jobs.append(
+                call(
+                    submit,
+                    12,
+                    "INSERT INTO notes(id,title) SELECT 12,'late' WHERE EXISTS (SELECT 1 FROM notes WHERE id=10)",
+                )
+            )
         call(heartbeat, first)
         report["simultaneous"] = n
     with stage("bulk-shrink"):
-        assert call(complete, [held, *jobs], n, True) == n + 1
+        assert call(complete, [held, *jobs], n, True) == len(jobs) + 1
+        if n == 1:
+            assert call(scalar, "SELECT count(*) FROM notes WHERE id=12") == 1
+            report["skipped_head_revisited"] = True
         owners.call(members, renew)
         call(policy, 3, 0, n)
         more = [
             call(
                 submit,
-                11 + n + i,
-                f"INSERT INTO notes(id,title) VALUES ({11 + n + i},'cap'); SELECT pg_sleep(.5)",
+                12 + n + i,
+                f"INSERT INTO notes(id,title) VALUES ({12 + n + i},'cap'); SELECT pg_sleep(.5)",
             )
             for i in range(2)
         ]
         call(policy, 4, 1, n)
         assert call(complete, more, 1) == 2
-        assert call(scalar, "SELECT count(*) FROM notes WHERE id>=10") == n + 3
+        assert call(scalar, "SELECT count(*) FROM notes WHERE id>=10") == len(jobs) + 3
     with stage("bulk-drain"):
         owners.call(members, stop)

@@ -309,10 +309,10 @@ def claim_one(store, cursor, candidate, ledger, serving, connections):
 
 
 class Scan:
-    """Keyset pagination moves past unavailable permits and locked heads."""
+    """Freeze the arrival cutoff per pass so new jobs cannot starve skipped rows."""
 
     def __init__(self):
-        self.after = None
+        self.after = self.cutoff = None
 
     def next(self, store, registry, ledger, serving, connections):
         if not store.factory:
@@ -332,16 +332,28 @@ class Scan:
         with store._cursor() as cursor:
             cursor.execute(
                 """
-                SELECT placement,enqueued_at,id,owner_id,workspace_id FROM schemii.bulk_jobs
-                 WHERE state='queued' AND enqueued_at IS NOT NULL AND placement=ANY(%s)
+                SELECT placement,enqueued_at,id,owner_id,workspace_id,statement_timestamp() AS cutoff
+                  FROM schemii.bulk_jobs
+                 WHERE state='queued' AND placement=ANY(%s)
+                   AND enqueued_at<=COALESCE(%s::timestamptz,statement_timestamp())
                    AND (placement,enqueued_at,id)>(%s,%s::timestamptz,%s)
                  ORDER BY placement,enqueued_at,id LIMIT 16
             """,
-                (registry.bulk_providers(), *(self.after or ("", "-infinity", ""))),
+                (
+                    registry.bulk_providers(),
+                    self.cutoff,
+                    *(self.after or ("", "-infinity", "")),
+                ),
             )
             candidates = cursor.fetchall()
         for candidate in candidates:
-            self.after = tuple(candidate[k] for k in ("placement", "enqueued_at", "id"))
+            if len(candidates) < 16 and candidate is candidates[-1]:
+                self.after = self.cutoff = None
+            else:
+                self.cutoff = self.cutoff or candidate["cutoff"]
+                self.after = tuple(
+                    candidate[k] for k in ("placement", "enqueued_at", "id")
+                )
             try:
                 with store._cursor() as cursor:
                     result = claim_one(
@@ -351,6 +363,6 @@ class Scan:
                     return result
             except (LockNotAvailable, PermitBusy, BackendUnavailableError):
                 continue
-        if len(candidates) < 16:
-            self.after = None
+        if not candidates:
+            self.after = self.cutoff = None
         return None
