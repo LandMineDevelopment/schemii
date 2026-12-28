@@ -16,6 +16,7 @@ from schemii.common.connections.operations import GrantLifetime, TargetPermissio
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.metadata.database import MetadataConnectionFactory
 
+from .versions import advance_versions
 from .records import AccountRow, AuthState, Role, RoleRow, User
 
 PRODUCT_CAPABILITIES = ('schemii:access', 'schemoo:access', 'schemer:access')
@@ -52,7 +53,8 @@ def authoring_query(user_id, product, *, connection_id=None, required=(), role_i
     capabilities = _authoring_capabilities(product, connection_id, required)
     params = [user_id, SCHEMII_CONNECTION_OWNER_ID, capabilities]
     sql = """
-        SELECT g.* FROM metadata.auth_role_connections g
+        SELECT g.*, metadata.grant_revision(a.user_id, g.connection_id) AS grant_revision
+        FROM metadata.auth_role_connections g
         JOIN metadata.auth_roles r ON r.id=g.role_id
         JOIN metadata.auth_user_roles ur ON ur.role_id=r.id
         JOIN metadata.auth_accounts a ON a.user_id=ur.user_id
@@ -114,6 +116,10 @@ def _report_grants(roles, dashboard_id):
 
 
 def _grant_key(permissions, report=None):
+    # The process-local signal tracks rights. Cross-process generations
+    # belong to the captured decision, never to the local event key.
+    if permissions.grant_revision:
+        permissions = replace(permissions, grant_revision=0)
     return permissions if report is None else (
         permissions, report['owner_id'], report['can_export'], report['can_drill'])
 
@@ -313,6 +319,7 @@ class AuthStore:
                     cursor.execute('INSERT INTO metadata.auth_audit(actor_id,action,target_id) VALUES(%s,%s,%s)',audit)
                 # The identity writer still owns the advisory lock here. The
                 # previous grants are committed; the replacement can roll back.
+                advance_versions(cursor, before, state)
                 committed = self._grant_change(before, state)
         if committed:
             committed()

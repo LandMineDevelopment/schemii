@@ -50,7 +50,7 @@ def refuse_serving(state, packages):
     asyncio.run(compete())
 
 
-def seed(state, requested):
+def seed(state, requested, owner="owner_fixture"):
     from schemii.common.connections.models import PostgresConnectionCreate
 
     with state.metadata.connection_factory() as db:
@@ -72,7 +72,7 @@ def seed(state, requested):
         ssl_mode="disable",
         password=reader,
     )
-    return state.connections.create("owner_fixture", profile).id
+    return state.connections.create(owner, profile).id
 
 
 def read_target(state, profile):
@@ -372,6 +372,14 @@ def exercise(report, stage, deadline):
             for run in ("first", "repeat"):
                 with stage(f"{run}-{size}"):
                     owners.call(members, read_target, profile)
+        with stage("retained-authority"):
+            from owner_grants import exercise_grants
+            from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
+
+            managed = owners.call(initial, seed, count, SCHEMII_CONNECTION_OWNER_ID)[
+                initial[0]
+            ]
+            report["grant_owners"] = exercise_grants(owners, members, profile, managed)
         with stage("forced-loss"):
             victim = initial[0]
             owners.call(initial, interruptible)

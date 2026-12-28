@@ -316,6 +316,7 @@ def open_operation(
                     write_session.pin_working(
                         connections._auth, cursor, selected.binding,
                         required=selected.required, role_id=selected.permissions.role_id,
+                        grant_revision=selected.permissions.grant_revision,
                     ) as recheck_session,
                 ):
                     budget.check()

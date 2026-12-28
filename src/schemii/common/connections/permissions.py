@@ -82,12 +82,13 @@ class ProductConnectionAccess:
                 raise _missing()
             return TargetPermissions()
         if profile.ownership == "user":
-            if profile.owner_id != actor or (auth is not None and auth.enabled and not (
-                auth.has_capabilities(actor, self._capabilities) if cursor is None
-                else auth.lock_capability(cursor, actor, *self._capabilities)
-            )):
+            if profile.owner_id != actor:
                 raise _missing()
-            return TargetPermissions()
+            revision = (auth.capability_revision(actor, self._capabilities, cursor=cursor)
+                        if auth is not None and auth.enabled else 0)
+            if revision is None:
+                raise _missing()
+            return TargetPermissions(grant_revision=revision)
         if (
             auth is None or not auth.enabled or profile.owner_id != SCHEMII_CONNECTION_OWNER_ID
             or actor == profile.owner_id
@@ -107,7 +108,7 @@ class ProductConnectionAccess:
             raise _missing()
         return TargetPermissions.from_grant(key, grant)
 
-    def get(self, actor_id: str, connection_id: str) -> ConnectionProfile:
+    def _lookup(self, actor_id: str, connection_id: str) -> ConnectionProfile:
         if self.product == "admin":
             self._connections._require_admin(actor_id)
         elif not is_file_id(connection_id):
@@ -119,10 +120,11 @@ class ProductConnectionAccess:
             else:
                 if profile.ownership != "user":
                     raise _missing()
-                profile = profile.model_copy(update={"owner_id": actor_id})
-                self._authorize(actor_id, profile)
-                return profile
-        profile = self._connections.get(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+                return profile.model_copy(update={"owner_id": actor_id})
+        return self._connections.get(SCHEMII_CONNECTION_OWNER_ID, connection_id)
+
+    def get(self, actor_id: str, connection_id: str) -> ConnectionProfile:
+        profile = self._lookup(actor_id, connection_id)
         # Saved model definitions can include a schema baseline even offline.
         # Require the product's file rights before releasing that metadata.
         required = required_grants(self.product, ()) if is_file_id(connection_id) else ()
@@ -148,10 +150,16 @@ class ProductConnectionAccess:
 
     def workspace_profile(
         self, actor_id: str, connection_id: str, *, expected: TargetBinding | None = None,
+        expected_permissions: TargetPermissions | None = None,
     ) -> tuple[TargetBinding, str, str]:
         if self.product != "schemii" or not is_file_id(connection_id):
             raise _missing()
-        profile = self.get(actor_id, connection_id)
+        profile = self._lookup(actor_id, connection_id)
+        current = self._authorize(actor_id, profile, role_id=expected_permissions.role_id if expected_permissions else None)
+        if expected_permissions is not None and (
+            current.grant_revision != expected_permissions.grant_revision or expected_permissions.revoked
+        ):
+            raise _missing()
         provider = self._connections.backends.saved_registration(profile)
         if provider.namespace is None:
             raise _missing()
@@ -190,29 +198,27 @@ class ProductConnectionAccess:
                 raise TargetChangedError()
             profile = target.public_profile()
         else:
-            profile = self.get(actor, key)
+            profile = self._lookup(actor, key)
 
         registry = self._connections.backends
         provider = registry.saved_registration(profile)
-        permissions = TargetPermissions()
         required: tuple[str, ...] = ()
-        if files or locked is not None or profile.ownership == "schemii":
-            session = None
-            if self.product == "schemii" and is_working_id(key):
-                if type(write_session) is not WriteSession:
-                    raise _missing()
-                session = write_session
-            # Unsupported methods have no grant to select. Check basic visibility
-            # first, then report the provider refusal without leaking other targets.
-            if files and all(
-                supported_operation(self.product, item, provider.operations, managed=True)
-                and product_permitted(self.product, item, managed=True) for item in operations
-            ):
-                required = required_grants(self.product, operations, require_schema=require_schema)
-            permissions = self._authorize(
-                actor, profile, required=required, session=session, locked=locked,
-                role_id=expected_permissions.role_id if expected_permissions else None,
-            )
+        session = None
+        if self.product == "schemii" and is_working_id(key):
+            if type(write_session) is not WriteSession:
+                raise _missing()
+            session = write_session
+        # Unsupported methods have no grant to select. Check basic visibility
+        # first, then report the provider refusal without leaking other targets.
+        if files and all(
+            supported_operation(self.product, item, provider.operations, managed=True)
+            and product_permitted(self.product, item, managed=True) for item in operations
+        ):
+            required = required_grants(self.product, operations, require_schema=require_schema)
+        permissions = self._authorize(
+            actor, profile, required=required, session=session, locked=locked,
+            role_id=expected_permissions.role_id if expected_permissions else None,
+        )
         if not outcome:
             if target is not None:
                 registry.for_target(target)

@@ -183,6 +183,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/model_relationships.py,dst=/testing/model_relationships.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_claims.py,dst=/testing/working_claims.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/working_reviews.py,dst=/testing/working_reviews.py,readonly" \
+    --mount "type=bind,src=$ROOT_DIR/testing/owner_grants.py,dst=/testing/owner_grants.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \

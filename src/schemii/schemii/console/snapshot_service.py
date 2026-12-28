@@ -131,7 +131,7 @@ class SnapshotReadService:
             if current.id != self.workspace_id:
                 raise WorkspaceNotFoundError("Snapshot workspace was not found")
             observe(current.binding)
-            self.workspaces.authorize(current.binding)
+            self.workspaces.authorize(current.binding, expected.permissions if expected else None)
         self._require_saved(current, expected)
         self.session()
 

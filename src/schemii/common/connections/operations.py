@@ -62,6 +62,7 @@ class TargetPermissions:
     allow_schema_apply: bool = False
     allow_import: bool = False
     role_id: str | None = None
+    grant_revision: int = 0
     lifetime: GrantLifetime | TargetPermissions | None = field(default=None, repr=False)
 
     @property
@@ -72,6 +73,8 @@ class TargetPermissions:
 
     def __post_init__(self) -> None:
         if any(type(getattr(self, name)) is not bool for name in _GRANT_FIELDS):
+            raise TargetChangedError()
+        if type(self.grant_revision) is not int or self.grant_revision < 0:
             raise TargetChangedError()
         if self.role_id is not None and (type(self.role_id) is not str or not self.role_id):
             raise TargetChangedError()
@@ -86,7 +89,7 @@ class TargetPermissions:
             or (not report_only and grant.get("allow_authoring") is not True)
         ):
             raise ConnectionNotFoundError("Connection was not found")
-        return cls(role_id=grant["role_id"], **{
+        return cls(role_id=grant["role_id"], grant_revision=grant.get("grant_revision", 0), **{
             name: grant.get(name, False) for name in _GRANT_FIELDS
         })
 

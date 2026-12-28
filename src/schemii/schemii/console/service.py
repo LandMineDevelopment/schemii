@@ -726,12 +726,6 @@ class ConsoleService:
                 raise ConsoleServiceError(403, "report_result_private", "Use the original report to read this result.")
             if scope.target != record.target:
                 raise ConsoleServiceError(409, "console_target_changed", "The database target changed")
-            # use_operation already resolves the complete grant on every provider
-            # callback. Opening the same file here would consume nested I/O permits.
-            if not in_scope:
-                also = (*scope.also, TargetOperation.CSV_EXPORT) if export else scope.also
-                check_target(access, record.owner_id, scope.target, scope.operation, expected=scope.binding,
-                             **_operation_options(access, scope.target, also, check_session, scope.permissions))
             # Retained reads may use ordinary product access after the original
             # assistant is gone. The execution still depends on every source.
             if scope.check_sources is not None:
@@ -742,7 +736,13 @@ class ConsoleService:
                     check_retained_sources(self._connections, scope.binding, scope.approved_sources)
             if check_session is not None:
                 check_session()
-            # A grant can end while contributor or session checks block.
+            # use_operation already resolves the complete grant on every provider
+            # callback. Opening the same file here would consume nested I/O permits.
+            if not in_scope:
+                also = (*scope.also, TargetOperation.CSV_EXPORT) if export else scope.also
+                check_target(access, record.owner_id, scope.target, scope.operation, expected=scope.binding,
+                             **_operation_options(access, scope.target, also, check_session, scope.permissions))
+            # Fence local changes after the final durable decision.
             scope = self._reads.scope(record.execution.id)
             scope.check_grant()
             return scope

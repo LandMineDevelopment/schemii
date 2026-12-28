@@ -153,7 +153,7 @@ class WriteSession:
     @contextmanager
     def pin_working(
         self, auth: "AuthService | None", cursor, binding: "TargetBinding",
-        *, required: tuple[str, ...], role_id: str,
+        *, required: tuple[str, ...], role_id: str, grant_revision: int | None = None,
     ) -> Iterator[Callable[[], None]]:
         """Fence the same role and session. Time can still expire before commit."""
         actor, profile = binding.actor_id, binding.identity.profile_id
@@ -167,7 +167,7 @@ class WriteSession:
             grant = self.connection_access(
                 auth, actor, profile, binding.product, required=required, role_id=role_id, cursor=cursor,
             )
-            if grant is None:
+            if grant is None or (grant_revision is not None and grant.get("grant_revision", 0) != grant_revision):
                 raise ConnectionNotFoundError("Working copy was not found")
             yield (partial(self._require_memory, actor) if cursor is None
                    else partial(self.require_on_cursor, cursor, actor, pin=False))
