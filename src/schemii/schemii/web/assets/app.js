@@ -2658,6 +2658,8 @@ function bindEvents() {
   }, true);
   document.addEventListener("keydown", event => {
     if (event.defaultPrevented || snapshots.isOpen || working.isOpen) return;
+    if (event.key !== "Escape" && !event.ctrlKey && !event.metaKey) return;
+    if (document.querySelector("dialog:modal, dialog:focus-within")) return;
     if (event.key === "Escape" && authoring.active) authoring.cancelColumnAuthoring();
     const target = event.target;
     const nativeEditor = target instanceof HTMLElement && (
@@ -2665,13 +2667,7 @@ function bindEvents() {
     );
     const modifier = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
-    if (
-      !nativeEditor
-      && !event.altKey
-      && modifier
-      && !document.querySelector("dialog[open]")
-      && (key === "z" || key === "y")
-    ) {
+    if (!nativeEditor && !event.altKey && modifier && (key === "z" || key === "y")) {
       const direction = key === "y" || (key === "z" && event.shiftKey) ? "redo" : "undo";
       event.preventDefault();
       executeDesignHistoryMove(direction);
