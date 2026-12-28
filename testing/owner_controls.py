@@ -146,8 +146,8 @@ def no_more_rows(state):
     state.stream.close()
 
 
-def transaction(state):
-    ws = state.workspaces.create(
+def create_workspace(state):
+    return state.workspaces.create(
         ACTOR,
         WorkspaceCreateRecord(
             name="Control " + uuid4().hex,
@@ -159,6 +159,9 @@ def transaction(state):
             ACTOR, state.profile
         ).revision,
     )
+
+
+def transaction(state, ws):
     tx = state.console.create_transaction(
         ACTOR,
         ws.id,
@@ -171,10 +174,10 @@ def transaction(state):
     return ws.id, tx.id, tx.revision
 
 
-def start_blocked(state, explicit):
+def start_blocked(state, explicit, ws):
     state.pool = ThreadPoolExecutor(max_workers=1)
     if explicit:
-        workspace, tx, revision = transaction(state)
+        workspace, tx, revision = transaction(state, ws)
         key = state.console.reserve_transaction_execution(
             ACTOR,
             workspace,
@@ -244,8 +247,8 @@ def capacity(state):
     )
 
 
-def prepare_loss(state):
-    claim = transaction(state)
+def prepare_loss(state, ws):
+    claim = transaction(state, ws)
     # Simulate interruption after the durable checkpoint but before outcome recording.
     state.repo.set_commit_pending(ACTOR, *claim, True)
     return claim, reserve(state)
@@ -306,10 +309,11 @@ def exercise_controls(
         call(observer, confirmed, key)
         assert call(observer, read, key) == "succeeded"
         call(issuer, capacity)
+    ws = call(issuer, create_workspace)
     for explicit in (False, True):
         issuer, observer, remote = observer, remote, issuer
         with stage("second-statement" if explicit else "blocked-fetch"):
-            key = call(issuer, start_blocked, explicit)
+            key = call(issuer, start_blocked, explicit, ws)
             call(observer, blocked, explicit)
             assert call(observer, read, key) == ("running" if explicit else "succeeded")
             call(remote, stop, key)
@@ -317,7 +321,7 @@ def exercise_controls(
             call(observer, confirmed, key)
             call(issuer, capacity)
     with stage("commit-pending"):
-        claim, key = call(issuer, prepare_loss)
+        claim, key = call(issuer, prepare_loss, ws)
         call(observer, inspect_loss, claim, key, False)
     with stage("replace-query-owner"):
         peers = owners.lose(issuer)
