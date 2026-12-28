@@ -76,18 +76,6 @@ lane=$ROOT_DIR/.schemii/${SCHEMII_ARTISAN_LANE-}
 [[ ${SCHEMII_ARTISAN_LANE-} =~ ^a454-[a-f0-9]{16}$ && $(realpath -e "$lane") == "$lane" &&
    /proc/self/fd/7 -ef "$lane" ]] && grep -q 'FLOCK.*WRITE' /proc/self/fdinfo/7 ||
   fail "requires a live ./start.sh --prepare-artisan lease"
-project_images() {
-  local tag image
-  probe_image=
-  for tag in "$SCHEMII_STACK_PROJECT-application" "$SCHEMII_STACK_PROJECT-ai-prototype"; do
-    image=$(docker image ls -q --no-trunc --filter "reference=$tag:latest")
-    [[ -n $image ]] || continue
-    [[ $1 != absent && $(docker image inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$image") == "$SCHEMII_STACK_PROJECT" ]] ||
-      fail "unverified Artisan image $tag"
-    if [[ $1 == verify && $tag == "$SCHEMII_STACK_PROJECT-application" ]]; then probe_image=$image; fi
-    if [[ $1 == remove ]]; then docker image rm "$tag"; fi
-  done
-}
 registration() {
   stat -c '%d:%i:%w:%u:%a' "$lane" "$1"
 }

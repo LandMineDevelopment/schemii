@@ -4,7 +4,8 @@ import { discoverModels } from './model-discovery.js';
 
 const identity = (owner, id) => JSON.stringify([owner, id]);
 const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 128;
-const supported = ['openai-codex', 'openai', 'opencode'];
+export const refreshProviders = ['openai-codex', 'openai'];
+const supported = [...refreshProviders, 'opencode'];
 const maxima = { maxConcurrent: 1000, maxPerOwner: 1000, timeoutMs: 3600000,
   contextBytes: 8 * 1024 * 1024, responseBytes: 8 * 1024 * 1024 };
 
@@ -43,7 +44,7 @@ export class TurnService {
 
   async refreshModels(input, { signal } = {}) {
     const { owner, credentialId, providerId, credential, generation } = input;
-    if (![owner, credentialId].every(validId) || !['openai-codex', 'openai'].includes(providerId)
+    if (![owner, credentialId].every(validId) || !refreshProviders.includes(providerId)
       || !credential || typeof credential !== 'object' || Array.isArray(credential)
       || !Number.isSafeInteger(generation) || generation < 1
       || Buffer.byteLength(JSON.stringify(credential)) > 64 * 1024) throw new TurnError('invalid_request');

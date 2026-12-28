@@ -163,14 +163,24 @@ instance_check_new_project() {
   done
 }
 
+project_images() {
+  local tag image
+  probe_image=
+  for tag in "$SCHEMII_STACK_PROJECT-application" "$SCHEMII_STACK_PROJECT-ai-prototype"; do
+    image=$(docker image ls -q --no-trunc --filter "reference=$tag:latest")
+    [[ -n $image ]] || continue
+    [[ $1 != absent && $(docker image inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$image") == "$SCHEMII_STACK_PROJECT" ]] ||
+      fail "unverified fixture image $tag"
+    if [[ $1 == verify && $tag == "$SCHEMII_STACK_PROJECT-application" ]]; then probe_image=$image; fi
+    if [[ $1 == remove ]]; then docker image rm "$tag"; fi
+  done
+}
+
 instance_resolve() {
   local action="$1" state count=0 cap="${SCHEMII_MAX_INSTANCES-}" sequence=1
   instance_root
   instance_down_args=()
-  if [[ "$action" == list ]]; then
-    instance_list
-    return
-  fi
+  if [[ "$action" == list ]]; then instance_list; return; fi
   if [[ "$action" == start ]]; then
     command -v flock >/dev/null 2>&1 || fail "flock is required to register isolated instances"
     [[ -z "$cap" || "$cap" =~ ^[1-9][0-9]{0,4}$ ]] ||
@@ -183,19 +193,21 @@ instance_resolve() {
     exec {instance_registry_fd}<"$instance_directory"
     flock --exclusive "$instance_registry_fd" || fail "could not lock the instance directory"
   fi
-  if [[ "$action" == start ]]; then
-    if [[ -z "$instance_name" ]]; then
-      while [[ -e "$instance_directory/inst-$sequence" || -L "$instance_directory/inst-$sequence" ]]; do
-        (( sequence += 1 ))
-      done
-      instance_name="inst-$sequence"
-    fi
+  if [[ "$action" == start && -z "$instance_name" ]]; then
+    while [[ -e "$instance_directory/inst-$sequence" || -L "$instance_directory/inst-$sequence" ]]; do
+      (( sequence += 1 ))
+    done
+    instance_name="inst-$sequence"
   fi
   [[ "$instance_name" =~ ^[a-z][a-z0-9-]{0,20}$ ]] || fail "select an instance by --name"
   SCHEMII_STACK_PROJECT="schemii-test-$instance_name"
   [[ "$SCHEMII_STACK_PROJECT" != schemii-test ]] || fail "refusing the canonical Compose project"
   isolated_state="$instance_directory/$instance_name"
   [[ ! -L "$isolated_state" ]] || fail "isolated instance directory must not be symbolic"
+  if [[ ${2-} == --test-ai-prototype ]]; then
+    [[ ! -e $isolated_state ]] || fail "Pi verification requires a fresh --name"
+    project_images absent
+  fi
   if [[ -n ${SCHEMII_ARTISAN_LANE-} || -e $isolated_state/.artisan || -L $isolated_state/.artisan ]]; then
     source "$ROOT_DIR/testing/artisan.sh" "$action"
   fi
@@ -221,6 +233,9 @@ instance_resolve() {
     artisan_register
   elif [[ ! -d "$isolated_state" ]]; then
     mkdir -m 700 -- "$isolated_state"
+    if [[ ${2-} == --test-ai-prototype ]]; then
+      trap 'instance_verify_stop_target; rm -f -- "$isolated_state"/{start,qa-startup,qa-deployment}.lock; rmdir -- "$isolated_state"' EXIT
+    fi
   fi
   if (( count >= 3 )); then
     printf 'Warning: %s isolated instances are recorded. Each runs a full stack. Default steady-service limits (CPU/RAM): app 2/2g, metadata PostgreSQL 1/1g, target PostgreSQL 2/2g, ingress 0.5/128m, Pi 1/512m.\n' "$count" >&2
@@ -448,10 +463,7 @@ instance_duckdb_identity() (
 )
 
 instance_prepare_storage() {
-  if (( sqlite_snapshots )); then
-    source "$ROOT_DIR/dev/sqlite-snapshots.sh"
-    snapshot_prepare
-  fi
+  if (( sqlite_snapshots )); then source "$ROOT_DIR/dev/sqlite-snapshots.sh"; snapshot_prepare; fi
   if (( sqlite_writable )); then writable_prepare; fi
   if [[ -n "$duckdb_directory" ]]; then
     duckdb_stamp=$(instance_duckdb_identity) || fail "use an offline DuckDB publication as described in docs/duckdb.md"

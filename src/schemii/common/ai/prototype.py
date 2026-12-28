@@ -1,54 +1,13 @@
 """Opt-in Pi login boundary. Provider tokens never cross the browser API."""
 
-import json
-import os
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request as HttpRequest, urlopen
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 
+from schemii.common.ai.pi_pool import PiClient as PiClient
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
-
-
-class PiClient:
-    def __init__(self, url: str, secret: str):
-        self.url = url.rstrip("/")
-        self._secret = secret.strip()
-
-    @classmethod
-    def from_env(cls):
-        url = os.environ.get("SCHEMII_PI_PROTOTYPE_URL")
-        if not url:
-            return None
-        secret = Path(os.environ.get("SCHEMII_PI_PASSWORD_FILE", "/run/secrets/opencode_password")).read_text()
-        return cls(url, secret)
-
-    def call(self, path, body=None):
-        request = HttpRequest(self.url + path,
-                              data=json.dumps(body).encode() if body is not None else None,
-                              headers={"Authorization": "Bearer " + self._secret,
-                                       "Content-Type": "application/json"})
-        try:
-            with urlopen(request, timeout=10) as response:
-                raw = response.read(131073)
-            if len(raw) > 131072:
-                raise ValueError()
-            result = json.loads(raw)
-            if not isinstance(result, dict):
-                raise ValueError()
-            return result
-        except HTTPError as error:
-            if error.code == 404:
-                raise ApiProblem(404, "pi_login_missing", "This sign-in expired or belongs to another user. Start again.") from None
-            if error.code == 429:
-                raise ApiProblem(429, "pi_login_capacity", "Too many sign-ins are pending. Cancel one or wait for it to expire.") from None
-            raise ApiProblem(502, "pi_login_failed", "The sign-in service could not complete this request.") from None
-        except (URLError, TimeoutError, ValueError, OSError):
-            raise ApiProblem(503, "pi_unavailable", "The experimental sign-in service is unavailable. Try again shortly.") from None
-
 
 router = APIRouter(tags=["ai-prototype"])
 

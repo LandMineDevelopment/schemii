@@ -9,6 +9,8 @@ const validIdentity = value => typeof value === 'string' && value.length > 0 && 
 export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
   now = Date.now, ttlMs = 600_000, maxTotal = 32, maxPerOwner = 4 } = {}) {
   const entries = new Map();
+  // A removed login may still be waiting for native cancellation to settle.
+  const pending = new Set();
   const remove = entry => {
     entries.delete(entry.id);
     clearTimeout(entry.timer);
@@ -33,6 +35,12 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
     return entry;
   };
   return {
+    get capacity() {
+      prune();
+      let active = entries.size;
+      for (const id of pending) if (!entries.has(id)) active++;
+      return { limit: maxTotal, active };
+    },
     start(input = {}) {
       prune();
       const { owner, credentialId, generation } = input;
@@ -47,6 +55,7 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
       entry.timer = setTimeout(() => remove(entry), ttlMs);
       entry.timer.unref?.();
       entries.set(entry.id, entry);
+      pending.add(entry.id);
       const active = () => entries.get(entry.id) === entry && !entry.controller.signal.aborted && entry.expiresAt > now();
       Promise.resolve().then(() => {
         if (!active()) throw new LoginError('not_found');
@@ -83,7 +92,7 @@ export function createLoginService({ oauth = openaiCodexProvider().auth.oauth,
         entry.status = 'succeeded';
       }).catch(() => {
         if (active()) entry.status = 'failed';
-      });
+      }).finally(() => pending.delete(entry.id));
       return snapshot(entry);
     },
     status(input) { return snapshot(lookup(input)); },

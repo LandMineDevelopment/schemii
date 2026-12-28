@@ -167,20 +167,18 @@ case "${1-}" in
       if (( sqlite_snapshots || sqlite_writable )) && [[ -z "$instance_name" ]]; then
         fail "select an isolated SQLite store by --name"
       fi
-      case "${1-}" in
-        '') instance_action=start ;;
-        *) fail "$1 requires the canonical port $CANONICAL_PORT; isolated stacks support start and name-based management" ;;
-      esac
+      if (( $# )); then
+        [[ $1 == --test-ai-prototype && $# == 1 && -n $instance_name ]] ||
+          fail "use a normal start, a named management command or --name NAME --test-ai-prototype"
+      fi
+      instance_action=start
       [[ "${SCHEMII_RESET_MIGRATION_DEMO-0}" == 0 ]] || fail "SCHEMII_RESET_MIGRATION_DEMO requires the canonical port $CANONICAL_PORT"
       [[ -z "${SCHEMII_RUNTIME_RECEIPT-}${SCHEMII_START_TIMING_FILE-}" ]] ||
         fail "launcher timing and runtime receipts require the canonical port $CANONICAL_PORT"
-      if [[ "$instance_action" == start ]]; then
-        # Even an explicit bash -x must not trace instance secret generation.
-        set +x
-        command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
-        ensure_docker_access
-      fi
-      instance_resolve "$instance_action"
+      set +x
+      command -v docker >/dev/null 2>&1 || fail "Docker is not installed or is not on PATH"
+      ensure_docker_access
+      instance_resolve "$instance_action" "${1-}"
     fi
     ;;
 esac
@@ -299,10 +297,7 @@ if (( $# > 0 )); then
       (( $# == 1 )) || { usage >&2; exit 2; }
       SCHEMII_LAUNCH_ACTION=test-ai-metadata
       ;;
-    --test-ai-prototype)
-      (( $# == 1 )) || { usage >&2; exit 2; }
-      SCHEMII_LAUNCH_ACTION=test-ai-prototype
-      ;;
+    --test-ai-prototype) (( $# == 1 )) || { usage >&2; exit 2; }; SCHEMII_LAUNCH_ACTION=test-ai-prototype ;;
     --remove-legacy-ai-data)
       (( $# == 1 )) || { usage >&2; exit 2; }
       SCHEMII_LAUNCH_ACTION=remove-legacy-ai-data
@@ -627,12 +622,16 @@ if [[ "$SCHEMII_LAUNCH_ACTION" == "remove-legacy-ai-data" ]]; then
 fi
 
 if [[ "$SCHEMII_LAUNCH_ACTION" == "test-ai-prototype" ]]; then
+  if [[ -n $instance_name ]]; then
+    trap 'project_images remove; project_images absent; destroy_data=1; instance_stop' EXIT
+  fi
   printf 'Building the isolated AI prototype test image...\n'
   if ! docker "${compose_args[@]}" --profile ai-prototype build ai-prototype; then
     fail "the AI prototype test image could not be built"
   fi
   printf 'Running AI prototype tests without network access...\n'
-  exec docker "${compose_args[@]}" --profile ai-prototype run --rm --no-deps -T ai-prototype
+  docker "${compose_args[@]}" --profile ai-prototype run --rm --no-deps -T ai-prototype
+  exit
 fi
 
 if [[ -n "$SCHEMII_PI_PROTOTYPE_URL" ]]; then
