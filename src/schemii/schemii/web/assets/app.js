@@ -6,36 +6,25 @@ import { createDesignImpactController } from "./workspace-impact.js";
 import { createDesignAuthoring } from "./design-authoring.js";
 import { mountAssistant } from "./ai-assistant.js";
 import { createInspectorDataController } from "./inspector-data.js";
-import { draftError } from "./draft-validation.js";
+import { createDesignCommands } from "./design-commands.js";
+import { createDesignReveal } from "./design-reveal.js";
+import { bindDesignControls } from "./design-controls.js";
 import { createTableEditor } from "./table-editor.js";
 import { api } from "./api.js";
 import { ApiError } from "#common/http.js";
 import { CatalogCanvas } from "./canvas.js";
-import {
-  createDesignTable,
-  designToCatalog,
-  saveDesignRoutine,
-  saveDesignTrigger,
-  saveDesignType,
-  saveDesignView,
-} from "./design.js";
-import { allViews, renderCatalogStats } from "./catalog.js";
+import { designToCatalog } from "./design-projection.js";
+import { renderCatalogStats } from "./catalog.js";
 import { renderInspector } from "./catalog-inspector.js";
 import { createWorkspaceViews } from "./workspace-views.js";
 import { createObjectBrowsers } from "./workspace-objects.js";
-import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
+import { element, errorPanel, replace } from "#common/dom.js";
 import {
   applyColumnDisplayOrders,
   removeColumnDisplayOrder,
   replaceColumnDisplayOrder,
 } from "/assets/common/column-display-order.js";
-import { applyJsonDelta } from "/assets/common/json-delta.js";
-import { performDesignHistoryMove } from "./design-history.js";
-import {
-  createChangeTransitionManager,
-  elementFullyVisible,
-  resolveChangeTargetElements,
-} from "/assets/common/change-transition.js";
+import { createChangeTransitionManager } from "#common/change-transition.js";
 import { createTransientCueManager } from "/assets/common/transient-cue.js";
 import { createWorkspacePicker } from "./workspace-picker.js";
 import { assertUnavailableControls, bindUnavailableControls } from "./unavailable.js";
@@ -49,10 +38,8 @@ import {
   updateWorkspacePreferences,
   workspaceNavigationHref,
 } from "./workspace-navigation.js";
-import { renderDesignViewStory } from "./view-story.js";
 import { createRelationPreview } from "./relation-preview.js";
 import { createRelationDataSource } from "./relation-data-source.js";
-import { quoteSqlIdentifier } from "./sql-identifier.js";
 import { installProductNavigation } from "#common/product-navigation.js";
 import {
   catalogTableId,
@@ -63,10 +50,6 @@ import {
   selectedCatalogTable,
   selectedCatalogView,
 } from "./workspace-state.js";
-import {
-  designChangePresentation,
-  designChangeTargets,
-} from "./design-change.js";
 import {
   createLatestRequestController,
   createWorkspaceOperationController,
@@ -454,60 +437,18 @@ const workspaceLayout = createWorkspaceLayout({
   },
 });
 const { flush: flushLayoutBeforeTransition } = workspaceLayout;
+const updateDesignControls = () => designControls.update();
 const designEditors = createDesignEditorControllers({
-  api,
-  state,
-  elements,
-  helpers: {
-    isDesignWorkspace,
-    showToast,
-    quoteSqlIdentifier,
-    renderDesignViewStory,
-    openDialog,
-    replace,
-    element,
-    emptyPanel,
-    errorPanel,
-    createStatePanel,
-    saveDesignView,
-    saveDesignType,
-    saveDesignRoutine,
-    saveDesignTrigger,
-    flushLayoutBeforeTransition,
-    replaceActiveDesign,
-    updateDesignControls,
-    updateHeader,
-    syncWorkspaceNavigation,
-    requestDesignObjectDeletion: (...args) => impact.requestDesignObjectDeletion(...args),
-    conflictPanel,
-    resetViewOutput: () => views.resetOutput(),
-    renderTypesBrowser: () => browsers.showTypes(),
-    renderFunctionsBrowser: () => browsers.showFunctions(),
-    selectedDesignTable: () => selectedDesignTable(),
-    askConfirmation,
-  },
+  api, state, elements, isDesignWorkspace, showToast, openDialog, askConfirmation, selectedDesignTable,
+  updateDesignControls, updateHeader, syncWorkspaceNavigation,
+  replaceActiveDesign: (...args) => commands.replaceActiveDesign(...args),
+  requestDesignObjectDeletion: (...args) => impact.requestDesignObjectDeletion(...args),
+  conflictPanel: error => commands.conflictPanel(error),
+  resetViewOutput: () => views.resetOutput(),
+  renderTypesBrowser: () => browsers.showTypes(),
+  renderFunctionsBrowser: () => browsers.showFunctions(),
 });
-const {
-  openDesignViewEditor,
-  submitDesignView,
-  confirmDeleteDesignView,
-  renderDesignViewPreview,
-  scheduleDesignViewPreview,
-  updateDesignViewPopulation,
-  openDesignTypeEditor,
-  submitDesignType,
-  renderDesignTypePreview,
-  scheduleDesignTypeAnalysis,
-  openDesignRoutineEditor,
-  submitDesignRoutine,
-  renderDesignRoutinePreview,
-  scheduleDesignRoutineAnalysis,
-  openDesignTriggerEditor,
-  submitDesignTrigger,
-  confirmDeleteDesignTrigger,
-  renderDesignTriggerPreview,
-  scheduleDesignTriggerAnalysis,
-} = designEditors;
+const { openDesignViewEditor, confirmDeleteDesignView, openDesignTriggerEditor, confirmDeleteDesignTrigger } = designEditors;
 
 syncWorkspaceToolbar(elements.toolRail, state.activeLayer);
 inspectorPreferenceReady = true;
@@ -630,150 +571,6 @@ const inspectorData = createInspectorDataController({
   notifyError: errorToast,
 });
 
-function showDesignChangeTargets(targets) {
-  changeCues.clear();
-  const visibleChanges = (targets || []).filter(target => (
-    target.operation === "add" || target.operation === "update"
-  ));
-  if (visibleChanges.length) changeCues.show(visibleChanges);
-}
-
-function showDesignChanges(beforeContent, afterContent) {
-  const targets = designChangeTargets(beforeContent, afterContent);
-  showDesignChangeTargets(targets);
-  return targets;
-}
-
-function changeElement(target, { preferInspector = false } = {}) {
-  const candidates = resolveChangeTargetElements(document, target);
-  if (preferInspector) {
-    const inspectorCandidates = candidates.filter(item => item.closest("#inspector, .inspector"));
-    const visibleInspector = inspectorCandidates.find(item => elementFullyVisible(item, { root: document }));
-    if (visibleInspector) return { element: visibleInspector, onScreen: true };
-    if (inspectorCandidates.length) return { element: inspectorCandidates[0], onScreen: false };
-  }
-  const onScreen = candidates.find(item => elementFullyVisible(item, { root: document }));
-  if (onScreen) return { element: onScreen, onScreen: true };
-  return {
-    element: candidates.find(item => !item.closest("#tables-layer"))
-      || candidates[0]
-      || null,
-    onScreen: false,
-  };
-}
-
-function scrollChangeElementIntoView(target, options = {}) {
-  const current = changeElement(target, options).element;
-  current?.scrollIntoView?.({ behavior: "auto", block: "center", inline: "nearest" });
-  return current;
-}
-
-function focusChangedViewState(target) {
-  setLayerState("views");
-  const view = allViews(state.catalog).find(item => item.designId === target.objectId) || null;
-  if (!view) return null;
-  views.resetSearch();
-  commitWorkspaceState({ selectedViewId: catalogViewId(view) }, { render: false, canvas: false });
-  views.resetOutput();
-  return view;
-}
-
-function revealChangedView(target, presentation) {
-  focusChangedViewState(target);
-  views.render();
-  syncWorkspaceNavigation("replace");
-  window.requestAnimationFrame(() => scrollChangeElementIntoView(target));
-  return presentation;
-}
-
-function revealChangedSchema(target, presentation) {
-  setLayer("tables", { historyMode: "replace" });
-  const table = state.catalog?.tables.find(item => (
-    item.designId === target.objectId
-    || item.designId === target.fallbackId
-    || item.name === target.relationName
-    || item.columns.some(column => column.designId === target.objectId)
-  )) || null;
-  if (!table) return presentation;
-  const wasRestoring = state.restoringNavigation;
-  state.restoringNavigation = true;
-  try {
-    canvas.select(table, { focus: true, notify: true });
-  } finally {
-    state.restoringNavigation = wasRestoring;
-  }
-  syncWorkspaceNavigation("replace");
-  scrollChangeElementIntoView(target, { preferInspector: true });
-  window.requestAnimationFrame(() => {
-    const current = changeElement(target, { preferInspector: true });
-    if (!current.onScreen) scrollChangeElementIntoView(target, { preferInspector: true });
-  });
-  return presentation;
-}
-
-function revealDesignChanges(targets, { phase = "after" } = {}) {
-  const presentation = designChangePresentation(targets);
-  const target = designChangeRevealTarget(targets, phase);
-  if (!target) return presentation;
-  if (phase === "after" && target.scope === "views") {
-    return revealChangedView(target, presentation);
-  }
-  if (
-    phase === "after"
-    && target.scope === "schema"
-    && target.kind === "column"
-    && target.fields?.includes("dataType")
-  ) return revealChangedSchema(target, presentation);
-  const current = changeElement(target);
-  if (current.onScreen) {
-    return presentation;
-  }
-  if (current.element && !current.element.closest("#tables-layer")) {
-    scrollChangeElementIntoView(target);
-    return presentation;
-  }
-  if (target.kind === "routine") {
-    browsers.revealRoutine();
-    scrollChangeElementIntoView(target);
-    return presentation;
-  }
-  if (target.kind === "type") {
-    browsers.revealType();
-    scrollChangeElementIntoView(target);
-    return presentation;
-  }
-  if (target.scope === "views") {
-    return revealChangedView(target, presentation);
-  }
-  if (target.scope !== "schema") return presentation;
-  return revealChangedSchema(target, presentation);
-}
-
-function designChangeRevealTarget(targets, phase = "after") {
-  const changes = (targets || []).filter(target => target.operation !== "related");
-  return phase === "before"
-    ? changes.find(item => item.operation === "remove") || changes.find(item => item.operation === "update") || null
-    : changes.find(item => item.operation === "add") || changes.find(item => item.operation === "update") || null;
-}
-
-async function prepareDesignChangeTransition(targets, { reveal = true } = {}) {
-  changeCues.clear();
-  const removals = (targets || []).filter(target => target.operation === "remove");
-  if (reveal && removals.length) revealDesignChanges(removals, { phase: "before" });
-  return changeTransitions.prepare(targets);
-}
-
-function completeDesignChangeTransition(targets, prepared, { reveal = true } = {}) {
-  if (reveal) {
-    const surviving = (targets || []).filter(target => (
-      target.operation === "add" || target.operation === "update"
-    ));
-    if (surviving.length) revealDesignChanges(surviving, { phase: "after" });
-  }
-  changeTransitions.reflow(prepared);
-  showDesignChangeTargets(targets);
-}
-
 const canvas = new CatalogCanvas({
   canvas: elements.canvas,
   stage: elements.canvasStage,
@@ -886,53 +683,6 @@ function currentCatalogView() {
 function selectedDesignTable() {
   if (!isDesignWorkspace() || !state.design || !state.selectedTableId) return null;
   return state.design.content.tables.find(table => table.id === state.selectedTableId) || null;
-}
-
-function updateDesignControls() {
-  const designWorkspace = isDesignWorkspace();
-  const busy = state.catalogLoading || state.designSubmitting || state.historySubmitting || workspaceLayout.status.layoutConflict || tableEditor.hasDraft;
-  const selected = selectedDesignTable();
-  const hasTargetKey = state.design?.content.tables.some(table => (
-    table.keys.some(key => key.kind === "primary" || key.kind === "unique")
-  ));
-  elements.createTableButton.disabled = !designWorkspace || busy;
-  elements.createRelationshipButton.disabled = !designWorkspace || busy || !hasTargetKey;
-  elements.createRelationshipButton.classList.toggle("active", authoring.relationshipAuthoring);
-  elements.createRelationshipButton.setAttribute("aria-pressed", authoring.relationshipAuthoring ? "true" : "false");
-  elements.createRelationshipButton.dataset.uiTooltip = authoring.relationshipAuthoring ? "Cancel relationship selection" : "Create relationship";
-  elements.createKeyButton.disabled = !designWorkspace || busy || !state.design?.content.tables.length;
-  elements.createKeyButton.classList.toggle("active", authoring.keyAuthoring);
-  elements.createKeyButton.setAttribute("aria-pressed", authoring.keyAuthoring ? "true" : "false");
-  elements.createKeyButton.dataset.uiTooltip = authoring.keyAuthoring ? "Cancel key selection" : "Create primary or unique key";
-  elements.createIndexButton.disabled = !designWorkspace || busy || !state.design?.content.tables.length;
-  elements.createIndexButton.classList.toggle("active", authoring.indexAuthoring);
-  elements.createIndexButton.setAttribute("aria-pressed", authoring.indexAuthoring ? "true" : "false");
-  elements.createIndexButton.dataset.uiTooltip = authoring.indexAuthoring ? "Cancel index selection" : "Create index";
-  elements.deleteTableButton.disabled = !selected || busy;
-  elements.browseViewsTool.disabled = !designWorkspace || state.catalogLoading;
-  elements.createViewTool.disabled = !designWorkspace || busy;
-  views.syncActions();
-  elements.createFunctionButton.disabled = !designWorkspace || busy;
-  elements.typesButton.disabled = !designWorkspace || busy;
-  elements.createTypeButton.disabled = !designWorkspace || busy;
-  elements.createTriggerButton.disabled = !designWorkspace || busy || !(
-    state.design?.content.tables.length || state.design?.content.views.length
-  );
-  elements.undoDesignButton.disabled = !designWorkspace || busy || !state.designHistory?.canUndo;
-  elements.redoDesignButton.disabled = !designWorkspace || busy || !state.designHistory?.canRedo;
-  elements.resetDesignButton.disabled = !designWorkspace || busy || !state.designHistory?.canResetToBaseline;
-  elements.undoDesignButton.dataset.uiTooltip = state.designHistory?.undo
-    ? `Undo: ${state.designHistory.undo.title}${state.designHistory.undo.crossesBaseline ? " · crosses the PostgreSQL baseline" : ""}`
-    : "Nothing to undo";
-  elements.redoDesignButton.dataset.uiTooltip = state.designHistory?.redo
-    ? `Redo: ${state.designHistory.redo.title}${state.designHistory.redo.crossesBaseline ? " · crosses the PostgreSQL baseline" : ""}`
-    : "Nothing to redo";
-  elements.resetDesignButton.dataset.uiTooltip = state.designHistory?.canResetToBaseline
-    ? `Reset desired design to ${state.designHistory.baseline.label}`
-    : state.designHistory?.resetBlockedReason || "Design already matches its baseline";
-  elements.undoDesignButton.setAttribute("aria-label", elements.undoDesignButton.dataset.uiTooltip);
-  elements.redoDesignButton.setAttribute("aria-label", elements.redoDesignButton.dataset.uiTooltip);
-  elements.resetDesignButton.setAttribute("aria-label", elements.resetDesignButton.dataset.uiTooltip);
 }
 
 function workspaceStorage() {
@@ -1129,7 +879,7 @@ function renderCatalogState() {
     return;
   }
   if (state.catalog && !state.catalog.tables.length) {
-    elements.catalogState.append(stateCard("+", "Start with a table", "Add columns and choose a primary key to start your diagram.", "Create table", () => openDesignTableEditor()));
+    elements.catalogState.append(stateCard("+", "Start with a table", "Add columns and choose a primary key to start your diagram.", "Create table", designControls.openDesignTableEditor));
   }
 }
 
@@ -1198,27 +948,6 @@ function askConfirmation({ title, message, label, callback, onCancel = null, can
   openDialog(elements.confirmDialog);
 }
 
-function navigateToImpactNode(node) {
-  elements.dependencyImpactDialog.close();
-  if (["table", "column", "key", "check", "index", "relationship", "trigger"].includes(node.kind) && node.tableName) {
-    setLayer("tables", { historyMode: "push" });
-    canvas.select(node.tableName, { notify: true });
-    if (node.kind === "trigger") openDesignTriggerEditor(node.objectId, node.tableName);
-    else authoring.editConstraint(node);
-    return;
-  }
-  if (node.kind === "view") {
-    const view = allViews(state.catalog).find(item => item.designId === node.objectId);
-    if (view) {
-      setLayer("views", { historyMode: null });
-      selectView(view);
-    }
-    return;
-  }
-  if (node.kind === "routine") openDesignRoutineEditor(node.objectId);
-  if (node.kind === "type") openDesignTypeEditor(node.objectId);
-}
-
 function setSqlPane(pane, { focusEditor = true } = {}) {
   const activePane = pane === "results" ? "results" : "editor";
   elements.sqlPanes.dataset.activePane = activePane;
@@ -1240,6 +969,7 @@ function clearInspection() {
 }
 
 function resetWorkspace(activeWorkspace, { preserve = false } = {}) {
+  changes.clear();
   workspaceOperations.invalidate();
   clearInspection();
   workspaceLayout.reset({ preserve });
@@ -1525,332 +1255,6 @@ function renderSqlTarget() {
   elements.sqlTargetNamespace.textContent = workspace.namespace;
 }
 
-function openDesignTableEditor(tableId = null) {
-  if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
-  authoring.cancelColumnAuthoring();
-  const table = tableId ? state.design.content.tables.find(item => item.id === tableId) : null;
-  if (tableId && !table) {
-    showToast("The selected table is no longer in this design.", { error: true });
-    return;
-  }
-  if (table) {
-    canvas.select(table.id, { focus: true, notify: true });
-    inspectorPane.reveal();
-    elements.inspectorTableName.focus();
-    return;
-  }
-  elements.designTableForm.reset();
-  tableEditor.clearColumns(elements.designColumns);
-  replace(elements.designTableStatus);
-  elements.designTableTitle.textContent = "Create table";
-  elements.designTableCopy.textContent = "Add a table and its initial columns. Saving replaces one exact design revision and never contacts PostgreSQL.";
-  elements.saveDesignTableButton.textContent = "Create table";
-  elements.designTableName.value = "";
-  tableEditor.appendColumn({ name: "id", dataType: "bigint", nullable: false, primary: true });
-  tableEditor.appendColumn({ name: "name", dataType: "text", nullable: false });
-  openDialog(elements.designTableDialog);
-  elements.designTableName.focus();
-}
-
-function conflictPanel(error) {
-  const conflict = error instanceof ApiError && error.code === "design_conflict";
-  return errorPanel(error, {
-    retryLabel: conflict ? "Reload design" : null,
-    onRetry: conflict ? () => loadActiveDesign() : null,
-  });
-}
-
-async function replaceActiveDesign(content, {
-  selectedTableId = state.selectedTableId,
-  selectedViewId = state.selectedViewId,
-  historyGroupId = null,
-  revealChanges = false,
-} = {}) {
-  const workspaceId = state.activeWorkspace.id;
-  const beforeContent = state.design?.content || {};
-  const operation = beginWorkspaceMutation();
-  try {
-    await api.replaceDesign(workspaceId, {
-      expectedDesignRevision: state.design.revision,
-      content,
-      ...(historyGroupId ? { historyGroupId } : {}),
-    }, { signal: operation.signal });
-    if (!operation.isCurrent() || state.activeWorkspace?.id !== workspaceId) return null;
-    const { design, layout, history } = await api.getDesignSnapshot(workspaceId, {
-      signal: operation.signal,
-    });
-    if (!operation.isCurrent() || state.activeWorkspace?.id !== workspaceId) return null;
-    const targets = designChangeTargets(beforeContent, design.content);
-    const prepared = await prepareDesignChangeTransition(targets, { reveal: revealChanges });
-    if (!operation.isCurrent() || state.activeWorkspace?.id !== workspaceId) {
-      changeTransitions.restore(prepared);
-      return null;
-    }
-    state.catalogError = null;
-    commitWorkspaceState({
-      design,
-      designLayout: layout,
-      designHistory: history,
-      selectedTableId,
-      selectedViewId,
-    }, { canvasPositions: workspaceLayout.restore(design, layout) });
-    completeDesignChangeTransition(targets, prepared, { reveal: revealChanges });
-    return design;
-  } finally {
-    operation.finish();
-  }
-}
-
-function applyDesignHistoryMutation(mutation, { cue = true, render = true } = {}) {
-  const beforeContent = state.design?.content || {};
-  if (!render) {
-    commitWorkspaceState({
-      design: mutation.design,
-      designLayout: mutation.layout,
-      designHistory: mutation.history,
-      catalog: state.catalog,
-    }, {
-      render: false,
-      canvasMode: "positions",
-      canvasPositions: workspaceLayout.restore(mutation.design, mutation.layout),
-    });
-    // The optimistic preview keeps its mounted controls. Confirm only its metadata.
-    tableEditor.syncRevision();
-    return;
-  }
-  authoring.cancelColumnAuthoring();
-  commitWorkspaceState({
-    design: mutation.design,
-    designLayout: mutation.layout,
-    designHistory: mutation.history,
-  }, { canvasPositions: workspaceLayout.restore(mutation.design, mutation.layout) });
-  if (cue) showDesignChanges(beforeContent, mutation.design.content);
-}
-
-async function applyDesignHistoryPreview(delta, { isCurrent = () => true, mutation = null } = {}) {
-  const beforeContent = state.design.content;
-  const afterContent = mutation?.design.content || applyJsonDelta(state.design.content, delta);
-  const targets = designChangeTargets(beforeContent, afterContent);
-  const prepared = await prepareDesignChangeTransition(targets, { reveal: true });
-  if (!isCurrent()) {
-    changeTransitions.restore(prepared);
-    return { presentation: null };
-  }
-  const design = mutation?.design || {
-    ...state.design,
-    content: afterContent,
-  };
-  commitWorkspaceState({ design }, { render: false });
-  const revealTarget = designChangeRevealTarget(targets, "after");
-  const focusedView = revealTarget?.scope === "views"
-    ? focusChangedViewState(revealTarget)
-    : null;
-  // History can restore a view whose prior analysis has been evicted. Assemble
-  // its detail before replacing the mounted surface, just as a cache hit would.
-  if (focusedView) await views.sync();
-  if (!isCurrent()) return { presentation: null };
-  authoring.cancelColumnAuthoring();
-  renderCatalogSurfaces();
-  renderCatalogState();
-  const presentation = designChangePresentation(targets);
-  completeDesignChangeTransition(targets, prepared, { reveal: !focusedView });
-  syncWorkspaceNavigation("replace");
-  if (focusedView) {
-    window.requestAnimationFrame(() => scrollChangeElementIntoView(revealTarget));
-  }
-  return { presentation, targets };
-}
-
-function historyDraftBlocked() {
-  if (!tableEditor.hasDraft) return false;
-  showToast("Save or discard the table edits before changing design history.", { error: true });
-  return true;
-}
-
-async function executeDesignHistoryMove(direction) {
-  if (
-    !state.activeWorkspace
-    || !state.design
-    || state.historySubmitting
-    || historyDraftBlocked()
-  ) return;
-  const action = state.designHistory?.[direction];
-  if (!action) return;
-  if (action.crossesBaseline) {
-    askConfirmation({
-      title: `${direction === "undo" ? "Undo" : "Redo"} across baseline?`,
-      message: `${action.title}. This changes the desired design to the other side of the current PostgreSQL baseline; PostgreSQL itself will not be changed.`,
-      label: direction === "undo" ? "Undo change" : "Redo change",
-      callback: () => executeDesignHistoryMoveConfirmed(direction),
-    });
-    return;
-  }
-  await executeDesignHistoryMoveConfirmed(direction);
-}
-
-async function executeDesignHistoryMoveConfirmed(direction) {
-  if (!state.activeWorkspace || !state.design || state.historySubmitting) return;
-  if (!await flushLayoutBeforeTransition()) return;
-  let reloadAfterFailure = false;
-  state.historySubmitting = true;
-  updateDesignControls();
-  const operation = beginWorkspaceMutation();
-  try {
-    const result = await performDesignHistoryMove({
-      state, direction, operation,
-      // View analysis uses server-side source columns, including wildcard
-      // expansion. Do not analyze an optimistic design against the old server.
-      deferPreview: Boolean(state.design.content.views?.length
-        || state.designHistory?.[direction]?.delta?.some(({ path }) => !path.length || path[0] === "views")),
-      applyPreview: applyDesignHistoryPreview,
-      requestMove: (move, ...args) => api[move === "undo" ? "undoDesign" : "redoDesign"](...args),
-      applyMutation: applyDesignHistoryMutation,
-      restorePreview: rollback => {
-        changeCues.clear();
-        applyDesignHistoryMutation(rollback, { cue: false });
-        commitWorkspaceState({
-          selectedTableId: rollback.selectedTableId,
-          selectedViewId: rollback.selectedViewId,
-        });
-        setLayer(rollback.activeLayer, { historyMode: "replace" });
-      },
-    });
-    if (!result) return;
-    if (result.error) {
-      errorToast(result.error);
-      reloadAfterFailure = result.error instanceof ApiError
-        && ["design_changed", "nothing_to_undo", "nothing_to_redo"].includes(result.error.code);
-    } else {
-      const headline = result.presentation?.headline || result.action?.title || "Design changed";
-      const next = state.designHistory?.[direction]?.title;
-      showToast(`${headline} · ${direction} complete.${next ? ` Next ${direction}: ${next}.` : ""}`);
-    }
-  } finally {
-    operation.finish();
-    state.historySubmitting = false;
-    updateHeader();
-  }
-  if (reloadAfterFailure) await loadActiveDesign();
-}
-
-function baselineResetChangeLabel(change) {
-  const previous = change.previousName ? `${change.previousName} → ` : "";
-  return `${change.operation} ${change.kind} ${previous}${change.name}`;
-}
-
-async function requestDesignBaselineReset() {
-  if (
-    !state.activeWorkspace
-    || !state.design
-    || state.historySubmitting
-    || historyDraftBlocked()
-  ) return;
-  try {
-    const preview = await api.previewDesignBaselineReset(state.activeWorkspace.id);
-    const examples = preview.summary.changes.slice(0, 4).map(baselineResetChangeLabel).join("; ");
-    const remainder = Math.max(0, preview.summary.changeCount - 4);
-    askConfirmation({
-      title: "Reset desired design to baseline?",
-      message: `${preview.summary.title}. ${examples}${remainder ? `; plus ${remainder} more` : ""}. This restores saved design metadata to ${preview.baseline.label}; it does not run DDL and can be undone.`,
-      label: "Reset design",
-      callback: () => executeDesignBaselineReset(preview),
-    });
-  } catch (error) {
-    errorToast(error);
-    if (error instanceof ApiError && error.code === "design_already_at_baseline") {
-      await loadActiveDesign();
-    }
-  }
-}
-
-async function executeDesignBaselineReset(preview) {
-  if (!state.activeWorkspace || state.historySubmitting) return;
-  if (!await flushLayoutBeforeTransition()) return;
-  const workspaceId = state.activeWorkspace.id;
-  let reloadAfterFailure = false;
-  state.historySubmitting = true;
-  updateDesignControls();
-  const operation = beginWorkspaceMutation();
-  try {
-    const mutation = await api.resetDesignToBaseline(workspaceId, {
-      expectedDesignRevision: preview.designRevision,
-      baselineId: preview.baseline.id,
-      baselineRevision: preview.baseline.revision,
-      reviewDigest: preview.reviewDigest,
-    }, { signal: operation.signal });
-    if (!operation.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
-    const beforeContent = state.design.content;
-    const targets = designChangeTargets(beforeContent, mutation.design.content);
-    const prepared = await prepareDesignChangeTransition(targets, { reveal: true });
-    if (!operation.isCurrent() || state.activeWorkspace?.id !== workspaceId) {
-      changeTransitions.restore(prepared);
-      return;
-    }
-    applyDesignHistoryMutation(mutation, { cue: false });
-    completeDesignChangeTransition(targets, prepared, { reveal: true });
-    showToast(`Reset desired design to ${preview.baseline.label}.`);
-  } catch (error) {
-    if (!operation.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
-    errorToast(error);
-    if (error instanceof ApiError && error.status === 409) {
-      reloadAfterFailure = true;
-    }
-  } finally {
-    operation.finish();
-    state.historySubmitting = false;
-    updateHeader();
-  }
-  if (reloadAfterFailure) await loadActiveDesign();
-}
-
-async function submitDesignTable(event) {
-  event.preventDefault();
-  if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
-  let table;
-  try {
-    table = createDesignTable(elements.designTableName.value, tableEditor.columnValues());
-    if (state.design.content.tables.some(item => item.name === table.name)) {
-      throw new Error("A table with this name already exists in the design.");
-    }
-  } catch (error) {
-    replace(elements.designTableStatus, draftError("table", error));
-    return;
-  }
-  if (!await flushLayoutBeforeTransition()) return;
-  const content = structuredClone(state.design.content);
-  content.tables.push(table);
-  state.designSubmitting = true;
-  elements.saveDesignTableButton.disabled = true;
-  updateDesignControls();
-  replace(elements.designTableStatus, element("span", { text: "Validating and saving the desired schema…" }));
-  try {
-    const design = await replaceActiveDesign(content, { selectedTableId: table.id });
-    if (!design) return;
-    inspectorPane.expand();
-    // Measure the final dock inset while the create dialog still covers the canvas.
-    for (const transition of elements.inspector.getAnimations()) {
-      if (transition.transitionProperty === "height" || transition.transitionProperty === "width") transition.finish();
-    }
-    elements.designTableDialog.close();
-    canvas.select(table.id, { notify: true });
-    canvas.locateTable(table.id, { preserveView: true });
-    camera.schedule();
-    await workspaceLayout.saveNow();
-    showToast(`Created ${table.name} in design revision ${design.revision}.`);
-  } catch (error) {
-    replace(elements.designTableStatus, conflictPanel(error));
-  } finally {
-    state.designSubmitting = false;
-    elements.saveDesignTableButton.disabled = false;
-    updateHeader();
-  }
-}
-
-function confirmDeleteDesignTable() {
-  const table = selectedDesignTable();
-  if (table) impact.requestDesignObjectDeletion(table.id, { statusTarget: elements.inspectorTableStatus });
-}
-
 function setLayerState(layer) {
   if (layer !== "tables" && authoring.active) authoring.cancelColumnAuthoring();
   if (layer !== "tables") inspectorData.close();
@@ -1928,13 +1332,6 @@ function bindEvents() {
       if (!designEditors.requestCloseDialog(dialog)) dialog?.close();
     }
   });
-  for (const dialog of [elements.designViewDialog, elements.designTypeDialog,
-    elements.designRoutineDialog, elements.designTriggerDialog]) {
-    dialog.addEventListener("cancel", event => {
-      event.preventDefault();
-      designEditors.requestCloseDialog(dialog);
-    });
-  }
   document.getElementById("product-navigation").addEventListener("click", event => {
     if (!designEditors.hasDraft || event.defaultPrevented || event.button !== 0
         || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -1949,23 +1346,6 @@ function bindEvents() {
       else control.click();
     });
   }, true);
-  document.addEventListener("keydown", event => {
-    if (event.defaultPrevented || snapshots.isOpen || working.isOpen) return;
-    if (event.key !== "Escape" && !event.ctrlKey && !event.metaKey) return;
-    if (document.querySelector("dialog:modal, dialog:focus-within")) return;
-    if (event.key === "Escape" && authoring.active) authoring.cancelColumnAuthoring();
-    const target = event.target;
-    const nativeEditor = target instanceof HTMLElement && (
-      target.matches("input, textarea, select") || target.isContentEditable
-    );
-    const modifier = event.ctrlKey || event.metaKey;
-    const key = event.key.toLowerCase();
-    if (!nativeEditor && !event.altKey && modifier && (key === "z" || key === "y")) {
-      const direction = key === "y" || (key === "z" && event.shiftKey) ? "redo" : "undo";
-      event.preventDefault();
-      executeDesignHistoryMove(direction);
-    }
-  });
   document.querySelectorAll("[data-confirm-cancel]").forEach(button => button.addEventListener("click", () => {
     state.confirmCallback = null;
     const onCancel = state.confirmCancelCallback;
@@ -1999,61 +1379,11 @@ function bindEvents() {
   elements.refreshCatalogButton.addEventListener("click", refreshCatalog);
   elements.downloadCatalogButton.addEventListener("click", downloadCatalog);
   elements.exportDesignSqlButton.addEventListener("click", exportDesignSql);
-  elements.createTableButton.addEventListener("click", () => openDesignTableEditor());
-  elements.deleteTableButton.addEventListener("click", confirmDeleteDesignTable);
-  elements.undoDesignButton.addEventListener("click", () => executeDesignHistoryMove("undo"));
-  elements.redoDesignButton.addEventListener("click", () => executeDesignHistoryMove("redo"));
-  elements.resetDesignButton.addEventListener("click", requestDesignBaselineReset);
   document.querySelectorAll("[data-layer]").forEach(button => button.addEventListener("click", () => setLayer(button.dataset.layer)));
 
-  elements.addDesignColumnButton.addEventListener("click", () => tableEditor.appendColumn());
-  elements.designTableForm.addEventListener("submit", submitDesignTable);
   elements.browseViewsTool.addEventListener("click", () => {
     elements.viewsSearch.scrollIntoView({ behavior: "smooth", block: "center" });
     elements.viewsSearch.focus({ preventScroll: true });
-  });
-  elements.createViewTool.addEventListener("click", () => openDesignViewEditor());
-  elements.designViewForm.addEventListener("submit", submitDesignView);
-  elements.designViewName.addEventListener("input", () => scheduleDesignViewPreview());
-  elements.designViewDefinition.addEventListener("input", () => scheduleDesignViewPreview());
-  elements.designViewKind.addEventListener("change", updateDesignViewPopulation);
-  elements.designViewPopulate.addEventListener("change", renderDesignViewPreview);
-  elements.designViewDialog.addEventListener("close", () => {
-    designEditors.closeDesignViewEditor();
-  });
-
-  elements.createFunctionButton.addEventListener("click", () => {
-    elements.functionsDialog.close();
-    openDesignRoutineEditor();
-  });
-  elements.designRoutineForm.addEventListener("submit", submitDesignRoutine);
-  elements.designRoutineDefinition.addEventListener("input", () => scheduleDesignRoutineAnalysis());
-  elements.designRoutineDialog.addEventListener("close", () => {
-    designEditors.closeDesignRoutineEditor();
-  });
-  elements.createTypeButton.addEventListener("click", () => {
-    elements.typesDialog.close();
-    openDesignTypeEditor();
-  });
-  elements.designTypeForm.addEventListener("submit", submitDesignType);
-  elements.designTypeDefinition.addEventListener("input", () => scheduleDesignTypeAnalysis());
-  elements.designTypeDialog.addEventListener("close", () => {
-    designEditors.closeDesignTypeEditor();
-  });
-  elements.createTriggerButton.addEventListener("click", () => {
-    elements.objectsDialog.close();
-    openDesignTriggerEditor();
-  });
-  elements.designTriggerForm.addEventListener("submit", submitDesignTrigger);
-  elements.designTriggerDefinition.addEventListener("input", () => scheduleDesignTriggerAnalysis());
-  elements.deleteDesignTriggerButton.addEventListener("click", () => {
-    const triggerId = designEditors.currentTriggerEditorId();
-    void designEditors.requestDiscardDrafts(["trigger"]).then(discard => {
-      if (discard) confirmDeleteDesignTrigger({ id: triggerId });
-    });
-  });
-  elements.designTriggerDialog.addEventListener("close", () => {
-    designEditors.closeDesignTriggerEditor();
   });
   elements.reviewMigrationButton.addEventListener("click", async () => {
     elements.objectsDialog.close();
@@ -2112,13 +1442,29 @@ function bindEvents() {
   });
 }
 
+const changes = createDesignReveal({
+  state, canvas, views, browsers, changeCues, changeTransitions,
+  commitWorkspaceState, setLayerState, setLayer, syncWorkspaceNavigation,
+  renderPreview() {
+    authoring.cancelColumnAuthoring();
+    renderCatalogSurfaces();
+    renderCatalogState();
+  },
+});
+const commands = createDesignCommands({
+  state, api, workspaceLayout, changes, beginWorkspaceMutation, commitWorkspaceState,
+  hasTableDraft: () => tableEditor.hasDraft,
+  syncTableRevision: () => tableEditor.syncRevision(),
+  cancelAuthoring: () => authoring.cancelColumnAuthoring(),
+  setLayer, loadActiveDesign, askConfirmation, showToast, errorToast, updateHeader,
+});
 const tableEditor = createTableEditor({
   elements,
   getContext: () => ({
     activeWorkspace: state.activeWorkspace,
     catalog: state.catalog,
     design: state.design,
-    designSubmitting: state.designSubmitting,
+    designSubmitting: state.designSubmitting || state.historySubmitting,
     catalogLoading: state.catalogLoading,
     layoutConflict: workspaceLayout.status.layoutConflict,
     editable: isDesignWorkspace(),
@@ -2126,17 +1472,12 @@ const tableEditor = createTableEditor({
   setSubmitting: value => { state.designSubmitting = value; },
   onDraftChange: updateDesignControls,
   onSettled: updateHeader,
-  flushLayoutBeforeTransition,
-  saveTable: table => {
-    const content = state.design.content;
-    const tables = content.tables.map(item => item.id === table.id ? table : item);
-    return replaceActiveDesign({ ...content, tables }, { selectedTableId: table.id });
-  },
+  saveTable: commands.saveTable,
   onSaved: (table, design) => {
     canvas.select(table.id, { focus: true, notify: true });
     showToast(`Updated ${table.name} in design revision ${design.revision}.`);
   },
-  conflictPanel,
+  conflictPanel: commands.conflictPanel,
   requestDesignObjectDeletion: (...args) => impact.requestDesignObjectDeletion(...args),
   changeTransitions,
   notify: showToast,
@@ -2172,14 +1513,20 @@ const connections = createConnectionManager({
 });
 const { loadConnections, renderConnections, openConnections } = connections;
 const impact = createDesignImpactController({
-  api, state, elements, tableEditor, navigateToImpactNode, openDialog, askConfirmation,
-  loadActiveDesign, flushLayoutBeforeTransition, replaceActiveDesign,
-  updateDesignControls, updateHeader, showToast, errorToast, conflictPanel,
+  api, state, elements, tableEditor, openDialog, askConfirmation,
+  canvas, setLayer, selectView, designEditors, editConstraint: node => authoring.editConstraint(node),
+  loadActiveDesign, replaceActiveDesign: commands.replaceActiveDesign, conflictPanel: commands.conflictPanel,
+  updateDesignControls, updateHeader, showToast, errorToast,
 });
 const authoring = createDesignAuthoring({
   state, elements, canvas, isDesignWorkspace, selectedDesignTable, openDialog,
-  showToast, conflictPanel, flushLayoutBeforeTransition, replaceActiveDesign,
+  showToast, conflictPanel: commands.conflictPanel, replaceActiveDesign: commands.replaceActiveDesign,
   requestDesignObjectDeletion: impact.requestDesignObjectDeletion, updateDesignControls, updateHeader,
+});
+const designControls = bindDesignControls({
+  state, elements, commands, tableEditor, workspaceLayout, authoring, views, impact,
+  inspectorPane, canvas, camera, isDesignWorkspace, selectedDesignTable, openDialog,
+  updateHeader, showToast, fileDialogOpen: () => snapshots.isOpen || working.isOpen,
 });
 window.addEventListener("pagehide", event => {
   if (event.persisted) return;
@@ -2192,6 +1539,9 @@ window.addEventListener("pagehide", event => {
   camera.destroy();
   unbindScrolling();
   connections.destroy();
+  changes.clear();
+  designControls.destroy();
+  designEditors.destroy();
   impact.destroy();
   authoring.destroy();
 });

@@ -3,18 +3,19 @@ import { clearDraftErrorOnEdit, draftError } from "./draft-validation.js";
 import { installSortableList, reorderedValues } from "/assets/common/sortable.js";
 import { createIconButton } from "./ui.js";
 import {
-  alignRelationshipColumnTypes, createDesignRelationship, expressionColumnIds,
+  alignRelationshipColumnTypes, createDesignRelationship,
   relationshipDraftFromColumns, relationshipDraftFromExisting,
   saveDesignCheck, saveDesignIndex, saveDesignKey, suggestDesignCheckName,
   suggestDesignIndexName, suggestDesignKeyName, toggleDesignIndexColumn,
   updateDesignRelationship,
-} from "./design.js";
+} from "./design-constraints.js";
+import { expressionColumnIds } from "./design.js";
 
 // Only a confirmed edit crosses the workspace revision boundary. Selection,
 // generated names and ordered columns are private to these authoring tools.
 export function createDesignAuthoring({
   state, elements, canvas, isDesignWorkspace, selectedDesignTable, openDialog,
-  showToast, conflictPanel, flushLayoutBeforeTransition, replaceActiveDesign,
+  showToast, conflictPanel, replaceActiveDesign,
   requestDesignObjectDeletion, updateDesignControls, updateHeader,
 }) {
   const local = {
@@ -380,6 +381,31 @@ export function createDesignAuthoring({
     elements.designKeyName.focus();
   }
 
+  async function saveConstraint(label, result) {
+    const kind = label.toLowerCase();
+    const tableId = local[`design${label}TableId`];
+    const editing = Boolean(local[`design${label}EditorId`]);
+    const button = elements[`saveDesign${label}Button`];
+    const status = elements[`design${label}Status`];
+    state.designSubmitting = true;
+    button.disabled = true;
+    updateDesignControls();
+    replace(status, element("span", { text: `Validating and saving the ${kind}…` }));
+    try {
+      const design = await replaceActiveDesign(result.content, { selectedTableId: tableId });
+      if (!design) return;
+      elements[`design${label}Dialog`].close();
+      canvas.select(tableId, { notify: true });
+      showToast(`${editing ? "Updated" : "Created"} ${result[kind].name} in design revision ${design.revision}.`);
+    } catch (error) {
+      replace(status, conflictPanel(error));
+    } finally {
+      state.designSubmitting = false;
+      button.disabled = false;
+      updateHeader();
+    }
+  }
+
   async function submitDesignKey(event) {
     event.preventDefault();
     if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
@@ -396,26 +422,7 @@ export function createDesignAuthoring({
       replace(elements.designKeyStatus, draftError("key", error));
       return;
     }
-    if (!await flushLayoutBeforeTransition()) return;
-    state.designSubmitting = true;
-    elements.saveDesignKeyButton.disabled = true;
-    updateDesignControls();
-    replace(elements.designKeyStatus, element("span", { text: "Validating and saving the key…" }));
-    try {
-      const table = designTableById(local.designKeyTableId);
-      const editing = Boolean(local.designKeyEditorId);
-      const design = await replaceActiveDesign(result.content, { selectedTableId: table.id });
-      if (!design) return;
-      elements.designKeyDialog.close();
-      canvas.select(table.id, { notify: true });
-      showToast(`${editing ? "Updated" : "Created"} ${result.key.name} in design revision ${design.revision}.`);
-    } catch (error) {
-      replace(elements.designKeyStatus, conflictPanel(error));
-    } finally {
-      state.designSubmitting = false;
-      elements.saveDesignKeyButton.disabled = false;
-      updateHeader();
-    }
+    await saveConstraint("Key", result);
   }
 
   function editDesignKey(constraint) {
@@ -505,26 +512,7 @@ export function createDesignAuthoring({
       replace(elements.designCheckStatus, draftError("constraint", error));
       return;
     }
-    if (!await flushLayoutBeforeTransition()) return;
-    state.designSubmitting = true;
-    elements.saveDesignCheckButton.disabled = true;
-    updateDesignControls();
-    replace(elements.designCheckStatus, element("span", { text: "Validating and saving the check…" }));
-    try {
-      const table = designTableById(local.designCheckTableId);
-      const editing = Boolean(local.designCheckEditorId);
-      const design = await replaceActiveDesign(result.content, { selectedTableId: table.id });
-      if (!design) return;
-      elements.designCheckDialog.close();
-      canvas.select(table.id, { notify: true });
-      showToast(`${editing ? "Updated" : "Created"} ${result.check.name} in design revision ${design.revision}.`);
-    } catch (error) {
-      replace(elements.designCheckStatus, conflictPanel(error));
-    } finally {
-      state.designSubmitting = false;
-      elements.saveDesignCheckButton.disabled = false;
-      updateHeader();
-    }
+    await saveConstraint("Check", result);
   }
 
   function editDesignCheck(constraint) {
@@ -653,26 +641,7 @@ export function createDesignAuthoring({
       replace(elements.designIndexStatus, draftError("index", error));
       return;
     }
-    if (!await flushLayoutBeforeTransition()) return;
-    state.designSubmitting = true;
-    elements.saveDesignIndexButton.disabled = true;
-    updateDesignControls();
-    replace(elements.designIndexStatus, element("span", { text: "Validating and saving the index…" }));
-    try {
-      const table = designTableById(local.designIndexTableId);
-      const editing = Boolean(local.designIndexEditorId);
-      const design = await replaceActiveDesign(result.content, { selectedTableId: table.id });
-      if (!design) return;
-      elements.designIndexDialog.close();
-      canvas.select(table.id, { notify: true });
-      showToast(`${editing ? "Updated" : "Created"} ${result.index.name} in design revision ${design.revision}.`);
-    } catch (error) {
-      replace(elements.designIndexStatus, conflictPanel(error));
-    } finally {
-      state.designSubmitting = false;
-      elements.saveDesignIndexButton.disabled = false;
-      updateHeader();
-    }
+    await saveConstraint("Index", result);
   }
 
   function editDesignIndex(index) {
@@ -1019,7 +988,6 @@ export function createDesignAuthoring({
       replace(elements.designRelationshipStatus, draftError("relationship", error));
       return;
     }
-    if (!await flushLayoutBeforeTransition()) return;
     const content = aligned.content;
     if (editing) {
       content.relationships = content.relationships.map(item => item.id === relationshipId ? relationship : item);

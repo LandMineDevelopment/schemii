@@ -24,7 +24,6 @@ export function createTableEditor({
   setSubmitting,
   onDraftChange,
   onSettled,
-  flushLayoutBeforeTransition,
   saveTable,
   onSaved,
   conflictPanel,
@@ -570,17 +569,13 @@ export function createTableEditor({
     onDraftChange();
     replace(elements.inspectorTableStatus, element("span", { text: "Validating and saving the table…" }));
     try {
-      if (!await flushLayoutBeforeTransition()) {
-        replace(elements.inspectorTableStatus, element("span", { text: "Unsaved changes · resolve the layout save before retrying." }));
-        return;
-      }
-      dirty = false;
-      const design = await saveTable(table);
-      if (!design) return;
-      onSaved(table, design);
+      // Keep the draft through the layout wait, write and snapshot read.
+      // Release it only when the confirmed row is about to be mounted.
+      const design = await saveTable(table, () => { dirty = false; });
+      if (design) onSaved(table, design);
+      else if (editingId === tableId) syncRevision();
     } catch (error) {
-      dirty = true;
-      replace(elements.inspectorTableStatus, conflictPanel(error));
+      if (editingId === tableId) replace(elements.inspectorTableStatus, conflictPanel(error));
     } finally {
       setSubmitting(false);
       updateInspectorTableActions();
