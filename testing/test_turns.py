@@ -7,6 +7,9 @@ from unittest import TestCase
 
 from schemii.common.admin_config import AiPolicy
 from schemii.common.ai.conversation_store import ConversationStore
+from schemii.common.ai.conversations import Conversations
+from schemii.common.errors import MetadataCapacityError
+from schemii.schemii.ai.turns import TurnStream
 from schemii.common.ai.turns import Attempt, current_attempt
 from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.membership import MembershipLost
@@ -105,3 +108,38 @@ class AssistantTurns(TestCase):
             self.assertEqual(
                 [item.turn_id for item in visible], [turn.id] if success else []
             )
+
+    def test_checkout_failure_releases_only_its_local_callback(self):
+        policy = AiPolicy()
+        services = SimpleNamespace(admin_config=SimpleNamespace(ai=policy))
+        repo = InMemoryAiRepository(policy)
+        ai = AiService(repo, None, services, connection_access=SimpleNamespace())
+        model = Conversations(
+            ConversationStore(None, policy, "schemoo", turns=repo.turns),
+            None,
+            services,
+            None,
+        )
+        owner, chat, turn = "owner", "chat", "turn_" + "b" * 32
+        admission = Attempt("schemii", owner, chat, turn)
+        ai._streams[owner, chat, turn] = TurnStream(turn, 1, admission)
+        model.active[owner, chat] = {"turnId": turn}
+
+        def unavailable():
+            raise MetadataCapacityError("no metadata connections")
+
+        repo.turns.factory = unavailable
+        for key, run, slots in (
+            (admission, lambda: ai.run_turn(owner, chat, admission), ai._streams),
+            (
+                Attempt.message("schemoo", owner, chat, turn),
+                lambda: model.run(owner, chat, turn),
+                model.active,
+            ),
+        ):
+            with repo.turns.callback(key), self.assertRaises(MembershipLost):
+                run()
+            self.assertTrue(slots)
+            with self.assertRaises(MetadataCapacityError):
+                run()
+            self.assertFalse(slots)

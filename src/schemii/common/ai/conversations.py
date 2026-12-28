@@ -708,39 +708,39 @@ class Conversations:
 
     def run(self, owner, chat_id, turn_id, approved_actions=None, rejected=False):
         attempt = Attempt.message(self.product, owner, chat_id, turn_id)
-        with self.store.turns.run(attempt, self.store.interrupt):
-            self._run_owned(owner, chat_id, turn_id, approved_actions, rejected)
+        state = "failed"
+        with self.store.turns.callback(attempt):
+            try:
+                with self.store.turns.run(attempt, self.store.interrupt):
+                    state = self._run_owned(owner, chat_id, turn_id, approved_actions, rejected)
+            finally:
+                with self.lock:
+                    self._release_turn(owner, chat_id, turn_id, state)
 
     def _run_owned(self, owner, chat_id, turn_id, approved_actions, rejected):
         with self.lock:
             turn = self.active.get((owner, chat_id))
-
         if turn is None or turn["turnId"] != turn_id:
-            return
+            return "cancelled"
         query_authorized = partial(self._authorized, owner, chat_id, turn_id, querying=True)
-        state = "failed"
         try:
-            try:
-                with self._query_cancellation.scope(owner, chat_id, turn_id, is_authorized=query_authorized):
-                    self._run(owner, chat_id, turn_id, approved_actions, rejected)
-            except ConsoleCancelledError:
-                # Authority can be revoked before the query scope even opens.
-                pass
-            state = self._terminal_state(owner, chat_id, turn_id)
-            if state == "failed" and turn.get("joined"):
-                # Receipt persistence and provider admission can both wait
-                # after Console returns. A provider failure alone must not
-                # invalidate a read whose own contributors are still current.
-                reads = turn["joined"]
-                keys = requirements(*reads.values())
-                current = self._current_inventory(owner, turn["scope"], keys)
-                for execution_id, entries in reads.items():
-                    if not covers(current, entries):
-                        self.services.console.retire_read_target(owner, execution_id)
-        finally:
-            # The outer attempt scope repairs any missing terminal receipt.
-            with self.lock:
-                self._release_turn(owner, chat_id, turn_id, state)
+            with self._query_cancellation.scope(owner, chat_id, turn_id, is_authorized=query_authorized):
+                self._run(owner, chat_id, turn_id, approved_actions, rejected)
+        except ConsoleCancelledError:
+            # Authority can be revoked before the query scope even opens.
+            pass
+        state = self._terminal_state(owner, chat_id, turn_id)
+        if state == "failed" and turn.get("joined"):
+            # Receipt persistence and provider admission can both wait
+            # after Console returns. A provider failure alone must not
+            # invalidate a read whose own contributors are still current.
+            reads = turn["joined"]
+            keys = requirements(*reads.values())
+            current = self._current_inventory(owner, turn["scope"], keys)
+            for execution_id, entries in reads.items():
+                if not covers(current, entries):
+                    self.services.console.retire_read_target(owner, execution_id)
+        return state
 
     def _terminal_state(self, owner, chat_id, turn_id):
         with self.lock:

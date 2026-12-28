@@ -61,6 +61,7 @@ class TurnOwners:
         self.permits: PermitLedger | None = None
         self._lock = Lock()
         self._local: dict[Attempt, UUID | None] = {}
+        self._callbacks: set[UUID] = set()
         self._pending: dict[tuple[Attempt, UUID], Callable[[Any, Attempt], None]] = {}
 
     @contextmanager
@@ -194,6 +195,19 @@ class TurnOwners:
         except MembershipLost:
             return False
         return True
+
+    @contextmanager
+    def callback(self, key: Attempt) -> Iterator[None]:
+        """Own local state through checkout, execution and cleanup, even on failure."""
+        with self._lock:
+            if key.id in self._callbacks:
+                raise MembershipLost("Duplicate assistant callback")
+            self._callbacks.add(key.id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._callbacks.remove(key.id)
 
     @contextmanager
     def run(

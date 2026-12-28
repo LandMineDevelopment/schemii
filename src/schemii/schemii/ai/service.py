@@ -688,27 +688,33 @@ class AiService:
         )
         # Keep the source binding across background dispatch waits.
         with self._transient_lock:
-            self._streams[owner, chat_id, turn.id] = TurnStream(turn.id, chat.revision, binding=binding, attached=attached)
+            self._streams[owner, chat_id, turn.id] = TurnStream(turn.id, chat.revision, admission=turn.admission, binding=binding, attached=attached)
         return turn, message
 
     def run_turn(self, owner: str, chat_id: str, admission: Attempt) -> None:
         admission.match("schemii", owner, chat_id, admission.turn)
-        with self.repository.turns.run(admission, self.repository.interrupt):
-            self._run_admitted(admission)
+        key = owner, chat_id, admission.turn
+        with self.repository.turns.callback(admission):
+            try:
+                with self.repository.turns.run(admission, self.repository.interrupt):
+                    self._run_admitted(admission)
+            finally:
+                with self._transient_lock:
+                    stream = self._streams.get(key)
+                    if stream and stream.admission == admission:
+                        self._discard_stream(key, stream)
 
     def _run_admitted(self, admission: Attempt) -> None:
         owner, chat_id, turn_id = admission.actor, admission.chat, admission.turn
         try:
             revision = self.repository.get_chat(owner, chat_id).revision
         except AiNotFoundError:
-            self._discard_stream((owner, chat_id, turn_id))
             return  # Chat deletion won the race with background dispatch.
         try:
             with self._query_cancellation.scope(owner, chat_id, turn_id,
                     is_authorized=lambda: self._query_authorized(owner, chat_id, turn_id, revision, admission=admission)):
                 return self._run_turn(owner, chat_id, turn_id)
         except ConsoleCancelledError:
-            self._discard_stream((owner, chat_id, turn_id))
             # Stop may race background dispatch, before _run_turn claims work.
             try:
                 self.repository.fail_turn(owner, chat_id, turn_id, "ai_request_cancelled", "The request was stopped before database work started.")
@@ -925,8 +931,6 @@ class AiService:
             except Exception:
                 pass
         finally:
-            if stream is not None:
-                self._discard_stream(key, stream)
             if session_id is not None and self.runtime is not None:
                 try:
                     self.repository.clear_chat_runtime(owner, chat_id, session_id)
