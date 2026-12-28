@@ -6,6 +6,7 @@ import { createDesignImpactController } from "./workspace-impact.js";
 import { createDesignAuthoring } from "./design-authoring.js";
 import { setAssistantConsoleWorkspace, setAssistantDesignSavedHandler } from "./ai-assistant.js";
 import { createInspectorDataController } from "./inspector-data.js";
+import { draftError } from "./draft-validation.js";
 import { createTableEditor } from "./table-editor.js";
 import { api } from "./api.js";
 import { ApiError } from "#common/http.js";
@@ -1274,8 +1275,7 @@ function renderConflict(error = null) {
   elements.applyConnectionLayoutButton.hidden = !reviewing;
   elements.conflictBanner.querySelector(".error-panel")?.remove();
   if (state.layoutConflict && error) {
-    const details = errorPanel(error);
-    elements.conflictBanner.insertBefore(details, elements.applyConnectionLayoutButton);
+    elements.conflictMessage.after(errorPanel(error));
   }
 }
 
@@ -2503,7 +2503,7 @@ async function submitDesignTable(event) {
       throw new Error("A table with this name already exists in the design.");
     }
   } catch (error) {
-    replace(elements.designTableStatus, errorPanel(error));
+    replace(elements.designTableStatus, draftError("table", error));
     return;
   }
   if (!await flushLayoutBeforeTransition()) return;

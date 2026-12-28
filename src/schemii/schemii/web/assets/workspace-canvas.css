@@ -71,7 +71,8 @@
   cursor: default;
 }
 .conflict-banner { z-index: 21; max-height: calc(100% - 20px); overflow: auto; color: var(--danger); border-color: var(--danger-line); background: var(--danger-bg); flex-wrap: wrap; }
-.conflict-banner span { flex: 1 1 220px; }
+.conflict-banner > span { flex: 1 1 220px; }
+.conflict-banner > .ui-action-group { margin-left: auto; justify-content: flex-end; }
 .relationship-authoring-banner {
   grid-area: 1 / 2;
   margin-right: var(--inspector-inset);

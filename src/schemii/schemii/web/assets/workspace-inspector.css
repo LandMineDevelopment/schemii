@@ -43,9 +43,9 @@
 .catalog-stats dt { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .09em; }
 .catalog-stats dd { margin: 5px 0 0; color: #c2cad4; font: 14px var(--font-mono); }
 .inspector-section { padding: 12px 14px; border-bottom: 1px solid var(--line); }
-.section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
+.section-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
 .section-title h3 { margin: 0; color: #a0abb8; font-size: 12px; text-transform: uppercase; letter-spacing: .12em; }
-.section-title > span:not(.section-actions) { color: var(--faint); font: 12px var(--font-mono); }
+.section-title h3 small { margin-left: 3px; color: var(--faint); font: 12px var(--font-mono); letter-spacing: normal; }
 .section-title > .section-actions { display: flex; gap: 4px; }
 .metadata-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin: 0; }
 .metadata-grid > div { min-width: 0; padding: 8px; border: 1px solid #262f3a; border-radius: 5px; background: var(--panel-2); }

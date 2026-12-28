@@ -44,6 +44,8 @@
 .check-row input { width: 14px; height: 14px; flex: none; margin: 0; accent-color: var(--accent); }
 .form-status { min-height: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .editor-dialog .form-status { padding: 0 18px; }
+.form-status .draft-error { gap: 3px; padding: 8px 10px; overflow-wrap: anywhere; }
+.draft-error strong { font-size: var(--ui-type-label); }
 .design-table-dialog { width: min(820px, calc(100vw - 28px)); }
 .design-table-dialog > .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto auto; }
 .design-table-body { display: grid; min-height: 0; gap: 13px; padding: 16px 18px; overflow-y: auto; }
