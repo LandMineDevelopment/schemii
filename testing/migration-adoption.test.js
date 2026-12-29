@@ -58,7 +58,7 @@ async function mount(t) {
     }
     if (url === "/api/v1/schemii/workspaces/shop/design/snapshot") {
       if (server.snapshotError) return route.fulfill({ status: 503, json: { error: { message: "Snapshot unavailable" } } });
-      return route.fulfill({ json: { design: { revision: server.revision, fingerprint: "design" + server.revision } } });
+      return route.fulfill({ json: { design: { workspaceId: workspace.id, revision: server.revision, fingerprint: "design" + server.revision } } });
     }
     if (url.endsWith("/adoptions")) {
       server.saves.push({ url, method: request.method(), body: request.postDataJSON() });
@@ -78,8 +78,9 @@ async function mount(t) {
     const byId = id => document.getElementById(id);
     const dialog = byId("migration-dialog");
     const { createWorkspaceSession } = await import("/assets/workspace-session.js");
-    const context = { activeWorkspace: workspace, design: { revision: 3, fingerprint: "design3" }, connections: [{ id: "pg", name: "Store" }] };
+    const context = { activeWorkspace: workspace, design: { workspaceId: workspace.id, revision: 3, fingerprint: "design3" }, connections: [{ id: "pg", name: "Store" }] };
     const session = createWorkspaceSession({
+      tableEditor: { hasDraft: false },
       api, state: context, signal: new AbortController().signal, commitWorkspaceState: patch => Object.assign(context, patch),
       canvas: { setInteractive() {} }, display: { renderStatus() {} }, layout: { restore() {} }, picker: { remember() {} },
     });

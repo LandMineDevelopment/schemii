@@ -98,7 +98,10 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 
     // A new table now has the previous name of the FK owner.
     const other = { ...source, id: "new", name: "purchases", indexes: [],
       columns: [column("new_id", "id"), column("new_region", "region_id")] };
-    let design = { revision: 2, content: { tables: [target, source, other], relationships: [relationship], views: [], functions: [] } };
+    const saved = (revision, content) => ({
+      workspaceId: "billing", revision, fingerprint: revision.toString(16).padStart(64, "0"), content,
+    });
+    let design = saved(2, { tables: [target, source, other], relationships: [relationship], views: [], functions: [] });
     const dependent = (item, kind) => ({ kind, objectId: item.id, tableId: source.id, name: item.name,
       tableName: other.name, context: kind === "relationship" ? "purchases → accounts" : other.name, children: [] });
     const fk = { ...dependent(relationship, "relationship"), name: "previous_fk" };
@@ -115,7 +118,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 
     await page.route("**/billing/design", route => {
       const body = route.request().postDataJSON();
       writes.push(body);
-      design = { revision: design.revision + 1, content: body.content };
+      design = saved(design.revision + 1, body.content);
       return route.fulfill({ json: design });
     });
     await page.route("**/design/snapshot", route => route.fulfill({ json: { design } }));
