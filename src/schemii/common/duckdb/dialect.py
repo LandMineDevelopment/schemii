@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlglot import exp
 
+from schemii.common.backends.adapter import numeric_ratio
 from schemii.common.backends.files import MAX_ROWS, SnapshotReadError
 from schemii.common.backends.results import Statement
 
@@ -34,6 +35,8 @@ class DuckDBDialect(catalog.CatalogCodec):
 
     quote_identifier = staticmethod(catalog.quote_identifier)
     display_sql = staticmethod(sql.display_sql)
+    # Native division already returns DOUBLE for integer and DECIMAL aggregates.
+    measure_ratio = staticmethod(numeric_ratio)
 
     @staticmethod
     def paginate(query: str, limit: int, offset: int) -> str:

@@ -9,6 +9,7 @@ from psycopg import sql
 from sqlglot import ErrorLevel, exp
 from sqlglot.dialects.postgres import Postgres
 
+from schemii.common.backends.adapter import numeric_ratio
 from schemii.common.backends.results import Statement
 
 from .type_analysis import comparable_types, comparison_group, normalized_type
@@ -133,6 +134,12 @@ class Analytics:
     @staticmethod
     def exact_numeric(expr: exp.Expression) -> exp.Expression:
         return exp.cast(expr.copy(), "numeric")
+
+    @classmethod
+    def measure_ratio(
+        cls, numerator: exp.Expression, denominator: exp.Expression
+    ) -> exp.Expression:
+        return numeric_ratio(cls.exact_numeric(numerator), cls.exact_numeric(denominator))
 
     @staticmethod
     def ordered_value(expr: exp.Expression, kind: str) -> exp.Expression:

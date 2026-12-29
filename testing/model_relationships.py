@@ -112,13 +112,15 @@ def check_calendar(case, session, dialect, fingerprint, cast_instants):
             dialect.bucket_time(first, "week", "UTC", "date", week_start="sunday"),
             dialect.bucket_time(prior, "day", "UTC", "date"),
             local_day("3"), local_day("4"),
+            dialect.measure_ratio(exp.Literal.number(10), exp.Literal.number(92)),
         )
         inputs = ("2024-01-01", "2024-02-29", "2024-03-10T04:30:00Z", "2024-03-11T04:30:00Z")
         statement = dialect.compile(query, inputs, catalog_fingerprint=fingerprint)
         with session(Op.MODEL_READ, product="schemoo") as db:
             result, = db.execute((statement,))
         row, = result.rows
-        assert tuple(map(str, row)) == ("2024-01-01", "2023-12-31", "2023-02-28", "2024-03-09", "2024-03-11")
+        assert tuple(map(str, row[:-1])) == ("2024-01-01", "2023-12-31", "2023-02-28", "2024-03-09", "2024-03-11")
+        assert abs(float(row[-1]) - 10 / 92) < 1e-15
 
 
 def model_request(catalog):

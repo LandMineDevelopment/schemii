@@ -56,6 +56,19 @@ def _operation(operation):
     return calculate
 
 
+def _measure_ratio(left, right):
+    """Only the final quotient of aggregates may use binary64 approximation."""
+    if left is None or right is None or right == 0:
+        return None
+    quotient = _fraction(left) / _fraction(right)
+    if quotient.denominator == 1:
+        return _result(quotient)
+    real = _number(float(quotient))
+    if real == 0:
+        raise ValueError("The measure ratio is too small to represent")
+    return real
+
+
 class _Sum:
     """Constant state for both grouped and running totals. Ignore NULLs."""
 
@@ -92,6 +105,7 @@ _SCALARS: dict[str, tuple[int, Callable]] = {
     "schemii_sub": (2, _operation(operator.sub)),
     "schemii_mul": (2, _operation(operator.mul)),
     "schemii_div": (2, _operation(operator.truediv)),
+    "schemii_measure_ratio": (2, _measure_ratio),
     "schemii_lower": (1, lambda text: None if text is None else text.lower()),
 }
 FUNCTIONS = {
@@ -123,6 +137,10 @@ class Previous(exp.Expression):
 
 
 class Number(exp.Expression):
+    pass
+
+
+class MeasureRatio(exp.Binary):
     pass
 
 
@@ -192,6 +210,7 @@ _CHILDREN = {
             exp.Sub,
             exp.Mul,
             exp.Div,
+            MeasureRatio,
         )
     },
 }
@@ -376,6 +395,7 @@ class _Generator(_Bindings):
         exp.Sub: lambda self, e: self.func("schemii_sub", e.this, e.expression),
         exp.Mul: lambda self, e: self.func("schemii_mul", e.this, e.expression),
         exp.Div: lambda self, e: self.func("schemii_div", e.this, e.expression),
+        MeasureRatio: lambda self, e: self.func("schemii_measure_ratio", e.this, e.expression),
         exp.Sum: lambda self, e: self.func("schemii_sum", e.this),
         exp.Avg: lambda self, e: self.func("schemii_avg", e.this),
         exp.Lower: lambda self, e: self.func("schemii_lower", e.this),

@@ -192,6 +192,12 @@ class SQLiteDialect(Designs):
         return analytics.Number(this=expr.copy())
 
     @staticmethod
+    def measure_ratio(
+        numerator: exp.Expression, denominator: exp.Expression
+    ) -> exp.Expression:
+        return analytics.MeasureRatio(this=numerator.copy(), expression=denominator.copy())
+
+    @staticmethod
     def ordered_value(expr: exp.Expression, kind: str) -> exp.Expression:
         return expr.copy()
 
