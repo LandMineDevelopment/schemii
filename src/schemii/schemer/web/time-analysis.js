@@ -48,12 +48,12 @@ export function timeAnalysisErrors(tile, model, catalog) {
 }
 
 // The query keeps base outputs first, then a computed block for each measure.
-export function timeSeries(tile, metric = 'values') {
+export function timeSeries(tile, metric = 'values', count = tile.measures.length) {
   const time = tile.timeAnalysis;
-  const count = tile.measures.length, offset = tile.dimensions.length;
+  const offset = tile.dimensions.length;
   const comparison = time && time.comparison !== 'none';
   const width = (comparison ? 3 : 0) + (time?.runningTotal ? 1 : 0);
-  return tile.measures.flatMap((_, index) => {
+  return Array.from({ length: count }).flatMap((_, index) => {
     const computed = offset + count + index * width;
     if (metric === 'running' && time?.runningTotal) return [{ column: computed + (comparison ? 3 : 0), drill: null }];
     if (metric === 'change' && comparison) return [{ column: computed + 1, drill: null }];

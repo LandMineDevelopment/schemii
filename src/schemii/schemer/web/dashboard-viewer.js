@@ -178,7 +178,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     const stale = modelNeedsUpdate();
     $('model-update').hidden = !stale || !permissions.edit;
     if (!stale) return;
-    $('model-update-message').textContent = `This dashboard uses ${model.name} v${dashboard.modelRevision}; v${model.revision} is available. Updating validates every tile and slicer before saving.`;
+    const review = dashboard.tiles.some(tile => tile.measure) ? ' Reselect each saved measure before saving.' : '';
+    $('model-update-message').textContent = `This dashboard uses ${model.name} v${dashboard.modelRevision}. Updating to v${model.revision} validates every tile and slicer.${review}`;
     $('review-dashboard-model').href = `/schemoo?model=${encodeURIComponent(model.id)}`;
     $('update-dashboard-model').textContent = `Update to v${model.revision}${slicersDirty ? ' and apply filters' : ''}`;
   }
@@ -244,6 +245,12 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
 
   function renderTiles({ runId, resetFilters = false } = {}) {
     if (resetFilters) { slicersDirty = false; renderSlicers(); }
+    // An optional input can still apply on an individual tile. The shared
+    // projection deliberately omits which measures require which scopes.
+    const hasPrompts = dashboard.optionalFilters?.length && dashboard.tiles.some(tile => tile.kind !== 'detail' && !tile.measures?.length);
+    $('slicer-panel').querySelector('header .hint').textContent = hasPrompts
+      ? 'Activate a filter to edit its values. Turn it off before applying to use them only on tiles that require it.'
+      : 'Applies to every tile';
     const placeholder = slicersDirty ? 'Apply your filters to load this tile.'
       : modelNeedsUpdate() ? 'Waiting for a model update.'
       : filterIssues(slicerDraft).length ? 'Check the dashboard filters to load this tile.' : 'Open or refresh to load this tile.';

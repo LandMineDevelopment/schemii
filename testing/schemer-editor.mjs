@@ -13,6 +13,7 @@ const model = {
 };
 const dashboard = { id: 'a', name: 'First dashboard', modelId: 'm', modelRevision: 1, revision: 1, selections: {}, tiles: [] };
 let held, created, blocked = false, viewer = false, posts = 0;
+const updates = [];
 async function response(route, path) {
   const ok = json => route.fulfill({ json });
   if (path === '/api/v1/auth/me') return ok({ user: { username: 'test' },
@@ -26,8 +27,12 @@ async function response(route, path) {
   if (path === api) return ok({ dashboards: viewer && blocked ? [] : [dashboard, created].filter(Boolean)
     .map(({ id, name, tiles }) => ({ id, name, tileCount: tiles.length })) });
   if (path === api + '/a') {
+    const payload = route.request().postDataJSON();
+    updates.push(payload);
     await new Promise(resolve => { held = resolve; });
-    Object.assign(dashboard, route.request().postDataJSON(), { revision: dashboard.revision + 1 });
+    const { removedMeasureTileIds, ...saved } = structuredClone(payload);
+    for (const tile of saved.tiles) if (tile.measure === null) delete tile.measure;
+    Object.assign(dashboard, saved, { revision: dashboard.revision + 1 });
     return ok(dashboard);
   }
   if (path.endsWith('/context')) {
@@ -162,6 +167,131 @@ await offlineReport(response, async page => {
   await button('Save name').click();
   await finishSave();
   await expect(page.locator('#dashboard-name')).toHaveText('Current dashboard');
+
+  const field = column => ({ table: 'o', column });
+  const date = field('ordered_at');
+  columns.push({ name: date.column, family: 'date' });
+  const measure = { id: 'sales', label: 'Net sales', aggregate: 'sum', visibility: 'visible',
+    input: { ...field('spend'), family: 'integer' }, dimensions: [field('status'), date], requiredScopeIds: ['minimum'] };
+  model.definition.measures = [measure, { ...measure, id: 'hidden', label: 'Secret', visibility: 'hidden' }];
+  model.definition.scopes = [{ id: 'minimum', label: 'Minimum order', kind: 'required', requirement: 'optional',
+    alternatives: [{ id: 'above', inputs: [{ id: 'amount', label: 'Amount', type: 'integer' }],
+      conditions: [{ ...field('spend'), operator: 'gte', parameterId: 'amount' }] }] }];
+  dashboard.optionalFilters = ['minimum'];
+  const prompt = { minimum: { alternativeId: 'above', active: false, values: { amount: '5' } } };
+  dashboard.selections = structuredClone(prompt);
+  dashboard.tiles.length = 1;
+  const filters = [{ mode: 'rows', conditions: [{ ...field('status'), operator: 'eq', value: 'paid' }] }];
+  Object.assign(dashboard.tiles[0], { timeAnalysis: { ...date, granularity: 'month', comparison: 'none', timezone: 'UTC' },
+    reportFilters: structuredClone(filters), detailFields: [field('spend')] });
+  dashboard.tiles[0].dimensions.push({ ...date, aggregate: 'none' }, { ...field('id'), aggregate: 'none' });
+  await page.reload();
+  await button('Edit Status').press('Enter');
+  const picker = page.getByRole('combobox', { name: 'Saved measure' });
+  await picker.focus();
+  await expect(page.getByRole('option').locator('strong')).toHaveText(['Inline fields', 'Net sales']);
+  await choose('Saved measure', 'Net sales');
+  await page.locator('.ui-confirmation').getByText('Cancel').click();
+  await expect(picker).toHaveValue('Inline fields');
+  await expect(page.getByRole('combobox', { name: 'Dimension 2 group by' })).toHaveValue('Month');
+  await choose('Saved measure', 'Net sales');
+  await button('Use measure').click();
+  await expect(page.locator('.tile-editor [role=alert]')).toContainText('incompatible dimensions');
+  await expect(page.locator('.tile-measure')).toContainText('Minimum order');
+  await expect(page.locator('[data-field-list=measures], .time-analysis-settings')).toHaveCount(0);
+  await button('Remove Dimensions 3').press('Enter');
+  await expect(page.locator('.tile-editor [role=alert]')).toBeEmpty();
+  await expect(page.locator('.tile-editor-body')).toContainText('3 of 64 distinct');
+  await page.getByRole('combobox', { name: 'Add dimensions' }).focus();
+  await expect(page.getByRole('option').locator('strong')).toHaveText(['Orders · status', 'Orders · ordered_at']);
+  await page.keyboard.press('Escape');
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/saved-desktop.png' });
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  const pinned = structuredClone(dashboard.tiles[0]);
+  assert.deepEqual(pinned.measure, { id: 'sales', modelRevision: 2 });
+  assert.deepEqual(pinned.measures, []);
+  assert.deepEqual(pinned.dimensions.map(item => item.column), ['status', 'ordered_at']);
+  assert.deepEqual(pinned.reportFilters, filters);
+  assert.equal(pinned.timeAnalysis, undefined);
+  assert.deepEqual(dashboard.selections, prompt);
+
+  await button('Add tile').click();
+  await page.getByLabel('Tile title').fill('Total sales');
+  await choose('Analytics view', 'KPI');
+  await choose('Saved measure', 'Net sales');
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  assert.deepEqual(dashboard.tiles[0], pinned);
+  assert.deepEqual(dashboard.tiles[1].measure, pinned.measure);
+  // A measure can force an optional rule. Its prompt must be editable
+  // without applying the filter globally to other tiles.
+  await button('Filters').click();
+  const activate = page.getByRole('checkbox', { name: 'Activate Minimum order' });
+  await activate.check();
+  await page.getByLabel('Minimum order: Amount').fill('8');
+  await activate.uncheck();
+  await button('Apply filters').click();
+  await expect.poll(() => typeof held).toBe('function');
+  held(); held = null;
+  await expect(button('Apply filters')).toBeEnabled();
+  prompt.minimum.values.amount = '8';
+  assert.deepEqual(dashboard.selections, prompt);
+  assert.deepEqual(dashboard.tiles[0], pinned);
+  const before = updates.length;
+  model.revision = 3;
+  measure.label = 'Recognized sales';
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await button('Edit Status').press('Enter');
+  await expect(update).toBeFocused();
+  await update.press('Enter');
+  await button('Next repair').press('Enter');
+  await expect(picker).toHaveValue('');
+  await expect(page.locator('.tile-measure')).toContainText('Recognized sales');
+  await expect(page.getByRole('combobox', { name: 'Add dimensions' })).toBeDisabled();
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/reselect-phone.png' });
+  await choose('Saved measure', 'Recognized sales');
+  await button('Next repair').press('Enter');
+  await expect(page.getByLabel('Tile title')).toHaveValue('Total sales');
+  const apply = page.locator('.tile-editor').getByRole('button', { name: 'Update to v3' });
+  await apply.press('Enter');
+  await expect(page.locator('.tile-editor [role=alert]')).toContainText('Choose a saved measure again');
+  assert.equal(updates.length, before);
+  await choose('Saved measure', 'Recognized sales');
+  await apply.press('Enter');
+  await finishSave();
+  assert.equal(updates.length, before + 1);
+  assert.equal(dashboard.modelRevision, 3);
+  assert.deepEqual(dashboard.selections, prompt);
+  for (const tile of dashboard.tiles) assert.deepEqual(tile.measure, { id: 'sales', modelRevision: 3 });
+
+  await button('Edit Status').press('Enter');
+  await choose('Analytics view', 'Detail report');
+  await page.locator('.ui-confirmation').getByText('Cancel').click();
+  await expect(picker).toHaveValue('Recognized sales');
+  await expect(page.getByRole('combobox', { name: 'Analytics view' })).toHaveValue('Bar chart');
+  await choose('Saved measure', 'Inline fields');
+  await choose('Add measures', 'spend');
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  const conversion = updates.at(-1);
+  assert.equal(conversion.tiles[0].measure, null);
+  assert.equal(conversion.tiles[0].id, pinned.id);
+  assert.equal(conversion.removedMeasureTileIds, undefined);
+  const removing = dashboard.tiles[1].id;
+  await page.reload();
+  await page.getByLabel('More actions for Total sales').click();
+  await button('Delete tile').click();
+  await page.locator('.ui-confirmation').getByText('Delete tile', { exact: true }).click();
+  await expect.poll(() => typeof held).toBe('function');
+  held(); held = null;
+  await expect(page.locator('.ui-confirmation')).toHaveCount(0);
+  assert.equal(updates.length, before + 3);
+  assert.deepEqual(updates.at(-1).removedMeasureTileIds, [removing]);
+  assert.deepEqual(updates.at(-1).tiles.map(tile => tile.id), [pinned.id]);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  console.log('Saved measures, prompts, date compatibility, guarded reselection, clear and atomic removal passed.');
   await button('Create dashboard').click();
   await page.getByLabel('Dashboard name').fill('Archive list');
   await choose('Schemoo model', 'Order books');

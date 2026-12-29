@@ -42,7 +42,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
 
   function updateDashboardModel() {
     if (!report.dashboard || report.saving || !modelNeedsUpdate() || !report.editable) return;
-    const repairs = report.dashboard.tiles.filter(needsTileRepair);
+    const repairs = report.dashboard.tiles.filter(tile => needsTileRepair(tile, report.model));
     if (repairs.length) configureTiles(repairs, saveModelUpdate, $('update-dashboard-model').textContent);
     else void saveModelUpdate();
   }
@@ -74,13 +74,13 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   function editTile(tile) {
     const { model, dashboard } = report;
     if (!model || report.saving) return;
-    if (modelNeedsUpdate() && dashboard.tiles.some(needsTileRepair)) {
+    if (modelNeedsUpdate() && (model.definition.measures?.length || dashboard.tiles.some(item => needsTileRepair(item, model)))) {
       const button = $('update-dashboard-model');
       message(`Choose “${button.textContent}” to repair tiles and update the dashboard together.`);
       button.focus();
       return;
     }
-    const queue = [tile, ...dashboard.tiles.filter(item => item.id !== tile.id && needsTileRepair(item))];
+    const queue = [tile, ...dashboard.tiles.filter(item => item.id !== tile.id && needsTileRepair(item, model))];
     configureTiles(queue, async (tiles, edited) => {
       const saved = await update({ tiles });
       if (saved !== report.dashboard) return;
@@ -127,13 +127,26 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     } catch (error) { if (report.dashboard) message(error.message); }
   }
   async function deleteTile(tile) {
-    await confirmAction({ title: 'Delete tile?', message: `Remove “${tile.title}” from this dashboard?`, details: 'The model and database data are kept.', confirmLabel: 'Delete tile', onConfirm: async () => {
-      if (await update({ tiles: report.dashboard.tiles.filter(t => t.id !== tile.id) }) === report.dashboard) renderTiles();
-    } });
+    const origin = report.dashboard;
+    await confirmAction({
+      title: 'Delete tile?', message: `Remove “${tile.title}” from this dashboard?`,
+      details: tile.measure ? 'The saved measure stays in the model.' : 'The model and database data are kept.',
+      confirmLabel: 'Delete tile', onConfirm: async () => {
+        if (report.dashboard !== origin) throw new Error('The dashboard changed. Review the tile before deleting it.');
+        const patch = { tiles: origin.tiles.filter(t => t.id !== tile.id) };
+        if (tile.measure) patch.removedMeasureTileIds = [tile.id];
+        if (await update(patch) === report.dashboard) renderTiles();
+      },
+    });
   }
 
   async function dashboardDialog(mode = 'create') {
     if (report.saving || !checkLeave()) return;
+    if (mode === 'duplicate' && modelNeedsUpdate() && report.dashboard.tiles.some(tile => tile.measure)) {
+      message('Update the dashboard and review its saved measures before duplicating it.');
+      $('update-dashboard-model').focus();
+      return;
+    }
     let modelList;
     if (mode === 'create') {
       const saving = beginSave();
@@ -203,7 +216,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     const selected = new Set(origin.optionalFilters || []);
     const dialog = element('dialog', { className: 'ui-dialog dashboard-dialog', attrs: { 'aria-label': 'Choose dashboard filters' } });
     const body = element('div', { className: 'dialog-form dashboard-filter-options' });
-    body.append(element('p', { className: 'hint', text: 'Choose which optional model filters viewers may activate. Inactive filters do not affect dashboard queries.' }));
+    body.append(element('p', { className: 'hint', text: 'Choose which optional filters viewers can use. A saved measure can require a filter even when it is off for the dashboard.' }));
     if (!available.length) body.append(element('p', { className: 'empty-state', text: 'This model has no optional dashboard filters. Mark a model filter optional in Schemoo first.' }));
     for (const scope of available) {
       const checkbox = element('input', { attrs: { type: 'checkbox', 'aria-label': `Offer ${scope.label || scope.id}` } }); checkbox.checked = selected.has(scope.id);

@@ -246,6 +246,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .tile-editor-body > p { margin-bottom: 10px; }
 .field-section { margin: 16px 0 20px; }
 .field-section h3 { margin-bottom: 8px; }
+.tile-measure .hint { margin-top: 6px; overflow-wrap: anywhere; }
 .field-output { display: grid; grid-template-columns: minmax(0,1fr) minmax(130px,.65fr) auto; gap: 10px; padding: 9px 0; align-items: center; border-bottom: 1px solid var(--line); }
 .tile-basics input::placeholder { color: var(--faint); opacity: 1; }
 .field-output:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -344,6 +345,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .data-grid .sort-column { column-gap: 4px; grid-template-columns: minmax(min-content,1fr) 12px; }
   .data-grid .sort-column strong { overflow-wrap: break-word; }
   .tile-basics, .time-analysis-controls { grid-template-columns: minmax(0,1fr); gap: 10px; padding: 12px; }
+  .tile-editor .ui-searchable-select input { min-height: 42px; font-size: 16px; }
   .editor-tabs { justify-self: stretch; margin: 0 12px 12px; }
   .editor-tabs .ui-button { flex: 1; padding-inline: 3px; min-height: 44px; white-space: normal; overflow-wrap: anywhere; text-wrap: balance; font-size: var(--ui-type-label); }
   .tile-editor-body, .expanded-chart-body { padding: 12px; }
