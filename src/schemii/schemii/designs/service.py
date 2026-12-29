@@ -135,7 +135,16 @@ def export_design(
 ) -> SchemiiDesignExport:
     """Render a saved authored design in its versioned download envelope."""
     media_type: Literal["application/json", "application/sql"]
-    if request.format == "schemii_json":
+    stem = f"schemii-{design.workspace_id}"
+    if request.format == "schemii_handoff":
+        from .handoff import export_handoff
+
+        dialect = DesignService.authored(design.content).dialect
+        content = export_handoff(dialect, design, namespace, workspace)
+        stem = "schemii-handoff"
+        extension = "json"
+        media_type = "application/json"
+    elif request.format == "schemii_json":
         document = {
             "formatVersion": 1,
             "workspaceId": design.workspace_id,
@@ -182,7 +191,7 @@ def export_design(
     return SchemiiDesignExport(
         workspace_id=design.workspace_id,
         design_revision=design.revision,
-        file_name=f"schemii-{design.workspace_id}-r{design.revision}.{extension}",
+        file_name=f"{stem}-r{design.revision}.{extension}",
         media_type=media_type,
         content=content,
         sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),

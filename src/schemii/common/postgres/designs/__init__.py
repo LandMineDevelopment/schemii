@@ -13,6 +13,7 @@ from schemii.common.backends.design import (
 
 from ..models import _validate_identifier
 from .export import creation_sql
+from .handoff import creation_plan
 from .importer import import_design
 from .validation import validate_content
 
@@ -21,6 +22,7 @@ class Designs:
     """Version one uses full replacements of authored, source-derived content."""
 
     import_design = staticmethod(import_design)
+    creation_plan = staticmethod(creation_plan)
     validate_identifier = staticmethod(_validate_identifier)
 
     @staticmethod
