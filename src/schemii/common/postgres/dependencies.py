@@ -17,7 +17,7 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 
-from .references import SourceReferences, ViewReads
+from .references import QueryReads, SourceReferences, object_inputs
 from .schema_source import (
     SchemaSourceError,
     expression_column_names,
@@ -82,7 +82,7 @@ class Dependencies:
         self.relations = self.views | self.tables
         self.indexes = {i.name for table in content.tables for i in table.indexes}
         self.indexes.update(k.name for table in content.tables for k in table.keys)
-        self.reads: dict[str, ViewReads] = {}
+        self.reads: dict[str, QueryReads] = {}
         self.objects: dict[str, ObjectDependencies] = {}
         self.parameters: dict[str, tuple] = {}
         self._declarations: dict[
@@ -91,7 +91,8 @@ class Dependencies:
         ] = {}
         self._columns: dict[tuple[str, str | None, bool], SourceReferences] = {}
         self._table_owners: dict[str, list[ObjectDependencies]] = {}
-        graph: dict[str, set[str]] = {}
+        domains: dict[str, ast.TypeName] = {}
+        definitions = []
         for item in content.types:
             try:
                 statement = parse_type_statement(item.definition)
@@ -100,11 +101,17 @@ class Dependencies:
                     raise ValueError("The declared type identity changed")
                 refs = SourceReferences()
                 refs(statement)
+                if isinstance(statement, ast.CreateDomainStmt):
+                    domains[item.name] = statement.typeName
+                definitions.append((item, refs))
             except (ValueError, RecursionError) as error:
                 raise DesignValidationError(
                     f"Cannot generate SQL for types.{item.name}. {error}",
                     details={"object": f"types.{item.name}"},
                 ) from error
+        self.inputs = object_inputs(domains, namespace)
+        graph: dict[str, set[str]] = {}
+        for item, refs in definitions:
             uses = self.record(item.id, f"types.{item.name}", refs)
             graph[item.name] = uses.types & self.types
         self.type_order = _order(graph, "types")
@@ -145,8 +152,13 @@ class Dependencies:
             resolve("type", parts)
         for parts in refs.relations:
             resolve("relation", parts)
-        if refs.unsupported:
-            uses.unsupported = min(refs.unsupported)
+        for kind, binding in refs.bindings(self.inputs):
+            if binding is None:
+                uses.unsupported = min(uses.unsupported or kind, kind)
+            else:
+                resolve("relation" if kind == "regclass" else "type", binding)
+        if isinstance(refs, QueryReads):
+            self.reads[owner] = refs
         return uses
 
     def table_sources(self, table: DesignTable) -> set[str]:
@@ -232,7 +244,13 @@ class Dependencies:
                     details={"object": path},
                 )
             statement = parsed[0].stmt
-            refs = SourceReferences()
+            # PostgreSQL binds SQL-standard bodies at definition time. Quoted
+            # bodies remain opaque, even if the string contains a SELECT.
+            refs = (
+                QueryReads(self.namespace)
+                if isinstance(statement, ast.CreateFunctionStmt) and statement.sql_body
+                else SourceReferences()
+            )
             refs(statement)
             self._declarations[key] = statement, refs
         statement, refs = self._declarations[key]
@@ -288,7 +306,7 @@ class Dependencies:
         )
 
         cache = (
-            {v.definition: previous.reads[v.name] for v in previous.content.views}
+            {v.definition: previous.reads[v.id] for v in previous.content.views}
             if previous
             else {}
         )
@@ -307,8 +325,7 @@ class Dependencies:
                         "code": "invalid_view_definition",
                     },
                 ) from error
-            reads = self.reads[view.name] = cache[view.definition]
-            uses = self.record(view.id, f"views.{view.name}", reads)
+            uses = self.record(view.id, f"views.{view.name}", cache[view.definition])
             graph[view.name] = self.views & (uses.types | uses.relations)
         self.view_order = _order(graph, "views")
         for owner in self.objects.values():

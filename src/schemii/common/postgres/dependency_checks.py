@@ -20,8 +20,8 @@ def _check_columns(
     desired: Dependencies,
     live_tables: dict[str, DesignTable],
 ) -> None:
-    """A surviving view still binds the old shape. New SQL sees the final shape."""
-    if not desired.reads:
+    """Existing queries bind the old shape. New SQL sees the final shape."""
+    if not live.reads and not desired.reads:
         return
     removed: dict[str, set[str]] = {}
     missing: dict[str, set[str]] = {}
@@ -37,16 +37,20 @@ def _check_columns(
     if not removed:
         return
 
-    kept_views = {v.id for v in desired.content.views}
     for facts, candidates in ((live, removed), (desired, missing)):
-        for view in facts.content.views:
-            if view.id not in kept_views:
+        for owner, reads in facts.reads.items():
+            if owner not in desired.objects:
                 continue
-            reads = facts.reads[view.name]
+            uses = facts.objects[owner]
+            # A typed composite can be dereferenced without a FROM clause.
+            for name in sorted(uses.types & candidates.keys()):
+                fields = candidates[name] & reads.fields
+                if fields:
+                    _blocked(uses.path, f"{name}.{min(fields)}")
             for name, alias in sorted(reads.sources):
                 for column in sorted(candidates.get(name, ())):
                     if reads.reads(alias, column, whole_rows=facts is live):
-                        _blocked(f"views.{view.name}", f"{name}.{column}")
+                        _blocked(uses.path, f"{name}.{column}")
 
 
 def prepare_migration(

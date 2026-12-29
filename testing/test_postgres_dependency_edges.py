@@ -21,6 +21,12 @@ def two_columns():
     return design
 
 
+def function(definition):
+    return DesignFunction.model_validate(
+        dict(id="routine_" + "1" * 32, definition=definition)
+    )
+
+
 def expression_table(kind, target="books.d"):
     expr = f"CAST(label AS {target})"
     if kind == "checks":
@@ -273,6 +279,10 @@ class PostgreSQLDependencyEdges(TestCase):
             "WITH x AS (SELECT * FROM books.items) SELECT x.{} FROM x",
             "SELECT q.{} FROM (SELECT i.* FROM books.items i) q",
             "SELECT (i).{} FROM books.items i",
+            "SELECT (q.r).{} FROM (SELECT i AS r FROM books.items i) q",
+            "WITH q AS (SELECT i AS r FROM items i) SELECT (r).{} FROM q",
+            "SELECT (NULL::books.items).{}",
+            "SELECT ((SELECT i FROM items i LIMIT 1)).{}",
             "SELECT q.{} FROM (SELECT (i).* FROM books.items i) q",
             "SELECT i.{} FROM items i TABLESAMPLE SYSTEM (10)",
             "WITH x AS (SELECT * FROM items), y AS (SELECT * FROM x) SELECT q.{} FROM y q",
@@ -287,6 +297,7 @@ class PostgreSQLDependencyEdges(TestCase):
         for sql in (
             "SELECT * FROM (SELECT * FROM items) q",
             "SELECT o.label FROM (SELECT * FROM items) q, other.orders o",
+            "SELECT (NULL::other.items).label FROM items i",
             "SELECT q.label FROM (SELECT id AS label FROM items) q",
             "WITH x AS (SELECT i.* FROM items i) SELECT i.label FROM other.orders i, x",
         ):
@@ -368,26 +379,92 @@ class PostgreSQLDependencyEdges(TestCase):
 
     def test_routine_view_binding_is_refused_in_both_directions(self):
         def routine(arg, result="integer"):
-            return DesignFunction.model_validate(
-                dict(
-                    id="routine_" + "1" * 32,
-                    definition=f"CREATE FUNCTION inspect_row(r {arg}) RETURNS {result} LANGUAGE sql AS $$ SELECT 1 $$",
-                )
+            return function(
+                f"CREATE FUNCTION inspect_row(r {arg}) RETURNS {result} LANGUAGE sql AS $$ SELECT 1 $$"
             )
 
         design = SchemiiDesignContent(views=[view(1, "z", "SELECT 1 AS n")])
-        for function in (routine("books.z"), routine("int", "books.z")):
-            design.functions = [function]
+        for declaration in (routine("books.z"), routine("int", "books.z")):
+            design.functions = [declaration]
             self.refused(design, "functions.inspect_row", "view z")
             self.blocked(EMPTY, design, "functions.inspect_row", "view z")
         design.functions = [routine("other.z")]
         for text in (export(design), review(design).steps[0].sql):
             self.assertIn('type "other"."z"', text)
-        design.functions = [routine("integer")]
-        design.functions[0].definition = design.functions[0].definition.replace(
-            "SELECT 1", "SELECT count(*)::int FROM books.z"
-        )
-        self.assertFalse(review(design).blockers)
+
+    def test_parsed_routine_bodies_bind_relations_at_creation(self):
+        signature = "CREATE FUNCTION f() RETURNS integer LANGUAGE SQL "
+        design = SchemiiDesignContent(views=[view(1, "z", "SELECT 1 AS n")])
+        for body in (
+            "BEGIN ATOMIC SELECT n FROM books.z; END",
+            "RETURN (SELECT n FROM books.z)",
+        ):
+            with self.subTest(body=body):
+                design.functions = [function(signature + body)]
+                self.refused(design, "functions.f", "view z")
+                missing = SchemiiDesignContent(functions=design.functions)
+                self.blocked(missing, design, "functions.f", "view z")
+                for sql in (export(missing), review(missing).steps[0].sql):
+                    self.assertIn('relation "books"."z"', sql)
+        for body in (
+            "AS $$ SELECT n FROM books.z $$",
+            "BEGIN ATOMIC WITH z AS (SELECT 1 AS n) SELECT n FROM z; END",
+        ):
+            design.functions = [function(signature + body)]
+            self.assertFalse(review(design).blockers)
+            self.assertNotIn("prerequisite", export(design))
+        live = two_columns()
+        desired = live.model_copy(deep=True)
+        desired.tables[0].columns.pop(0)
+        desired.functions = [
+            function(signature + "RETURN (SELECT length(label) FROM items)")
+        ]
+        self.blocked(desired, live, "functions.f", "items.label")
+        live.functions = desired.functions
+        desired.functions = [function(signature + "AS $$ SELECT 1 $$")]
+        self.blocked(desired, live, "functions.f", "items.label")
+        desired.functions = []
+        self.assertFalse(review(desired, live).blockers)
+
+    def test_domains_inherit_object_bindings_through_aliases(self):
+        for kind in ("regtype", "regclass"):
+            with self.subTest(kind=kind):
+                types = [
+                    design_type(1, "CREATE DOMAIN lookup AS base"),
+                    design_type(2, f"CREATE DOMAIN base AS pg_catalog.{kind}"),
+                ]
+                design = SchemiiDesignContent(
+                    types=types,
+                    views=[
+                        view(1, "a", "SELECT 'books.z'::books.lookup AS ref"),
+                        view(2, "z", "SELECT 1 AS n"),
+                    ],
+                )
+                sql = export(design, True)
+                self.assertLess(
+                    sql.index('CREATE VIEW "z"'), sql.index('CREATE VIEW "a"')
+                )
+                for plan, expected in [
+                    (review(design), ["views.z", "views.a"]),
+                    (review(EMPTY, design), ["views.a", "views.z"]),
+                ]:
+                    self.assertEqual(
+                        [s.object_path for s in plan.steps if s.object_kind == "view"],
+                        expected,
+                    )
+                self.blocked(
+                    design.model_copy(update={"views": design.views[:1]}),
+                    design,
+                    "views.a",
+                    "z",
+                )
+                column = table_design(
+                    "lookup", column={"defaultExpression": "'books.z'"}
+                )
+                column.types = types
+                self.assertIn('"books"."z"', export(column))
+                column.views = design.views[1:]
+                self.refused(column, "items.label", "view z")
 
     def test_trigger_when_holds_type_until_detached(self):
         def trigger(target):

@@ -154,9 +154,10 @@ def dependent_views_by_column(
                 candidates.setdefault(table.name, set()).add((column.name, column.id))
     result: dict[str, set[str]] = {}
     for facts in (live, desired):
-        for name, reads in facts.reads.items():
+        for view in facts.content.views:
+            reads = facts.reads[view.id]
             for table_name, alias in reads.sources:
                 for column_name, column_id in candidates.get(table_name, ()):
                     if reads.reads(alias, column_name):
-                        result.setdefault(column_id, set()).add(name)
+                        result.setdefault(column_id, set()).add(view.name)
     return result

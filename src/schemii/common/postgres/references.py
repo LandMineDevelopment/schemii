@@ -71,65 +71,88 @@ _REGCLASS_FIRST = frozenset(
 _REGTYPE_FIRST = {"pg_basetype", "regtypeout", "regtypesend"}
 
 
-def _catalog_name(names) -> str | None:
-    parts = tuple(part.sval for part in names or ())
-    return parts[-1] if parts and parts[:-1] in ((), ("pg_catalog",)) else None
+def object_inputs(
+    domains: dict[str, ast.TypeName], namespace: str | None
+) -> dict[tuple[str, ...], str]:
+    """Domains share their base type's input function, regardless of declaration order."""
+    children: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    for name, base in domains.items():
+        children[tuple(part.sval for part in base.names or ())].append(name)
+    inputs: dict[tuple[str, ...], str] = {
+        (kind,): kind for kind in ("regclass", "regtype")
+    }
+    inputs.update({("pg_catalog", kind): kind for kind in inputs.values()})
+    pending = list(inputs)
+    while pending:
+        key = pending.pop()
+        for name in children.pop(key, ()):
+            aliases: list[tuple[str, ...]] = [(name,)]
+            if namespace:
+                aliases.append((namespace, name))
+            for alias in aliases:
+                inputs[alias] = inputs[key]
+                pending.append(alias)
+    return inputs
 
 
 class SourceReferences(Visitor):
     def __init__(self) -> None:
         self.types: set[tuple[str, ...]] = set()
         self.relations: set[tuple[str, ...]] = set()
-        self.unsupported: set[str] = set()
+        self.inputs: set[tuple[tuple[str, ...], str | None]] = set()
 
-    def _binding(self, kind, arg):
-        if kind not in {"regclass", "regtype"}:
-            return
+    def _binding(self, parts, arg):
         if isinstance(arg, ast.A_Const) and arg.isnull:
             return
         value = arg.val if isinstance(arg, ast.A_Const) else None
-        name = _bound_name(kind, value.sval if isinstance(value, ast.String) else None)
-        if name is None:
-            self.unsupported.add(kind)
-        elif kind == "regclass":
-            self.relations.add(name)
-        else:
-            self.types.add(name)
+        self.inputs.add((parts, value.sval if isinstance(value, ast.String) else None))
 
-    def _default(self, declared, value):
-        if isinstance(value, ast.A_Const):
-            self._binding(
-                _catalog_name(declared.names), None if declared.arrayBounds else value
-            )
+    def bindings(self, inputs):
+        # Resolve against each schema separately. Identical SQL on either
+        # side of a migration can have a different domain definition.
+        for parts, value in self.inputs:
+            if kind := inputs.get(parts):
+                yield kind, _bound_name(kind, value)
+
+    def _coerce(self, declared, value):
+        parts = tuple(part.sval for part in declared.names or ())
+        self._binding(parts, None if declared.arrayBounds else value)
 
     def visit_ColumnDef(self, ancestors, node):
         for constraint in node.constraints or ():
-            if constraint.contype == ConstrType.CONSTR_DEFAULT:
-                self._default(node.typeName, constraint.raw_expr)
+            if constraint.contype == ConstrType.CONSTR_DEFAULT and isinstance(
+                constraint.raw_expr, ast.A_Const
+            ):
+                self._coerce(node.typeName, constraint.raw_expr)
 
     visit_CreateDomainStmt = visit_ColumnDef
 
     def visit_FunctionParameter(self, ancestors, node):
-        self._default(node.argType, node.defexpr)
+        if isinstance(node.defexpr, ast.A_Const):
+            self._coerce(node.argType, node.defexpr)
 
     def visit_TypeCast(self, ancestors, node):
-        self._binding(
-            _catalog_name(node.typeName.names),
-            None if node.typeName.arrayBounds else node.arg,
-        )
+        self._coerce(node.typeName, node.arg)
 
     def visit_FuncCall(self, ancestors, node):
         args = node.args or ()
         if not args:
             return
-        name = _catalog_name(node.funcname)
-        if name in {"regclass", "regtype"} and len(args) == 1:
-            self._binding(name, args[0])
+        parts = tuple(part.sval for part in node.funcname)
+        name = parts[-1] if parts[:-1] in ((), ("pg_catalog",)) else None
+        if (
+            len(args) == 1
+            and name not in _REGCLASS_FIRST
+            and name not in _REGTYPE_FIRST
+        ):
+            # A type cast can also use function syntax. Only matching object
+            # input types in this design will bind an argument.
+            self._binding(parts, args[0])
         elif name in _REGCLASS_FIRST or name in _REGTYPE_FIRST:
             kind = "regclass" if name in _REGCLASS_FIRST else "regtype"
             for index in (0, 2) if name == "pg_nextoid" else (0,):
                 if index < len(args) and isinstance(args[index], ast.A_Const):
-                    self._binding(kind, args[index])
+                    self._binding((kind,), args[index])
 
     def visit_TypeName(self, ancestors, node):
         if node.names:
@@ -140,7 +163,7 @@ class SourceReferences(Visitor):
 _Source = tuple[int, str]
 
 
-class ViewReads(SourceReferences):
+class QueryReads(SourceReferences):
     """Follow named reads through wildcard projections without expanding a schema."""
 
     def __init__(self, namespace: str | None) -> None:
@@ -149,6 +172,7 @@ class ViewReads(SourceReferences):
         self.sources: set[tuple[str, _Source]] = set()
         self.columns: dict[_Source, set[str]] = defaultdict(set)
         self.whole: set[_Source] = set()
+        self.fields: set[str] = set()
         self._outputs: dict[_Source, set[_Source]] = defaultdict(set)
         self._positional: set[_Source] = set()
         self._aliases: dict[int, set[str]] = defaultdict(set)
@@ -168,10 +192,12 @@ class ViewReads(SourceReferences):
                 pending.extend((item.larg, item.rarg))
 
     def _source(self, ancestors, node, default="") -> _Source:
-        scope = id(ancestors.find_nearest(ast.SelectStmt).node)
+        select = ancestors.find_nearest(ast.SelectStmt)
+        scope = id(select.node if select else self.root)
         key = (scope, node.alias.aliasname if node.alias else default)
         self._outputs[key].add((scope, ""))
-        if node.alias and node.alias.colnames:
+        # Non-SELECT statements in SQL-standard routines can write by position.
+        if not select or (node.alias and node.alias.colnames):
             self._positional.add(key)
         return key
 
@@ -218,6 +244,13 @@ class ViewReads(SourceReferences):
     def visit_RangeSubselect(self, ancestors, node):
         self._projection(node.subquery, self._source(ancestors, node))
 
+    def visit_A_Indirection(self, ancestors, node):
+        # A projected row can be renamed by each subquery. Keep explicit field
+        # reads even when the final query is allowed to re-expand a wildcard.
+        for part in node.indirection:
+            if isinstance(part, ast.String) and part.sval is not None:
+                self.fields.add(part.sval)
+
     def visit_ColumnRef(self, ancestors, node):
         *prefix, field = node.fields
         owner = prefix[-1].sval if prefix else ""
@@ -231,7 +264,11 @@ class ViewReads(SourceReferences):
             stmt = ancestors.node
             if isinstance(stmt, ast.SelectStmt):
                 # (i).field may dereference a row alias or a composite column.
-                if indirect and field.sval in self._aliases[id(stmt)]:
+                if (
+                    indirect
+                    and isinstance(field, ast.String)
+                    and field.sval in self._aliases[id(stmt)]
+                ):
                     owner, field = field.sval, parent.indirection[0]
                 key = (id(stmt), owner)
                 if isinstance(field, ast.A_Star):
@@ -245,7 +282,8 @@ class ViewReads(SourceReferences):
             ancestors = ancestors.parent
 
     def visit_JoinExpr(self, ancestors, node):
-        scope = id(ancestors.find_nearest(ast.SelectStmt).node)
+        select = ancestors.find_nearest(ast.SelectStmt)
+        scope = id(select.node if select else self.root)
         key = (scope, "")
         if node.alias:
             self._outputs[key].add((scope, node.alias.aliasname))
@@ -267,8 +305,10 @@ class ViewReads(SourceReferences):
             scope, alias = key
             if key in self._positional or column in self.columns.get(key, ()):
                 return True
-            if whole_rows and (
-                key in self.whole or alias in self.columns.get((scope, ""), ())
+            if whole_rows and key in self.whole:
+                return True
+            if (whole_rows or column in self.fields) and alias in self.columns.get(
+                (scope, ""), ()
             ):
                 return True
             pending.extend(self._outputs.get(key, ()))

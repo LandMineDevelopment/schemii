@@ -11,7 +11,7 @@ from pglast.parser import ParseError
 from pglast.stream import RawStream
 from pglast.visitors import Visitor
 
-from .references import SourceReferences, ViewReads
+from .references import QueryReads, SourceReferences
 
 
 class SchemaSourceError(ValueError):
@@ -63,12 +63,12 @@ class IndexSource:
     predicate: str | None
 
 
-def physical_relations(definition: str, namespace: str | None) -> ViewReads:
+def physical_relations(definition: str, namespace: str | None) -> QueryReads:
     """Collect physical sources, aliases, columns and casts in the same scope."""
     statements = parse_sql(definition)
     if len(statements) != 1 or not isinstance(statements[0].stmt, ast.SelectStmt):
         raise SchemaSourceError("Expected one PostgreSQL SELECT query")
-    reads = ViewReads(namespace)
+    reads = QueryReads(namespace)
     reads(statements)
     return reads
 
@@ -223,7 +223,7 @@ def expression_column_names(
     if references is not None:
         references.types.update(columns.types)
         references.relations.update(columns.relations)
-        references.unsupported.update(columns.unsupported)
+        references.inputs.update(columns.inputs)
     return columns.names
 
 
