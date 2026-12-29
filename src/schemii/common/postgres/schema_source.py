@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 
-from pglast import ast, parse_sql
+from pglast import ast, parse_sql, scan
 from pglast.enums import ConstrType, SortByDir, SortByNulls
 from pglast.parser import ParseError
 from pglast.stream import RawStream
@@ -13,6 +14,29 @@ from pglast.visitors import Visitor
 
 class SchemaSourceError(ValueError):
     """A catalog definition cannot be represented by the shared design model."""
+
+
+class UnsupportedModifier(SchemaSourceError):
+    """Dropping this modifier would change the meaning of exported SQL."""
+
+
+def _constraint_tokens(definition: str) -> list[str]:
+    """Recognize modifiers even when newer syntax exceeds the bundled parser."""
+    try:
+        return [
+            token.name for token in scan(definition)
+            if token.name not in {"C_COMMENT", "SQL_COMMENT"}
+        ]
+    except ParseError as error:
+        raise SchemaSourceError("The PostgreSQL constraint could not be read") from error
+
+
+def validate_key_source(definition: str) -> None:
+    """pg_get_constraintdef places the null policy before the key columns."""
+    if "DISTINCT" in definition.upper() and _constraint_tokens(definition)[:4] == [
+        "UNIQUE", "NULLS_P", "NOT", "DISTINCT"
+    ]:
+        raise UnsupportedModifier("The design cannot preserve UNIQUE NULLS NOT DISTINCT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +165,11 @@ def expression_column_names(
 def check_expression(definition: str) -> str:
     """Extract only the condition from pg_get_constraintdef CHECK output."""
 
+    # PostgreSQL 18 can append NOT ENFORCED, which older parsers reject.
+    if "INHERIT" in definition.upper() and ("NO", "INHERIT") in pairwise(
+        _constraint_tokens(definition)
+    ):
+        raise UnsupportedModifier("The design cannot preserve NO INHERIT on this check")
     try:
         statement = parse_sql(
             f"ALTER TABLE schemii_import ADD CONSTRAINT schemii_import {definition}"
@@ -171,12 +200,12 @@ def index_source(definition: str) -> IndexSource:
     statement = statements[0].stmt
     if not statement.idxname or not statement.relation.relname:
         raise SchemaSourceError("The PostgreSQL index identity could not be derived")
+    if statement.nulls_not_distinct:
+        raise UnsupportedModifier("The design cannot preserve NULLS NOT DISTINCT on this index")
     if statement.options:
         raise SchemaSourceError("Index storage parameters are not represented by the design index model")
     if statement.tableSpace:
         raise SchemaSourceError("Index tablespaces are not represented by the design index model")
-    if statement.nulls_not_distinct:
-        raise SchemaSourceError("NULLS NOT DISTINCT is not represented by the design index model")
 
     parameters = tuple(statement.indexParams or ())
     included_parameters = tuple(statement.indexIncludingParams or ())
