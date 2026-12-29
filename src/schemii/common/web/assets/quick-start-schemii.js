@@ -22,8 +22,20 @@ const connectionScene = shell({
 
 const workspaceScene = shell({
   action: "workspace",
-  body: `<div class="qs-s-empty"><strong>Open a workspace</strong><span>Choose a design, PostgreSQL schema or file diagram.</span></div><div class="qs-s-opened-workspace"><strong>${bookstoreWorkspace}</strong>${table("customers", ["◆ id · bigint", "full_name · varchar", "email · varchar"], "", "accent")}${table("books", ["◆ id · bigint", "title · varchar", "price · numeric"], "", "accent")}</div>`,
-  overlay: `<div class="qs-s-workspace-overlay">${miniDialog("Saved schema work", "Workspaces", `<div class="qs-s-workspace-form"><strong>New workspace</strong>${field("Workspace name", "Inventory design", "", "qs-s-workspace-name")}${field("Design source", '<span class="qs-s-local">Local design</span><span class="qs-s-postgres">PostgreSQL</span>', "workspace-type")}<div class="qs-s-target-fields">${field("Connection", '<span class="qs-s-unset">Select a connection</span><span class="qs-s-selected">Mercury Books</span>', "workspace-connection")}${field("Database", "schemii_test")}${field("Schema", '<span class="qs-s-unset">Find a schema</span><span class="qs-s-selected">bookstore</span>', "workspace-namespace")}</div><span class="qs-s-button primary"${target("open-database-schema")}><span class="qs-s-local-submit">Create design</span><span class="qs-s-postgres-submit">Open schema</span></span></div>`, "", "qs-s-workspaces-dialog")}</div>`,
+  body: `<div class="qs-s-empty"><strong>Open a workspace</strong><span>Choose a saved design, connection or local design.</span></div><div class="qs-s-opened-workspace"><strong>${bookstoreWorkspace}</strong>${table("customers", ["◆ id · bigint", "full_name · varchar", "email · varchar"], "", "accent")}${table("books", ["◆ id · bigint", "title · varchar", "price · numeric"], "", "accent")}</div>`,
+  overlay: `<div class="qs-s-workspace-overlay">${miniDialog("Saved schema work", "Workspaces", `<div class="qs-s-workspace-form">
+    <strong>New workspace</strong>
+    <div class="qs-s-source-list">
+      ${field("2 saved connections", "Archive · SQLITE · Read-only")}
+      ${field("", "Mercury Books · POSTGRESQL · postgres:5432", "workspace-connection")}
+      ${button("Local design")}
+    </div>
+    <div class="qs-s-target-fields">
+      ${field("Mercury Books · POSTGRESQL", "postgres:5432 · schemii_test")}
+      ${field("Schema", '<span class="qs-s-unset">Find a schema</span><span class="qs-s-selected">bookstore</span>', "workspace-namespace")}
+      ${button("Open schema", "open-database-schema", true)}
+    </div>
+  </div>`, "", "qs-s-workspaces-dialog")}</div>`,
   className: "qs-s-workspace-demo",
 });
 
@@ -81,18 +93,17 @@ export const guide = {
     },
     {
       title: "Create the right workspace",
-      text: "Open Workspaces from the folder button. Under New workspace, select PostgreSQL. Choose your connection (Mercury Books in this example), select bookstore under Schema and choose Open schema.",
-      tip: "The sample bookstore schema includes customers, books and book_catalog. For managed files, look for File diagrams in Workspaces.",
+      text: "In Workspaces, find New workspace and choose a saved connection by name and engine. For this PostgreSQL example, choose Mercury Books, select bookstore under Schema and choose Open schema.",
+      tip: "Choose a snapshot or working copy to open its diagram. Use File diagrams to reopen saved diagrams and Working copies to browse rows. Choose Local design to start without a database.",
       scene: workspaceScene,
-      states: ["library", "postgres", "connection", "namespace", "opened"],
+      states: ["library", "connection", "namespace", "opened"],
       actions: [
         { target: "workspaces", label: "Workspaces", caption: "Open the Workspaces folder to create a workspace.", state: "library" },
-        { target: "workspace-type", label: "PostgreSQL", caption: "Switch from Local design to PostgreSQL.", state: "postgres" },
-        { target: "workspace-connection", label: "Connection", caption: "Choose a saved connection to see its database.", state: "connection" },
+        { target: "workspace-connection", label: "Mercury Books", caption: "Choose Mercury Books from the saved connections.", state: "connection" },
         { target: "workspace-namespace", label: "Schema", caption: "Select bookstore from the available schemas.", state: "namespace" },
         { target: "open-database-schema", label: "Open schema", caption: "Open the existing bookstore schema and its diagram.", state: "opened" },
       ],
-      idleText: "Watch the local default change to a database-backed workspace.",
+      idleText: "Watch how to open a schema from a saved connection.",
       staticText: "The PostgreSQL-backed workspace is open at schemii_test.bookstore.",
       completeText: "Workspace opened. Replaying without creating a saved workspace...",
     },

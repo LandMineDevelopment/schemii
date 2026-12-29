@@ -1,6 +1,6 @@
 import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, requestJson } from "#common/http.js";
 import { QueryControl, transferRequest } from "#common/query-control.js";
-import { validDiagramProfile } from "./workspace-state.js";
+import { publicConnection, workspaceDiscovery } from "./workspace-sources.js";
 
 const API_ROOT = "/api/v1";
 const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
@@ -46,7 +46,8 @@ export const snapshotApi = Object.freeze({
     const [{ workspaces }, discovery] = await Promise.all([
       requestJson(`${SNAPSHOT_ROOT}?savedOnly=true`, options), sources,
     ]);
-    return { workspaces, actorId: discovery?.actorId, profiles: discovery?.diagrams ?? [], discoveryFailed: !discovery };
+    const profiles = discovery?.connections.filter(item => item.mode !== "server" && item.canInspect) ?? [];
+    return { workspaces, actorId: discovery?.actorId, profiles, discoveryFailed: !discovery };
   },
   inspect: (body, options) => requestJson(SNAPSHOT_ROOT, { ...options, method: "POST", body }),
   open: (id, options) => requestJson(`${SNAPSHOT_ROOT}/${encodeURIComponent(id)}`, options),
@@ -133,58 +134,8 @@ const consoleRequest = (path, options = {}) => (
   requestJson(path, { timeoutMs: CONSOLE_REQUEST_TIMEOUT_MS, ...options })
 );
 
-function publicConnection(value) {
-  return {
-    id: value.id,
-    ownership: value.ownership,
-    ownerId: value.ownerId,
-    revision: value.revision,
-    name: value.name,
-    host: value.host,
-    port: value.port,
-    database: value.database,
-    username: value.username,
-    sslMode: value.sslMode,
-    connectTimeout: value.connectTimeout,
-    credentialStored: value.credentialStored,
-    createdAt: value.createdAt,
-    updatedAt: value.updatedAt,
-  };
-}
-
 export async function discoverConnections(options) {
-  const { actorId, connections } = await requestJson(`${API_ROOT}/connections/discovery?product=schemii`, options);
-  const servers = [], diagrams = [], working = [];
-  for (const { profile, database, namespace, mode, available, actions, generation, canReview, canCheckOutcome } of connections) {
-    if (typeof profile?.id !== "string" || !database || !Array.isArray(actions)) continue;
-    const { id, name, revision, backend } = profile;
-    const permits = action => available === true && actions.includes(action);
-    if (mode === "server" && backend === "postgresql" && id.startsWith("pg_") && profile.database === database) {
-      servers.push({ ...publicConnection(profile), canTest: permits("test_connection"),
-        canInspect: permits("inspect_catalog") && permits("list_namespaces") });
-      continue;
-    }
-    const file = { id, name, revision, backend, database, namespace, mode, generation };
-    if (!validDiagramProfile(file)) continue;
-    // Legacy profiles carry the stable database under their original wire names.
-    if ([profile.database, profile.snapshotId, profile.writableId, profile.resourceId]
-      .some(reference => reference !== undefined && reference !== database)) continue;
-    const writable = mode === "read_write";
-    if (permits("inspect_catalog")) diagrams.push({ ...file, canReview: writable && canReview === true,
-      canPlan: writable && canReview === true && permits("migration_review"),
-      canRebuild: writable && canReview === true && permits("migration_review") && permits("migration_apply"),
-      canAskAboutSchema: writable && permits("ai_read"),
-      canImport: writable && permits("bulk_import"),
-      canQuery: !writable && permits("console_read"), canBrowse: !writable && permits("browse_rows"),
-      canExplain: !writable && permits("console_read") && permits("explain"),
-      canExport: !writable && permits("csv_export") });
-    if (writable && typeof actorId === "string" && actorId) {
-      const canBrowse = permits("inspect_catalog") && permits("browse_rows");
-      if (canBrowse || canCheckOutcome === true) working.push({ ...file, actorId, canBrowse,
-        allowRowUpdates: canBrowse && permits("update_row"), canCheckOutcome: canCheckOutcome === true });
-    }
-  }
-  return { actorId, servers, diagrams, working };
+  return workspaceDiscovery(await requestJson(`${API_ROOT}/connections/discovery?product=schemii`, options));
 }
 
 export const api = Object.freeze({
@@ -228,7 +179,7 @@ export const api = Object.freeze({
     return response.workspaces;
   },
   createWorkspace: (body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces`, { ...options, method: "POST", body }),
-  openPostgresWorkspace: (body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/postgres`, { ...options, method: "POST", body }),
+  openSchemaWorkspace: (body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/postgres`, { ...options, method: "POST", body }),
   getWorkspace: (id, options) => requestJson(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(id)}`, options),
   renameWorkspace: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(id)}`, { ...options, method: "PATCH", body }),
   deleteWorkspace: (id, expectedRevision, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(id)}?expectedRevision=${encodeURIComponent(expectedRevision)}`, { ...options, method: "DELETE" }),
