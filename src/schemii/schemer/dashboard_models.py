@@ -99,11 +99,24 @@ class InlineDashboardTile(Contract):
         return self
 
 
+class KpiComparison(Contract):
+    kind: Literal["target", "baseline"]
+    value: str = Field(
+        max_length=128,
+        pattern=r"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$",
+        description="Plain decimal text in the raw units of the KPI measure.",
+    )
+    favorable: Literal["higher", "lower"]
+
+
 class DashboardTile(InlineDashboardTile):
     measure: MeasureReference | None = Field(
         default=None,
         description="One visible measure or calculation at the dashboard's model revision. Leave measures empty. "
                     "To switch back to inline fields, send measure: null on the same tile.",
+    )
+    comparison: KpiComparison | None = Field(
+        default=None, description="Optional numeric KPI reference. Send null to clear it."
     )
 
     @property
@@ -112,6 +125,8 @@ class DashboardTile(InlineDashboardTile):
 
     @model_validator(mode="after")
     def valid_measure(self):
+        if self.comparison and self.kind != "kpi":
+            raise ValueError("Only KPI tiles support a target or baseline.")
         if self.measure and self.measures:
             raise ValueError("Choose either a saved measure or inline measures.")
         if self.measure and self.time_analysis:
@@ -123,6 +138,8 @@ class DashboardTile(InlineDashboardTile):
         data = handler(self)
         if self.measure is None:
             data.pop("measure", None)
+        if self.comparison is None:
+            data.pop("comparison", None)
         return data
 
 
@@ -137,6 +154,10 @@ class _DashboardDefinition(Contract):
     @property
     def has_named_measures(self) -> bool:
         return any(tile.measure is not None for tile in self.tiles)
+
+    @property
+    def has_comparisons(self) -> bool:
+        return any(tile.comparison is not None for tile in self.tiles)
 
     @model_validator(mode="after")
     def valid_dashboard(self):
@@ -168,6 +189,10 @@ class DashboardUpdate(DashboardCreate):
         default_factory=list, max_length=64,
         description="Exactly the previously saved measure tiles deleted by this edit. "
                     "For conversion to inline fields keep the tile and set measure to null.",
+    )
+    removed_comparison_tile_ids: list[str] = Field(
+        default_factory=list, max_length=64,
+        description="Exactly the tiles with KPI comparisons deleted by this edit.",
     )
 
 

@@ -60,10 +60,10 @@ class DashboardPlanning:
             raise self.catalog_error
         if self.catalog is None:
             try:
-                named = self.dashboard.has_named_measures
+                readable = self.dashboard.has_named_measures or self.dashboard.has_comparisons
                 catalog = model_catalog(self.services, self.owner, self.load_model(),
-                                        fresh=self.fresh or named, require_readable=named)
-                if named:
+                                        fresh=self.fresh or readable, require_readable=readable)
+                if readable:
                     self.check_current()
                 self.catalog = catalog
             except ApiProblem as error:
@@ -196,13 +196,13 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     # The dashboard owns one validated definition and one fresh projection.
     # Cache only exact duplicate requests, including typed input values.
     if reuse:
-        request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind,
+        request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind, bool(tile.comparison),
                        tuple(_key(field) for field in tile.detail_fields),
                        time_analysis.model_dump_json() if time_analysis else None)
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
     original = plan_tile_output(planner, tile, query.explore, bounded=False)
-    measures = measure_fields(original, tile)
+    measures = measure_fields(original, tile, catalog, model.definition)
     sources = tile.drill_sources(measures) if tile.kind != "detail" and tile.detail_fields else []
     drill_available = 0 < len(sources) <= 64
     if selection is not None and not drill_available:
