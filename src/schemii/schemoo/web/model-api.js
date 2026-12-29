@@ -3,6 +3,7 @@ import { matchesCatalog, sourceLabel } from "./model-source.js";
 import { MAX_PLAN_NODES } from "#common/query-plan.js";
 import { queryJson } from "#common/query-control.js";
 import { readExecution } from "#common/query-execution.js";
+import { previewOutputs } from "./preview-state.js";
 import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
 
 const API = "/api/v1/schemoo";
@@ -58,7 +59,7 @@ export async function fetchModel(id, { source, created, inspected, signal, descr
 export function validateModel(model, draft, signal) {
   return requestJson(`${modelPath(model.id)}/validate`, {
     method: "POST", signal, timeoutMs: TIMEOUT,
-    body: { expectedRevision: model.revision, definition: draftDefinition(draft), explore: draftExplore(draft) },
+    body: { expectedRevision: model.revision, ...(draft.measure ? {} : { definition: draftDefinition(draft) }), explore: draftExplore(draft) },
   });
 }
 
@@ -69,7 +70,7 @@ export async function persistModel({ model, draft, catalog, name, initialLayout,
   const legacyRefresh = model.definition.sourceContract?.scope !== "model" && model.catalogFingerprint !== catalog.fingerprint;
   const definition = changes.definition || legacyRefresh ? draftDefinition(draft) : null;
   const layout = changes.layout && draftLayout(draft);
-  const explore = changes.explore && draftExplore(draft);
+  const explore = changes.explore && draftExplore(draft, model.explore);
   const expected = { revision: model.revision, layoutRevision: model.layoutRevision, exploreRevision: model.exploreRevision };
   async function write(suffix, revision, payload) {
     const next = await requestJson(modelPath(model.id) + suffix, {
@@ -89,6 +90,9 @@ export async function persistModel({ model, draft, catalog, name, initialLayout,
     await write("", "revision", { name, definition, catalogFingerprint: catalog.fingerprint });
   }
   if (layout) await write("/layout", "layoutRevision", { layout });
+  // A definition save advances the measure revision. Retain the old choices
+  // locally until the author explicitly selects the current definition.
+  if (explore?.measure && (expected.revision !== model.revision || previewOutputs(draft, model).issue)) return explore;
   if (explore) await write("/explore", "exploreRevision", { explore });
 }
 
@@ -96,6 +100,8 @@ export async function executePreview({ model, draft, name }, analyze, options) {
   if (name !== model.name || !sameDocument(draftDefinition(draft), model.definition)) {
     throw new Error("Save model changes before running. Preview executes the saved server model.");
   }
+  const { issue } = previewOutputs(draft, model);
+  if (issue) throw new Error(issue);
   const action = analyze === null ? "executions" : "explain";
   const response = await queryJson(`${modelPath(model.id)}/${action}`, {
     method: "POST", signal: options.signal, timeoutMs: TIMEOUT,

@@ -4,6 +4,7 @@ import { createQueryPlanView, parseQueryPlan } from "#common/query-plan.js";
 import { confirmAction } from "#common/confirmation.js";
 import { formatElapsed } from "#common/elapsed-time.js";
 import { stopText } from "#common/query-control.js";
+import { measurePlanIssue } from "./preview-state.js";
 import { executePreview } from "./model-api.js";
 
 const $ = id => document.getElementById(id);
@@ -78,12 +79,18 @@ export function createQueryPreview({ getContext, setBusy, showError, syncTools, 
         signal: controller.signal, onActivity: progress, onReceipt: () => clearInterval(timer),
       });
       if (controller.signal.aborted) throw Object.assign(new Error(stopText("completed")), { stopped: true });
+      const issue = measurePlanIssue(context.draft, result.plan);
+      if (issue) throw new Error(issue);
       if (analyze === null) showRows(result);
       else {
         const record = { plan: parseQueryPlan(result, result.plan.engine), sql: result.plan.sql, analyze, capturedAt: new Date().toISOString() };
         results.replaceChildren(createQueryPlanView(record, { comparison: comparisonPlan, onCompare: value => { comparisonPlan = value; } }));
       }
-      status.textContent = `${analyze === null ? `${result.rows.length} row${result.rows.length === 1 ? "" : "s"} · preview` : analyze ? "Analyzed plan" : "Estimated plan"} · ${formatElapsed(Date.now() - started)}`;
+      const measure = result.plan.measure;
+      const label = measure ? [measure.label, measure.units, `revision ${measure.modelRevision}`].filter(Boolean).join(" · ") : "preview";
+      const summary = analyze === null ? `${result.rows.length} row${result.rows.length === 1 ? "" : "s"} · ${label}`
+        : analyze ? "Analyzed plan" : "Estimated plan";
+      status.textContent = `${summary} · ${formatElapsed(Date.now() - started)}`;
       $("sql").textContent = result.plan.sql;
       if (result.cleanupWarning) showError(result.cleanupWarning);
     } catch (error) {

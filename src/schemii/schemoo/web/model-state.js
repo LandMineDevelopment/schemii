@@ -53,8 +53,11 @@ export function draftLayout(draft) {
   return { positions: draft.nodes.filter(n => Number.isFinite(n.x) && Number.isFinite(n.y)).map(({ id, x, y }) => ({ id, x, y })) };
 }
 
-export function draftExplore(draft) {
-  return { root: draft.root, fields: draft.fields, selections: draft.selections, reportFilters: draft.reportFilters, limit: draft.limit || 100 };
+// A PUT replacing a pinned query must explicitly clear its binding. Keep
+// legacy reads and new inline queries free of an extra null property.
+export function draftExplore(draft, previous) {
+  return { root: draft.root, fields: draft.fields, selections: draft.selections, reportFilters: draft.reportFilters,
+    limit: draft.limit || 100, ...(draft.measure || previous?.measure ? { measure: draft.measure || null } : {}) };
 }
 
 export function splitDraft(draft) {
@@ -64,8 +67,8 @@ export function splitDraft(draft) {
 // Legacy previews may omit the root or store an empty one.
 function savedExplore(model) {
   const explore = model.explore || {};
-  return { root: explore.root || model.definition.root, fields: explore.fields || [],
-    selections: explore.selections || {}, reportFilters: explore.reportFilters || [], limit: explore.limit || 100 };
+  return draftExplore({ ...explore, root: explore.root || (explore.measure ? "" : model.definition.root),
+    fields: explore.fields || [], selections: explore.selections || {}, reportFilters: explore.reportFilters || [] });
 }
 
 export function joinModel(model) {

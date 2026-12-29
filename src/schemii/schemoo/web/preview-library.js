@@ -5,7 +5,7 @@ import { confirmAction } from "#common/confirmation.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { draftExplore } from "./model-state.js";
-import { previewState, reconcilePreview, samePreview } from "./preview-state.js";
+import { previewOutputs, previewState, reconcilePreview, samePreview } from "./preview-state.js";
 
 function icon(name, label, callback) {
   const button = createIconButton({ icon: name, label });
@@ -34,12 +34,15 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
   const active = () => records.find(preview => preview.id === activeId);
   const modified = () => {
     const { draft } = getContext();
-    return baseline != null && draft != null && !samePreview(draftExplore(draft), baseline);
+    return baseline != null && draft != null && !samePreview(draftExplore(draft), draftExplore(baseline));
   };
   const blocked = () => pending || isBlocked() || !loaded;
   function checkSave() {
     if (blocked()) throw new Error("Wait for the current operation to finish.");
-    if (getContext().definitionDirty) throw new Error("Save model changes before saving a named preview, so its fields and filters exist in the saved model.");
+    const { draft, model, definitionDirty } = getContext();
+    if (definitionDirty) throw new Error("Save model changes before saving a named preview, so its fields and filters exist in the saved model.");
+    const { issue } = previewOutputs(draft, model);
+    if (issue) throw new Error(issue);
   }
   async function choose(id) {
     if (blocked() || id === activeId) { render(); return; }
@@ -72,7 +75,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     try {
       checkSave(); const selected = active(); if (!selected) return;
       setPending(true); update();
-      const saved = await requestJson(`${path()}/${selected.id}`, { method: "PUT", body: { expectedRevision: selected.revision, name: selected.name, explore: current() } });
+      const saved = await requestJson(`${path()}/${selected.id}`, { method: "PUT", body: { expectedRevision: selected.revision, name: selected.name, explore: draftExplore(getContext().draft, selected.explore) } });
       records = records.map(record => record.id === saved.id ? saved : record); baseline = saved.explore; notice = "Preview saved"; error = "";
     } catch (failure) { error = `${failure.message} Your preview edits are kept. Refresh the saved preview list to review newer changes before retrying.`; }
     finally { setPending(false); render(); }
@@ -120,15 +123,16 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     if (!nameOnly) controls.modified = modified();
     const dirty = controls.modified;
     select.inert = blocked();
-    const needsSave = getContext().definitionDirty;
-    save.disabled = blocked() || needsSave || !active() || !dirty;
-    add.disabled = blocked() || needsSave;
+    const { draft, model, definitionDirty: needsSave } = getContext();
+    const invalid = draft && previewOutputs(draft, model).issue;
+    save.disabled = blocked() || needsSave || !!invalid || !active() || !dirty;
+    add.disabled = blocked() || needsSave || !!invalid;
     remove.disabled = blocked() || !active();
     refresh.disabled = pending || isBlocked();
     const status = notice === "Preview saved" && dirty ? "" : notice;
     message.className = error ? "warning" : "hint";
     message.setAttribute("role", error ? "alert" : "status");
-    const hint = !dirty || needsSave || blocked() ? "" : active()
+    const hint = !dirty || needsSave || invalid || blocked() ? "" : active()
       ? "Modified preview · save changes or save as a copy"
       : "Use Save preview as to keep these choices as a named preview.";
     message.textContent = error || (pending ? "Loading or saving previews…" : status || hint);

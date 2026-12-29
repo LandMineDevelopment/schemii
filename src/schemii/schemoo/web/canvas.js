@@ -1,5 +1,4 @@
 import { createLinkLayer, svgNode } from "./canvas-links.js";
-import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
 import { validateLogicalRelationship } from "./logical-relationships.js";
 import { GraphViewport } from "#common/graph-viewport.js";
 import { isAlias } from "./alias-model.js";
@@ -17,7 +16,7 @@ const el = (tag, className, text) => {
 };
 
 /** A model-specific rendering surface backed by the shared product viewport. */
-export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect, onCreateConnection, connectionButton, zoomOutput }) {
+export function createModelCanvas({ host, catalog, outputs, getDraft, onChange, onSelect, onCreateConnection, connectionButton, zoomOutput }) {
   const touch = matchMedia("(pointer: coarse)").matches;
   const ROW = touch ? 36 : 30, VISIBLE_ROWS = touch ? 8 : 10;
   host.style.setProperty("--field-height", `${ROW}px`);
@@ -190,31 +189,32 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
     });
   }
 
-  let previousOutputs, atLimit;
+  let previousOutputs, atLimit, previousPin;
   function updatePreview() {
     const draft = getDraft();
+    const { measure, limit, allows, stale } = outputs(), full = draft.fields.length >= limit;
     const plain = new Set(), included = new Set();
+    if (measure) included.add(JSON.stringify([measure.input.table, measure.input.column]));
     for (const field of draft.fields) {
       const key = JSON.stringify([field.table, field.column]);
       included.add(key);
       if (!field.aggregate || field.aggregate === "none") plain.add(key);
     }
     for (const [id, { card, root }] of cardViews) {
-      const isRoot = id === draft.root;
+      const isRoot = id === (measure?.input.table || draft.root);
       card.classList.toggle("sc-root", isRoot);
       if (root.hidden === isRoot) root.hidden = !isRoot;
     }
-    const full = draft.fields.length >= PREVIEW_OUTPUT_LIMIT;
-    const keys = !previousOutputs || full !== atLimit ? fieldViews.keys() : new Set([...previousOutputs, ...included]);
+    const keys = !previousOutputs || full !== atLimit || previousPin !== draft.measure ? fieldViews.keys() : new Set([...previousOutputs, ...included]);
     previousOutputs = included;
-    atLimit = full;
+    atLimit = full; previousPin = draft.measure;
     for (const key of keys) {
       const view = fieldViews.get(key);
       if (!view) continue;
       const { row, quick, label } = view;
       row.classList.toggle("sc-output", included.has(key));
       const selected = plain.has(key);
-      const disabled = !selected && full;
+      const disabled = !!stale || (!selected && (full || !allows({ table: view.node.id, column: view.column.name })));
       if (quick.disabled !== disabled) quick.disabled = disabled;
       const action = selected ? `Remove ${label} from preview` : `Add ${label} to preview`;
       if (quick.title === action) continue;
@@ -391,7 +391,7 @@ export function createModelCanvas({ host, catalog, getDraft, onChange, onSelect,
           const { fields } = getDraft();
           const index = fields.findIndex(f => f.table === node.id && f.column === column.name && (!f.aggregate || f.aggregate === "none"));
           if (index >= 0) fields.splice(index, 1);
-          else if (fields.length < PREVIEW_OUTPUT_LIMIT) fields.push({ table: node.id, column: column.name, aggregate: "none" });
+          else fields.push({ table: node.id, column: column.name, aggregate: "none" });
           onChange({ outputs: true });
         };
         row.append(quick);
