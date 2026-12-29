@@ -58,7 +58,12 @@ actionable error and records a privacy-safe metadata limit event.
 document (1 MiB by default). Model lists return summaries without loading all model
 documents into memory.
 
-The initial canvas imports every supported foreign key, including self-links.
+Select **Choose tables and fields** to inspect the source before creating a
+model. Search for tables or views and open the field count to select individual
+columns. Small schemas start fully selected. If the visible schema exceeds 100
+tables, 200 connections or 1,000 exposed fields, start with an empty selection.
+Only connections between chosen sources enter the initial canvas. Reopening
+keeps your selection. Use **Add table** or the column checkboxes to extend it.
 Every connection belonging to a cycle is red, and execution is blocked until
 enabled connections are cycle-free. Drag headers to arrange objects, click them
 to create labeled aliases, and click connections to redirect their endpoints to

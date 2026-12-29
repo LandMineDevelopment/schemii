@@ -51,8 +51,8 @@ export const helpTopics = Object.freeze({
   drift: {
     title:"Upstream schema changes",
     intro:"Schemoo compares the saved model's schema-only source contract with the live database. It never stores source rows. Additions are incorporated safely; removals and changed assumptions stay visible until reviewed.",
-    sections:[["Safe additions","New tables appear automatically. New foreign-key connections are disabled so they cannot create a cycle or alter query paths. New columns appear unexposed when the model uses an explicit field allowlist."],["Breaking changes","Removed references and changes to primary keys, foreign keys, data types, or nullability are labeled on affected model objects and block previews when they can change model meaning."],["Accepting a change","Review the database change first. Accepting updates the model's source contract; changed foreign-key paths are disabled and must be explicitly enabled again. Missing tables or referenced columns must be repaired instead of acknowledged away."]],
-    note:"Refreshing or accepting source metadata leaves the source database unchanged. Save the model to keep the reconciled source contract and newly available objects between sessions.",
+    sections:[["Safe additions","Use Add table to include another table or view. Its connections start disabled. New columns stay unexposed until you choose them in a model with explicit field selection."],["Breaking changes","Removed references and changes to primary keys, foreign keys, data types, or nullability are labeled on affected model objects and block previews when they can change model meaning."],["Accepting a change","Review the database change first. Accepting updates the model's source contract; changed foreign-key paths are disabled and must be explicitly enabled again. Missing tables or referenced columns must be repaired instead of acknowledged away."]],
+    note:"Refreshing or accepting source metadata leaves the source database unchanged. Save the model to keep reviewed changes and added objects.",
   },
   required: {
     title: "Always-evaluated model filter",

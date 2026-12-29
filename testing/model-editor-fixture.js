@@ -70,11 +70,15 @@ export async function editor(t, { tables = [table("notes", ["id", "title"])], re
     await $("#library-content [role=combobox]").click();
     await page.getByRole("option", { name: /Archive/ }).click();
   }
-  async function create() {
+  async function inspect() {
     await $("#model-library input[aria-label='Model name']").fill("My model");
     await $(".model-create-form button[type=submit]").click();
+  }
+  async function create() {
+    await inspect();
+    await page.getByRole("button", { name: "Create model", exact: true }).click();
     await expect($("#model-library")).toBeHidden();
     await expect($("#graph-status")).not.toHaveText("Checking relationships…");
   }
-  return { page, api, $, chooseSource, create };
+  return { page, api, $, chooseSource, inspect, create };
 }

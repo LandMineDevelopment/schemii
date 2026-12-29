@@ -391,6 +391,7 @@ async function sweep(browser, width, mobile) {
   await page.keyboard.press("Escape");
   await expect(open).toBeFocused();
   await expect(locate("#model-library")).toBeHidden();
+  await expect(locate("#graph-status")).toHaveText("Use Open models to choose or create a model.");
   assert.deepEqual(await page.evaluate(inspect, true), [], "Missing ring after library dismissal");
   await page.goto("/schemer");
   await view("schemer", "#welcome-create");

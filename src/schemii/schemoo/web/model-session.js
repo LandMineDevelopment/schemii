@@ -1,5 +1,4 @@
 import { fetchModel, persistModel } from "./model-api.js";
-import { sourceAdditionText } from "./model-source.js";
 import { draftLayout, joinModel, changedParts, layoutChanged, exploreChanged } from "./model-state.js";
 import { ensureAliasConnections } from "./alias-model.js";
 import { reconcileSourceCatalog } from "./source-reconciliation.js";
@@ -7,7 +6,7 @@ import { reconcileSourceCatalog } from "./source-reconciliation.js";
 // The layout baseline follows the positions assigned by the mounted canvas.
 // Definition, Explore and layout writes retain their own accepted revisions.
 export function createModelSession() {
-  let model, catalog, draft, initialLayout, additions, opening;
+  let model, catalog, draft, initialLayout, sourceNotice, opening;
   let edits = {}, conflicted = false;
 
   async function open(id, options = {}) {
@@ -19,7 +18,7 @@ export function createModelSession() {
       const next = await fetchModel(id, { source: model, ...options, signal });
       signal.throwIfAborted();
       const loaded = joinModel(next.model);
-      additions = sourceAdditionText(reconcileSourceCatalog(loaded, next.catalog));
+      sourceNotice = reconcileSourceCatalog(loaded, next.catalog);
       ({ model, catalog } = next);
       draft = loaded;
       initialLayout = undefined;
@@ -70,7 +69,7 @@ export function createModelSession() {
     // Keep the editor, selection and scroll intact for a layout-only save.
     if (before.revision !== model.revision || before.exploreRevision !== model.exploreRevision) {
       draft = joinModel(model);
-      additions = "";
+      sourceNotice = "";
       return true;
     }
     track();
@@ -82,7 +81,7 @@ export function createModelSession() {
     opening = model = catalog = draft = initialLayout = null;
     edits = {};
     conflicted = false;
-    additions = "";
+    sourceNotice = "";
   }
 
   return {
@@ -92,7 +91,7 @@ export function createModelSession() {
     get model() { return model; },
     get draft() { return draft; },
     get catalog() { return catalog; },
-    get additions() { return additions; },
+    get sourceNotice() { return sourceNotice; },
     get opening() { return !!opening; },
     get conflicted() { return conflicted; },
   };

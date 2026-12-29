@@ -15,11 +15,3 @@ export function sourceLabel(description, { database, namespace }) {
   }
   return [profile.name, database, namespace || profile.username].filter(Boolean).join(" · ");
 }
-
-export function sourceAdditionText(sourceAdditions) {
-  const parts=[];
-  if(sourceAdditions.tables.length)parts.push(`${sourceAdditions.tables.length} new table${sourceAdditions.tables.length===1?"":"s"}`);
-  if(sourceAdditions.columns.length)parts.push(`${sourceAdditions.columns.length} new column${sourceAdditions.columns.length===1?"":"s"}`);
-  if(sourceAdditions.relationships.length)parts.push(`${sourceAdditions.relationships.length} new connection${sourceAdditions.relationships.length===1?"":"s"} (disabled)`);
-  return parts.join(" · ");
-}

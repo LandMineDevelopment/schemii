@@ -53,14 +53,14 @@ function renderProblem({ message, retry }, { draft, diagnostics, sourceIssueNoti
 }
 
 export function renderValidation(result, options) {
-  const { diagnostics, draft, additions } = options;
+  const { diagnostics, draft } = options;
   if (result.plan) renderPlan(result.plan, options);
   else renderProblem(result, options);
   const count = diagnostics.cycleEdges?.length || 0;
   const changes = (diagnostics.issues || diagnostics.sourceIssues || []).length;
   $("show-explore").classList.toggle("has-warning", !result.plan);
   const notice = result.retry ? "Validation unavailable · Recheck preview in Explore"
-    : !draft.fields.length ? result.message : additions;
+    : !draft.fields.length ? result.message : "";
   $("graph-status").textContent = previewGraphStatus({
     issues: changes, cycles: count, notice, ready: Boolean(result.plan), objects: draft.nodes.length,
   });

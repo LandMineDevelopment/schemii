@@ -66,7 +66,8 @@ export function validateModel(model, draft, signal) {
 // must never authorize overwriting another tab's layout or preview.
 export async function persistModel({ model, draft, catalog, name, initialLayout, onSaved }) {
   const changes = changedParts(model, draft, name, initialLayout);
-  const definition = changes.definition || model.catalogFingerprint !== catalog.fingerprint ? draftDefinition(draft) : null;
+  const legacyRefresh = model.definition.sourceContract?.scope !== "model" && model.catalogFingerprint !== catalog.fingerprint;
+  const definition = changes.definition || legacyRefresh ? draftDefinition(draft) : null;
   const layout = changes.layout && draftLayout(draft);
   const explore = changes.explore && draftExplore(draft);
   const expected = { revision: model.revision, layoutRevision: model.layoutRevision, exploreRevision: model.exploreRevision };

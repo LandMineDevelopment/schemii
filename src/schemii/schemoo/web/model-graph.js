@@ -183,11 +183,11 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
     updateGraph();
   }
 
-  function showValidation(result, additions) {
+  function showValidation(result) {
     const { diagnostics } = validation;
     const { editDerived, sourceIssueNotice } = inspector;
     renderValidation(result, {
-      draft, diagnostics, additions, editDerived, sourceIssueNotice,
+      draft, diagnostics, editDerived, sourceIssueNotice,
       onRoot(id) { draft.root = id; refreshExplore(); changed({ root: true, exploreOnly: true }); },
       onRetry() { $("plan-status").focus(); changed({ immediate: true }); },
     });

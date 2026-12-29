@@ -8,6 +8,7 @@ import { modelSelect, disposeSelects } from "./select.js";
 import { offerAssistant } from "#common/model-creation.js";
 import { matchesCatalog, sourceLabel } from "./model-source.js";
 import { modelFromCatalog } from "./model-draft.js";
+import { sourceSelection } from "./source-selection.js";
 
 const API = "/api/v1/schemoo";
 
@@ -56,7 +57,11 @@ export async function openModelLibrary(onOpen, options = {}) {
   const alert = element("p", { className: "warning", attrs: { role: "alert" } });
   disposeSelects(content);
   content.replaceChildren(alert, loading);
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    // Native dialog dismissal restores its invoker, including on initial load.
+    document.getElementById("open-models").focus({ preventScroll: true });
+    dialog.showModal();
+  }
   try {
     const [{ models }, discovery] = await Promise.all([requestJson(`${API}/models`, { signal }),
       requestJson("/api/v1/connections/discovery?product=schemoo", { signal })]);
@@ -193,7 +198,7 @@ export async function openModelLibrary(onOpen, options = {}) {
     name.oninput = () => name.setCustomValidity("");
     let source, namespace = "", namespaceRequest;
     const namespaceHost = element("div");
-    const create = element("button", { type: "submit", className: "ui-button primary", text: "Create model" }); create.disabled = true;
+    const create = element("button", { type: "submit", className: "ui-button primary", text: "Choose tables and fields" }); create.disabled = true;
     const connection = modelSelect("Source connection", [["", "Choose connection"], ...sourceChoices(connections)], "", async value => {
       source = connections.find(item => item.profile.id === value);
       namespace = ""; create.disabled = true;
@@ -231,19 +236,65 @@ export async function openModelLibrary(onOpen, options = {}) {
       }
       const connectionId = source.profile.id;
       const ticket = selection;
-      form.inert = true; status.textContent = "Inspecting source and creating model…";
+      const current = () => !signal.aborted && dialog.open && selection === ticket;
+      form.inert = true;
+      alert.textContent = "";
+      status.textContent = "Loading tables and fields…";
       try {
         const catalog = await requestJson(`${API}/catalog?connection_id=${encodeURIComponent(connectionId)}&namespace=${encodeURIComponent(namespace)}`, { timeoutMs: 30000, signal });
-        if (signal.aborted || !dialog.open || selection !== ticket) return;
-        if (!matchesCatalog(source, catalog))
+        if (!current()) return;
+        if (!matchesCatalog(source, catalog) || catalog.namespace !== namespace || !catalog.sourceToken || !catalog.fingerprint)
           throw new Error("This connection changed. Refresh models and choose the source again.");
-        if (!catalog.tables.length) throw new Error("This schema has no visible tables to model.");
-        const model = await requestJson(`${API}/models`, { method: "POST", body: modelFromCatalog(name.value.trim(), connectionId, namespace, catalog), timeoutMs: 30000 });
-        name.value = "";
-        if (ticket === selection) status.textContent = "";
-        await showSaved(model, ticket, catalog);
-      } catch (error) { if (ticket === selection) status.textContent = error.message; }
-      finally { form.inert = false; }
+        if (!catalog.tables.some(table => table.columns.length))
+          throw new Error("No readable tables or views in this schema. Choose another source or ask for access.");
+        status.textContent = "";
+        const picker = sourceSelection({
+          catalog, name: name.value.trim(), source: sourceLabel(source, catalog), onBack, onCreate,
+        });
+        saved.hidden = form.hidden = true;
+        status.before(picker);
+        dialog.scrollTop = 0;
+        picker.querySelector("input").focus({ preventScroll: true });
+
+        function onBack() {
+          picker.remove();
+          saved.hidden = form.hidden = false;
+          status.textContent = alert.textContent = "";
+          create.focus();
+        }
+        async function onCreate(fields) {
+          if (picker.inert || !current()) return;
+          const body = modelFromCatalog(name.value.trim(), connectionId, namespace, catalog, fields);
+          picker.inert = true;
+          alert.textContent = "";
+          status.textContent = "Creating model…";
+          try {
+            const model = await requestJson(`${API}/models`, { method: "POST", body, timeoutMs: 30000 });
+            if (!current()) return;
+            onBack();
+            name.value = "";
+            await showSaved(model, ticket, catalog);
+          } catch (error) {
+            if (!current()) return;
+            status.textContent = "";
+            if (!error.status || error.status >= 500 || error.code === "invalid_response") {
+              onBack();
+              form.inert = true;
+              alert.textContent = `${error.message} Refresh models to check whether the model was saved before trying again.`;
+              refresh.focus();
+            } else {
+              if (error.status === 403 || error.code === "model_source_changed") onBack();
+              alert.textContent = error.message;
+            }
+            dialog.scrollTop = 0;
+          } finally { picker.inert = false; }
+        }
+      } catch (error) {
+        if (!current()) return;
+        status.textContent = "";
+        alert.textContent = error.message;
+        dialog.scrollTop = 0;
+      } finally { form.inert = false; }
     };
     content.append(form, status);
   } catch (error) {
