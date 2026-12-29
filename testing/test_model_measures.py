@@ -9,12 +9,8 @@ from unittest.mock import Mock
 from pydantic import ValidationError
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.backends import (
-    TargetIdentity,
-    TargetOperation,
-    TargetResource,
-    schema,
-)
+from schemii.common.backends import TargetIdentity, TargetOperation, TargetResource
+from schemii.common.backends import schema
 from schemii.common.backends.registry import dialect
 from schemii.common.connections.operations import TargetBinding, TargetPermissions
 from schemii.common.metadata.models import Principal
@@ -324,21 +320,16 @@ class ModelMeasureTest(unittest.TestCase):
             field("sale", c) for c in ("note", "flag", "payload")
         )
         original = deepcopy(self.measure)
+        non_additive = dict(additivity="non_additive")
+        flag = dict(table="sale", column="flag", family="boolean")
+        note = dict(table="sale", column="note", family="text")
         for change in (
             dict(input=dict(original["input"], table="other")),
             dict(input=dict(original["input"], table="lines")),
             dict(input=dict(original["input"], family="float")),
-            dict(input=dict(table="sale", column="note", family="text")),
-            dict(
-                input=dict(table="sale", column="flag", family="boolean"),
-                aggregate="min",
-                additivity="non_additive",
-            ),
-            dict(
-                input=dict(table="sale", column="note", family="text"),
-                aggregate="max",
-                additivity="non_additive",
-            ),
+            dict(input=note),
+            dict(input=flag, aggregate="min", **non_additive),
+            dict(input=note, aggregate="max", **non_additive),
             dict(aggregate="avg"),
             dict(aggregate="count_distinct"),
             dict(factKey=["tenant"]),
@@ -401,17 +392,32 @@ class ModelMeasureTest(unittest.TestCase):
         bound = dict(table="order", column="status", parameterId="choice")
         during = dict(table="sale", column="during", operator="range_contains_date")
         choice = [dict(id="choice")]
+        contains = dict(bound, operator="contains")
+        date_input = dict(during, parameterId="choice")
+
+        def deferred(condition, kind):
+            return alternatives(condition, inputs=[dict(id="choice", type=kind)])
+
         for change in (
             alternatives(dict(self.condition, operator="contains", value=5)),
             alternatives(dict(during, value="2025-02-29")),
             alternatives(bound, dict(bound, operator="in"), inputs=choice),
+            deferred(contains, "integer"),
+            deferred(date_input, "number"),
+            deferred(date_input, "boolean"),
+            deferred(date_input, "uuid"),
         ):
             self.scope.update(change)
             with self.subTest(change=change), self.assertRaises(ApiProblem):
                 self.create()
-        valid = dict(during, value="2024-02-29")
-        self.scope.update(alternatives(bound, valid, inputs=choice))
-        self.create()
+        for change in (
+            alternatives(bound, dict(during, value="2024-02-29"), inputs=choice),
+            deferred(contains, "source"),
+            deferred(date_input, "text"),
+            deferred(date_input, "date"),
+        ):
+            self.scope.update(change)
+            self.create()
 
     def test_hidden_key_projection_drift_and_duplicate(self):
         saved = self.create()
@@ -453,24 +459,19 @@ class ModelMeasureTest(unittest.TestCase):
 
     def test_assistant_context_actions_and_replay_preserve_private_measures(self):
         saved = self.create()
+        get = action("get_model")
         for context in (
             ai_tools.selected_context(self.services, "author", saved.id),
-            ai_tools.execute_action(
-                self.services, "author", saved.id, dict(operation="get_model", args={})
-            ),
+            ai_tools.execute_action(self.services, "author", saved.id, get),
             ai_tools.tool_definitions(),
         ):
-            self.assertNotIn("measures", str(context))
-            self.assertNotIn("factKey", str(context))
-            self.assertNotIn("Units sold", str(context))
+            for private in ("measures", "factKey", "Units sold"):
+                self.assertNotIn(private, str(context))
         base = dict(name="Renamed", expectedRevision=1)
         for measures in ([], [self.measure]):
             with self.assertRaises(ValidationError):
-                action(
-                    "update_model",
-                    **base,
-                    definition=dict(self.rules, measures=measures),
-                )
+                rules = dict(self.rules, measures=measures)
+                action("update_model", **base, definition=rules)
         self.rules.pop("measures")
         create = action(
             "create_model",
