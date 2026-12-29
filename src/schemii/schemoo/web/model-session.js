@@ -1,15 +1,18 @@
 import { fetchModel, persistModel } from "./model-api.js";
-import { draftLayout, joinModel, changedParts, layoutChanged, exploreChanged } from "./model-state.js";
+import { draftDefinition, draftLayout, joinModel, changedParts, layoutChanged, exploreChanged, sameDocument } from "./model-state.js";
 import { ensureAliasConnections } from "./alias-model.js";
 import { reconcileSourceCatalog } from "./source-reconciliation.js";
 
 // The layout baseline follows the positions assigned by the mounted canvas.
 // Definition, Explore and layout writes retain their own accepted revisions.
-export function createModelSession() {
-  let model, catalog, draft, initialLayout, sourceNotice, opening;
+export function createModelSession({ reviewDefinition } = {}) {
+  let model, catalog, draft, initialLayout, sourceNotice, opening, review;
   let edits = {}, conflicted = false;
 
+  function cancelReview() { review?.abort(); }
+
   async function open(id, options = {}) {
+    cancelReview();
     opening?.abort();
     const request = new AbortController();
     opening = request;
@@ -38,6 +41,7 @@ export function createModelSession() {
   }
 
   function track(event = {}) {
+    cancelReview();
     if (event.nameOnly) return;
     if (event.layoutOnly) edits.layout = layoutChanged(draft, initialLayout);
     else if (event.outputs || event.exploreOnly) edits.explore = exploreChanged(model, draft);
@@ -49,6 +53,7 @@ export function createModelSession() {
   const dirty = name => definitionDirty(name) || !!edits.layout || !!edits.explore;
 
   function replace(factory) {
+    cancelReview();
     const next = factory(catalog);
     for (const key of ["measures", "calculations"]) {
       if (draft[key] && !next[key]) next[key] = draft[key];
@@ -61,7 +66,22 @@ export function createModelSession() {
     const before = model;
     let retainedExplore;
     try {
-      retainedExplore = await persistModel({ model, draft, catalog, name, initialLayout, onSaved(saved, part) {
+      // Even a rename advances the model revision and can invalidate measure pins.
+      // A dismissal cancels the entire save, including any layout or Explore edits.
+      const changes = changedParts(model, draft, name, initialLayout);
+      if (reviewDefinition && changes.definition) {
+        const proposed = structuredClone(draftDefinition(draft));
+        const check = review = new AbortController();
+        try {
+          if (!await reviewDefinition(before, proposed, check.signal) || check.signal.aborted) return null;
+          if (!sameDocument(proposed, draftDefinition(draft))) {
+            throw new Error("The draft changed during review. Check the latest changes before saving.");
+          }
+        } finally {
+          if (review === check) review = null;
+        }
+      }
+      retainedExplore = await persistModel({ model, draft, catalog, name, changes, onSaved(saved, part) {
         // A pending write may finish after final page teardown. Never
         // publish into a retired draft or start the next part of its save.
         if (!model) throw new DOMException("Model closed", "AbortError");
@@ -87,6 +107,7 @@ export function createModelSession() {
   }
 
   function clear() {
+    cancelReview();
     opening?.abort();
     opening = model = catalog = draft = initialLayout = null;
     edits = {};
@@ -95,11 +116,11 @@ export function createModelSession() {
   }
 
   return {
-    open, save, replace, track, clear, dirty, definitionDirty,
+    open, save, replace, track, clear, dirty, definitionDirty, cancelReview,
     pendingExplore: () => !!edits.explore,
     pendingLayout: () => !!edits.layout,
     captureLayout() { initialLayout = draftLayout(draft); },
-    markConflict() { conflicted = true; },
+    markConflict() { cancelReview(); conflicted = true; },
     get model() { return model; },
     get draft() { return draft; },
     get catalog() { return catalog; },
