@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import AbstractSet, Mapping, Sequence
 
-from pglast import parse_sql
+from pglast import ast, parse_sql
 from pglast.enums import FunctionParameterMode
 from pglast.parser import ParseError
 from pglast.stream import RawStream
@@ -25,9 +25,11 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 
-from ..designs.validation import validate_table_sources
+from ..designs.validation import validate_relation_names, validate_table_sources
 from ..gateway import quote_identifier
+from ..rendering import create_view, qualified, statement, table_maps
 from ..schema_source import physical_relations
+from ..statements import checked_script
 from .conversions import CompiledConversion
 from .draft import (
     Draft,
@@ -35,9 +37,6 @@ from .draft import (
     by_id,
     column_type_changes,
     dependent_views_by_column,
-    qualified,
-    statement,
-    table_maps,
 )
 from .rebuilds import (
     ColumnOrderDifference,
@@ -64,8 +63,21 @@ def _routine_parameters_require_migration(
     Body edits, changed default expressions, and naming unnamed inputs are safe
     with respect to this check.
     """
-    old_parameters = parse_sql(before.definition)[0].stmt.parameters or ()
-    new_parameters = parse_sql(after.definition)[0].stmt.parameters or ()
+
+    def parameters(routine: DesignFunction):
+        try:
+            parsed = parse_sql(routine.definition)
+        except (ParseError, RecursionError):
+            parsed = ()
+        if len(parsed) != 1 or not isinstance(parsed[0].stmt, ast.CreateFunctionStmt):
+            raise DesignValidationError(
+                f"Cannot migrate functions.{routine.name}. Expected one PostgreSQL routine definition.",
+                details={"object": f"functions.{routine.name}"},
+            )
+        return parsed[0].stmt.parameters or ()
+
+    old_parameters = parameters(before)
+    new_parameters = parameters(after)
     if len(old_parameters) != len(new_parameters):
         return True
     input_modes = {
@@ -287,25 +299,13 @@ def _plan_view_changes(plan: Draft) -> None:
                     )
                 )
                 continue
-            prefix = (
-                "CREATE OR REPLACE VIEW"
-                if before is not None
-                else (
-                    "CREATE MATERIALIZED VIEW"
-                    if after.kind == "materialized_view"
-                    else "CREATE VIEW"
-                )
-            )
-            sql = f"{prefix} {qualified(plan.namespace, after.name)} AS\n{after.definition.strip().rstrip(';')}"
-            if after.kind == "materialized_view":
-                sql += "\nWITH DATA" if after.populate_on_create else "\nWITH NO DATA"
             plan.pending.append(
                 PendingStep(
                     75,
                     after.kind,
                     f"views.{after.name}",
                     "replace" if before else "create",
-                    sql + ";",
+                    create_view(plan.namespace, after, replace=before is not None),
                 )
             )
 
@@ -374,7 +374,18 @@ def _finalize_migration_plan(
         )
         for index, item in enumerate(ordered, start=1)
     ]
+    checked_script(steps, operation="migration")
     return steps, plan.blocking
+
+
+def _invalid_sql(error: DesignValidationError) -> MigrationWarning:
+    return MigrationWarning(
+        code="invalid_table_definition"
+        if "table" in error.details
+        else "invalid_postgres_sql",
+        message=str(error),
+        object_path=error.details.get("object"),
+    )
 
 
 def compile_migration_steps(
@@ -400,21 +411,16 @@ def compile_migration_steps(
     # Legacy saved designs can predate source validation. Never offer their
     # unresolved SQL, even if another change in the same plan is valid.
     blockers: list[MigrationWarning] = []
-    for table in desired.tables:
-        before = live_tables.get(table.id)
-        if table == before:
-            continue
-        blockers.extend(named_not_null_changes(before, table))
-        try:
+    try:
+        validate_relation_names(desired)
+        for table in desired.tables:
+            before = live_tables.get(table.id)
+            if table == before:
+                continue
+            blockers.extend(named_not_null_changes(before, table))
             validate_table_sources(table)
-        except DesignValidationError as error:
-            return [], [
-                MigrationWarning(
-                    code="invalid_table_definition",
-                    message=str(error),
-                    object_path=f"tables.{table.name}",
-                )
-            ]
+    except DesignValidationError as error:
+        return [], [_invalid_sql(error)]
     if blockers:
         return [], blockers
     desired_tables, desired_columns = table_maps(desired)
@@ -450,10 +456,13 @@ def compile_migration_steps(
     plan_relationship_changes(plan)
     plan_table_changes(plan)
     _plan_type_changes(plan)
-    _plan_function_changes(plan)
-    _plan_view_changes(plan)
-    _plan_trigger_changes(plan)
-    return _finalize_migration_plan(plan)
+    try:
+        _plan_function_changes(plan)
+        _plan_view_changes(plan)
+        _plan_trigger_changes(plan)
+        return _finalize_migration_plan(plan)
+    except DesignValidationError as error:
+        return [], [_invalid_sql(error)]
 
 
 def compare_ddl(plan: DDLPlan, inspected: SchemiiDesignContent) -> DDLComparison:

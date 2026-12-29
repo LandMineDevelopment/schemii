@@ -24,19 +24,27 @@ def _constraint_tokens(definition: str) -> list[str]:
     """Recognize modifiers even when newer syntax exceeds the bundled parser."""
     try:
         return [
-            token.name for token in scan(definition)
+            token.name
+            for token in scan(definition)
             if token.name not in {"C_COMMENT", "SQL_COMMENT"}
         ]
     except ParseError as error:
-        raise SchemaSourceError("The PostgreSQL constraint could not be read") from error
+        raise SchemaSourceError(
+            "The PostgreSQL constraint could not be read"
+        ) from error
 
 
 def validate_key_source(definition: str) -> None:
     """pg_get_constraintdef places the null policy before the key columns."""
     if "DISTINCT" in definition.upper() and _constraint_tokens(definition)[:4] == [
-        "UNIQUE", "NULLS_P", "NOT", "DISTINCT"
+        "UNIQUE",
+        "NULLS_P",
+        "NOT",
+        "DISTINCT",
     ]:
-        raise UnsupportedModifier("The design cannot preserve UNIQUE NULLS NOT DISTINCT")
+        raise UnsupportedModifier(
+            "The design cannot preserve UNIQUE NULLS NOT DISTINCT"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,23 +94,87 @@ def physical_relations(definition: str, namespace: str) -> list[tuple[str, str]]
     return list(relations)
 
 
-def identity_type(declaration: str) -> bool:
-    """Let PostgreSQL fold aliases and preserve quoted and qualified names."""
+def _fragment(source: str, *, default: bool = False) -> None:
+    """A fragment cannot close its container or hide the surrounding SQL."""
+    if "\x00" in source:
+        raise SchemaSourceError("PostgreSQL fragments cannot contain a null byte")
+    # Keep the same bound as default comparison before building the native tree.
+    long_default = default and len(source) > 8192
+    if not long_default and not any(
+        char in source for char in (";", "--", "/*", "(", ")")
+    ):
+        return
     try:
-        statements = parse_sql(f"CREATE TABLE t (c {declaration})")
-    except ParseError:
-        return False
-    if len(statements) != 1 or len(statements[0].stmt.tableElts or ()) != 1:
-        return False
-    column = statements[0].stmt.tableElts[0]
-    kind = column.typeName
-    names = tuple(part.sval for part in kind.names or ())
-    return bool(
-        names
-        and names[:-1] in ((), ("pg_catalog",))
-        and names[-1] in {"int2", "int4", "int8"}
-        and not (kind.arrayBounds or kind.typmods or kind.setof or column.constraints)
-    )
+        tokens = scan(source)
+    except ParseError as error:
+        raise SchemaSourceError("Invalid PostgreSQL fragment") from error
+    if long_default and len(tokens) > 4096:
+        raise SchemaSourceError("The PostgreSQL fragment is too complex to validate")
+    depth = 0
+    for token in tokens:
+        if token.name in {"ASCII_59", "SQL_COMMENT", "C_COMMENT"}:
+            raise SchemaSourceError("Unexpected statement boundary or comment")
+        if token.name == "ASCII_40":
+            depth += 1
+        elif token.name == "ASCII_41":
+            depth -= 1
+            if depth < 0:
+                break
+    if depth:
+        raise SchemaSourceError("Unbalanced parentheses in PostgreSQL fragment")
+
+
+class _DefaultExpression(Visitor):
+    def visit_ColumnRef(self, ancestors, node):
+        raise SchemaSourceError("A column default cannot reference a column")
+
+    def visit_SubLink(self, ancestors, node):
+        raise SchemaSourceError("A column default cannot contain a subquery")
+
+
+def validate_column_source(
+    declaration: str, default: str | None, identity: bool
+) -> None:
+    """Require exactly the authored type and optional DEFAULT in column grammar."""
+    _fragment(declaration)
+    suffix = ""
+    if default is not None:
+        _fragment(default, default=True)
+        suffix = f" DEFAULT {default.strip()}"
+    try:
+        statements = parse_sql(f"CREATE TABLE t (c {declaration.strip()}{suffix})")
+    except (ParseError, RecursionError) as error:
+        raise SchemaSourceError("Invalid PostgreSQL data type or default") from error
+    if len(statements) != 1 or not isinstance(statements[0].stmt, ast.CreateStmt):
+        raise SchemaSourceError("Expected one column definition")
+    columns = statements[0].stmt.tableElts
+    if len(columns) != 1:
+        raise SchemaSourceError("A type or default cannot add columns or constraints")
+    column = columns[0]
+    constraints = column.constraints or ()
+    expected = (ConstrType.CONSTR_DEFAULT,) if default is not None else ()
+    if (
+        column.collClause
+        or column.compression
+        or column.storage_name
+        or column.typeName.setof
+        or tuple(c.contype for c in constraints) != expected
+        or any(c.conname for c in constraints)
+    ):
+        raise SchemaSourceError("Expected only a data type and optional default")
+    if constraints:
+        _DefaultExpression()(constraints[0].raw_expr)
+    if identity:
+        kind = column.typeName
+        names = tuple(part.sval for part in kind.names or ())
+        if (
+            not names
+            or names[:-1] not in ((), ("pg_catalog",))
+            or names[-1] not in {"int2", "int4", "int8"}
+            or kind.arrayBounds
+            or kind.typmods
+        ):
+            raise SchemaSourceError("Identity requires smallint, integer or bigint")
 
 
 class _ExpressionColumns(Visitor):
@@ -146,12 +218,13 @@ def expression_column_names(
     expression: str, table: str, available: set[str], *, index_keys: bool = False
 ) -> set[str]:
     """Resolve source columns, including ordered keys and operator classes."""
+    _fragment(expression)
     source = (
         f"CREATE INDEX ON t ({expression})" if index_keys else f"SELECT ({expression})"
     )
     try:
         statements = parse_sql(source)
-    except ParseError as error:
+    except (ParseError, RecursionError) as error:
         raise SchemaSourceError(
             "The PostgreSQL expression could not be parsed"
         ) from error
@@ -175,7 +248,9 @@ def check_expression(definition: str) -> str:
             f"ALTER TABLE schemii_import ADD CONSTRAINT schemii_import {definition}"
         )[0].stmt
     except (ParseError, IndexError) as error:
-        raise SchemaSourceError("The PostgreSQL check constraint could not be parsed") from error
+        raise SchemaSourceError(
+            "The PostgreSQL check constraint could not be parsed"
+        ) from error
     if not isinstance(statement, ast.AlterTableStmt) or len(statement.cmds or ()) != 1:
         raise SchemaSourceError("The PostgreSQL check constraint is not supported")
     constraint = statement.cmds[0].def_
@@ -194,18 +269,28 @@ def index_source(definition: str) -> IndexSource:
     try:
         statements = parse_sql(definition)
     except ParseError as error:
-        raise SchemaSourceError("The PostgreSQL index definition could not be parsed") from error
+        raise SchemaSourceError(
+            "The PostgreSQL index definition could not be parsed"
+        ) from error
     if len(statements) != 1 or not isinstance(statements[0].stmt, ast.IndexStmt):
-        raise SchemaSourceError("The PostgreSQL definition is not one CREATE INDEX statement")
+        raise SchemaSourceError(
+            "The PostgreSQL definition is not one CREATE INDEX statement"
+        )
     statement = statements[0].stmt
     if not statement.idxname or not statement.relation.relname:
         raise SchemaSourceError("The PostgreSQL index identity could not be derived")
     if statement.nulls_not_distinct:
-        raise UnsupportedModifier("The design cannot preserve NULLS NOT DISTINCT on this index")
+        raise UnsupportedModifier(
+            "The design cannot preserve NULLS NOT DISTINCT on this index"
+        )
     if statement.options:
-        raise SchemaSourceError("Index storage parameters are not represented by the design index model")
+        raise SchemaSourceError(
+            "Index storage parameters are not represented by the design index model"
+        )
     if statement.tableSpace:
-        raise SchemaSourceError("Index tablespaces are not represented by the design index model")
+        raise SchemaSourceError(
+            "Index tablespaces are not represented by the design index model"
+        )
 
     parameters = tuple(statement.indexParams or ())
     included_parameters = tuple(statement.indexIncludingParams or ())
@@ -223,8 +308,10 @@ def index_source(definition: str) -> IndexSource:
     included_columns = tuple(parameter.name for parameter in included_parameters)
     if any(not name for name in included_columns):
         raise SchemaSourceError("INCLUDE index entries must be columns")
-    expression = None if simple else ", ".join(
-        RawStream()(parameter).strip() for parameter in parameters
+    expression = (
+        None
+        if simple
+        else ", ".join(RawStream()(parameter).strip() for parameter in parameters)
     )
     predicate = (
         RawStream()(statement.whereClause).strip()
@@ -249,8 +336,12 @@ def target_independent_routine(definition: str, namespace: str) -> str:
     try:
         statements = parse_sql(definition)
     except ParseError as error:
-        raise SchemaSourceError("The PostgreSQL routine definition could not be parsed") from error
-    if len(statements) != 1 or not isinstance(statements[0].stmt, ast.CreateFunctionStmt):
+        raise SchemaSourceError(
+            "The PostgreSQL routine definition could not be parsed"
+        ) from error
+    if len(statements) != 1 or not isinstance(
+        statements[0].stmt, ast.CreateFunctionStmt
+    ):
         raise SchemaSourceError("The PostgreSQL routine definition is not supported")
     statement = statements[0].stmt
     names = tuple(statement.funcname or ())
@@ -267,7 +358,9 @@ def target_independent_trigger(definition: str, namespace: str) -> str:
     try:
         statements = parse_sql(definition)
     except ParseError as error:
-        raise SchemaSourceError("The PostgreSQL trigger definition could not be parsed") from error
+        raise SchemaSourceError(
+            "The PostgreSQL trigger definition could not be parsed"
+        ) from error
     if len(statements) != 1 or not isinstance(statements[0].stmt, ast.CreateTrigStmt):
         raise SchemaSourceError("The PostgreSQL trigger definition is not supported")
     statement = statements[0].stmt
