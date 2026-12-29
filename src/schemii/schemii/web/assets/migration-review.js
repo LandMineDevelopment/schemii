@@ -614,7 +614,9 @@ export function createMigrationReviewController({
 
   function handleReviewError(error) {
     state.error = error;
-    if (!state.plan && error?.code === "design_changed") state.reloadDesign = true;
+    if (!state.plan && ["design_changed", "workspace_changed", "workspace_target_changed"].includes(error?.code)) {
+      state.reloadDesign = true;
+    }
     if (error?.code === "migration_execution_active") state.needsExecutionLookup = true;
     if (error?.code !== "column_conversion_changed" && error?.code !== "migration_execution_active") return;
 
@@ -651,7 +653,7 @@ export function createMigrationReviewController({
     render();
     try {
       if (state.reloadDesign) {
-        await reloadWorkspace();
+        await reloadWorkspace({ refreshWorkspace: true });
         if (!current(version, workspaceId)) return;
         // The workspace session reports snapshot failures through its state.
         const { catalogError } = context();

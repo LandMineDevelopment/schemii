@@ -37,16 +37,20 @@ async function mount(t) {
     await page.close();
     assert.deepEqual(errors, []);
   });
-  const server = { plan: { ...original }, revision: 3, reviews: [], saves: [], snapshotError: false };
+  const server = { plan: { ...original }, revision: 3, reviews: [], saves: [], snapshotError: false, workspace: { ...workspace } };
   await page.route("**/*", async route => {
     const request = route.request();
     const url = new URL(request.url()).pathname;
     if (url === "/") return route.fulfill({ body, contentType: "text/html" });
     const match = url.match(/^\/assets\/(common\/)?([\w.-]+)$/);
     if (match) return route.fulfill({ path: asset((match[1] ? "common" : "schemii") + "/web/assets/" + match[2]) });
+    if (url === "/api/v1/schemii/workspaces/shop") return route.fulfill({ json: server.workspace });
     if (url === "/api/v1/schemii/workspaces/shop/migration-executions") return route.fulfill({ json: { executions: [] } });
     if (url === "/api/v1/schemii/workspaces/shop/migration-plans") {
       server.reviews.push(request.postDataJSON().expectedDesignRevision);
+      if (request.postDataJSON().expectedWorkspaceRevision !== server.workspace.revision) {
+        return route.fulfill({ status: 409, json: { error: { code: "workspace_changed", message: "The workspace changed." } } });
+      }
       const id = "review" + server.reviews.length;
       return route.fulfill({ status: 201, json: { ...server.plan, id, reviewDigest: id + "-digest",
         designFingerprint: "design" + server.plan.designRevision, catalogFingerprint: "live",
@@ -73,15 +77,15 @@ async function mount(t) {
     const feedback = bindWorkspaceFeedback({ signal: new AbortController().signal, requestCloseDialog: () => false });
     const byId = id => document.getElementById(id);
     const dialog = byId("migration-dialog");
-    const context = { workspace, design: { revision: 3, fingerprint: "design3" }, connections: [{ id: "pg", name: "Store" }] };
+    const { createWorkspaceSession } = await import("/assets/workspace-session.js");
+    const context = { activeWorkspace: workspace, design: { revision: 3, fingerprint: "design3" }, connections: [{ id: "pg", name: "Store" }] };
+    const session = createWorkspaceSession({
+      api, state: context, signal: new AbortController().signal, commitWorkspaceState: patch => Object.assign(context, patch),
+      canvas: { setInteractive() {} }, display: { renderStatus() {} }, layout: { restore() {} }, picker: { remember() {} },
+    });
     const review = createMigrationReviewController({
-      api, getContext: () => context, confirm: feedback.askConfirmation, notify: feedback.showToast,
-      notifyError: feedback.errorToast,
-      async reloadWorkspace() {
-        context.catalogError = null;
-        try { Object.assign(context, await api.getDesignSnapshot(workspace.id)); }
-        catch (error) { context.catalogError = error; }
-      },
+      api, getContext: () => ({ ...context, workspace: context.activeWorkspace }), confirm: feedback.askConfirmation,
+      notify: feedback.showToast, notifyError: feedback.errorToast, reloadWorkspace: session.loadActiveDesign,
       elements: {
         dialog, body: byId("migration-review-body"), rebuildHelp: byId("migration-rebuild-help"), status: byId("migration-status"),
         apply: byId("apply-migration-button"), refresh: byId("refresh-migration-button"), resolve: byId("resolve-migration-button"),
@@ -136,6 +140,22 @@ test("the exact live changes are visible at both sizes and keyboard dismissal sa
   await button("Close").click();
   await expect(dialog).toBeHidden();
   assert.deepEqual(server.saves, []);
+});
+
+test("a concurrent workspace rename requires a fresh review and new consent without replay", async t => {
+  const { server, open, button, ack, adopt } = await mount(t);
+  await open.click();
+  await ack.check();
+  server.workspace.name = "Renamed";
+  server.plan.workspaceRevision = ++server.workspace.revision;
+  server.save = () => ({ status: 409, json: { error: { code: "workspace_changed", message: "The workspace changed." } } });
+  await adopt.click();
+  await button("Reload design and review").click();
+  await expect(ack).toBeVisible();
+  await expect(ack).not.toBeChecked();
+  await expect(adopt).toBeDisabled();
+  assert.equal(server.saves.length, 1);
+  assert.equal(server.reviews.length, 2);
 });
 
 test("a rejected adoption and a lost snapshot recover through reads without replaying either save", async t => {
