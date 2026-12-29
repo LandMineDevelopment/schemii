@@ -12,6 +12,14 @@ from .query import aggregate
 _Value = tuple[str, bool]  # (measure ID, at filtered total)
 
 
+def calculation_operands(step: dict, total: bool, *, grouped: bool) -> tuple[_Value, _Value]:
+    """Resolve both inputs at the same grains for execution and contributor drill."""
+    return (
+        (step["numeratorId"], total),
+        (step["denominatorId"], total or (grouped and step["denominatorGrain"] == "total")),
+    )
+
+
 def _stages(selected: ResolvedMeasure, grouped: bool):
     """Work backwards so each stage keeps only values still used downstream."""
     needed = {(selected.definition["id"], False)}
@@ -20,14 +28,7 @@ def _stages(selected: ResolvedMeasure, grouped: bool):
         expressions: dict[_Value, tuple[_Value, _Value]] = {}
         for key in sorted(needed):
             if key[0] == step["id"]:
-                total = key[1]
-                expressions[key] = (
-                    (step["numeratorId"], total),
-                    (
-                        step["denominatorId"],
-                        total or (grouped and step["denominatorGrain"] == "total"),
-                    ),
-                )
+                expressions[key] = calculation_operands(step, key[1], grouped=grouped)
         carried = needed - expressions.keys()
         stages.append((carried, expressions))
         needed = carried | {value for pair in expressions.values() for value in pair}

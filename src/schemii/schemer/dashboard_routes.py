@@ -107,10 +107,10 @@ def validate_dashboard(services, owner, body):
             raise ValueError("Tile selections may only override required source-conditional model filters")
         _validate_selections(scopes, tile.selections)
         if tile.measure:
-            measures = measure_fields(saved, tile)
             selections = validation_selections(prompts, body, tile)
             explore = tile_report_query(body, tile, selections).explore
             original = plan_tile_output(saved, tile, explore, bounded=True)
+            measures = measure_fields(original, tile)
             if tile.detail_fields:
                 plan_drill_fields(saved, explore, original, tile.drill_sources(measures))
             continue

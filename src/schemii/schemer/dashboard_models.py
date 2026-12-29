@@ -102,7 +102,7 @@ class InlineDashboardTile(Contract):
 class DashboardTile(InlineDashboardTile):
     measure: MeasureReference | None = Field(
         default=None,
-        description="One visible base measure at the dashboard's model revision. Leave measures empty. "
+        description="One visible measure or calculation at the dashboard's model revision. Leave measures empty. "
                     "To switch back to inline fields, send measure: null on the same tile.",
     )
 

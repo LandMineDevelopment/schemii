@@ -24,7 +24,6 @@ from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from .access import OwnerReportAccess, ReportAccess
 from .admission import run_cleanup, run_native
-from .tile_measures import base_field
 
 
 def report_plan(services, owner, body, *, fresh=False, bounded=True):
@@ -37,8 +36,6 @@ def report_plan(services, owner, body, *, fresh=False, bounded=True):
         model = load_model(services, owner, model.id, model.revision)
     planner = QueryPlanner(catalog, model.definition, model.catalog_fingerprint,
                            model_revision=model.revision if pin else None)
-    if pin:
-        base_field(planner, pin)
     return model, planner.plan(body.explore, bounded=bounded).render()
 
 
