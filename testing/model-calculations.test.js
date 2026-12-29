@@ -40,6 +40,20 @@ test("grouping uses every visible component and counts shared calculations only 
   assert.match(rules().issue, /cycle/);
 });
 
+test("grouping leaves room for shared operands at every intermediate grain", () => {
+  const dimensions = Array.from({ length: 63 }, (_, i) => ({ ...region, column: String(i) }));
+  const measures = [won, attempts].map(item => ({ ...item, dimensions }));
+  const share = { ...rate, id: "share", operation: "percent_of_total", denominatorId: "won", denominatorGrain: "total" };
+  for (const [denominatorId, limit] of [["won", 62], ["rate", 61]]) {
+    const result = { ...rate, id: "result", numeratorId: "share", denominatorId };
+    const model = { revision: 3, definition: { measures, calculations: [share, rate, result] } };
+    const preview = n => previewOutputs({ fields: dimensions.slice(0, n), measure: { ...pin, id: "result" } }, model);
+    assert.equal(preview(limit).issue, "");
+    assert.equal(preview(limit).limit, limit);
+    assert.match(preview(limit + 1).issue, /grouping fields/);
+  }
+});
+
 test("a matching pin cannot authorize a stale calculation plan", () => {
   const draft = { fields: [], measure: pin, measures: [won, attempts], calculations: [rate] };
   const { operation, numeratorId, denominatorId, denominatorGrain, filterScope } = rate;

@@ -12,11 +12,27 @@ export function measureLabel(item, choices) {
     ? `${item.label} · ${item.id}` : item.label;
 }
 
+// Match calculation_queries._stages. Between two steps a reused value can
+// occupy one column for its group and another for the complete filtered total.
+function calculationWidth(result, steps, inputs) {
+  const needed = new Set(["group:" + result.id]);
+  let width = inputs;
+  for (const step of [...steps.values()].reverse()) {
+    width = Math.max(width, needed.size);
+    for (const grain of ["group:", "total:"]) {
+      if (!needed.delete(grain + step.id)) continue;
+      needed.add(grain + step.numeratorId);
+      needed.add((step.denominatorGrain === "total" ? "total:" : grain) + step.denominatorId);
+    }
+  }
+  return width;
+}
+
 // Bind editor choices and Explore grouping to the same set of visible inputs.
 // The server owns the source proofs, filter participation and calculation itself.
 export function bindMeasure(index, item) {
   if (item.aggregate) return { measure: item };
-  const components = new Set(), visiting = new Set(), complete = new Set();
+  const components = new Set(), visiting = new Set(), complete = new Map();
   function visit(entry) {
     if (!entry || (entry !== item && entry.visibility !== "visible")) return "Choose a visible measure.";
     if (entry.aggregate) {
@@ -36,7 +52,7 @@ export function bindMeasure(index, item) {
     visiting.add(entry.id);
     const issue = visit(index.get(entry.numeratorId)) || visit(index.get(entry.denominatorId));
     visiting.delete(entry.id);
-    complete.add(entry.id);
+    complete.set(entry.id, entry);
     return issue;
   }
   const issue = visit(item);
@@ -58,7 +74,7 @@ export function bindMeasure(index, item) {
   return {
     measure: { ...item, input: { table: fact.input.table }, factKey: fact.factKey,
       requiredScopeIds: fact.requiredScopeIds, dimensions },
-    components: [...components],
+    components: [...components], width: calculationWidth(item, complete, components.size),
   };
 }
 
