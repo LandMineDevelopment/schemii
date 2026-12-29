@@ -180,7 +180,7 @@ await offlineReport(response, async page => {
   const field = column => ({ table: 'o', column });
   const date = field('ordered_at');
   columns.push({ name: date.column, family: 'date' });
-  const measure = { id: 'sales', label: 'Net sales', aggregate: 'sum', visibility: 'visible',
+  const measure = { id: 'sales', label: 'Net sales', aggregate: 'sum', visibility: 'visible', factKey: ['id'], additivity: 'additive',
     input: { ...field('spend'), family: 'integer' }, dimensions: [field('status'), date], requiredScopeIds: ['minimum'] };
   model.definition.measures = [measure, { ...measure, id: 'hidden', label: 'Secret', visibility: 'hidden' }];
   model.definition.scopes = [{ id: 'minimum', label: 'Minimum order', kind: 'required', requirement: 'optional',
@@ -302,6 +302,69 @@ await offlineReport(response, async page => {
   assert.deepEqual(updates.at(-1).tiles.map(tile => tile.id), [pinned.id]);
   await page.setViewportSize({ width: 1440, height: 900 });
   console.log('Saved measures, prompts, date compatibility, guarded reselection, clear and atomic removal passed.');
+
+  const orders = { ...measure, id: 'orders', label: 'Orders', aggregate: 'count',
+    input: { ...field('id'), family: 'integer' }, dimensions: [field('status')] };
+  const ratio = { id: 'average', label: 'Sales per order', operation: 'ratio', visibility: 'visible',
+    numeratorId: measure.id, denominatorId: orders.id, denominatorGrain: 'group', filterScope: 'filtered' };
+  const share = { ...ratio, id: 'share', label: 'Order value share', operation: 'percent_of_total',
+    numeratorId: ratio.id, denominatorId: ratio.id, denominatorGrain: 'total' };
+  model.definition.measures.push(orders);
+  model.definition.calculations = [share, ratio, { ...share, id: 'private', label: 'Private share', visibility: 'hidden' }];
+  await page.reload();
+  await button('Edit Status').press('Enter');
+  await picker.focus();
+  await expect(page.getByRole('option').locator('strong')).toHaveText([
+    'Inline fields', 'Recognized sales', 'Orders', 'Order value share · Percent of total', 'Sales per order · Ratio',
+  ]);
+  await choose('Saved measure', 'Sales per order');
+  await button('Use measure').click();
+  await expect(picker).toBeFocused();
+  await expect(page.locator('.tile-measure')).toContainText('Recognized sales ÷ Orders');
+  await expect(page.locator('.field-output .error')).toHaveText('· Incompatible');
+  await button('Remove Dimensions 2').press('Enter');
+  await choose('Saved measure', 'Order value share');
+  await expect(page.locator('.tile-measure')).toContainText('across all filtered groups');
+  await expect(page.locator('.tile-measure')).toContainText('Minimum order');
+  await expect(page.locator('.tile-editor-body')).toContainText('3 of 64 distinct');
+  await expect(page.locator('.tile-editor [role=alert]')).toBeEmpty();
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/calculation-desktop.png' });
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  const calculated = dashboard.tiles[0];
+  assert.deepEqual(calculated.measure, { id: 'share', modelRevision: 3 });
+  assert.deepEqual(calculated.measures, []);
+  assert.equal(calculated.timeAnalysis, undefined);
+  assert.deepEqual(calculated.reportFilters, filters);
+  assert.deepEqual(calculated.detailFields, pinned.detailFields);
+  share.visibility = 'hidden';
+  model.revision = 4;
+  const beforeRepair = updates.length;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await startRepairs();
+  await expect(picker).toHaveValue('');
+  await expect(page.locator('.tile-measure')).toContainText('previous measure is hidden');
+  await expect(page.locator('.tile-measure')).not.toContainText(share.label);
+  await choose('Saved measure', 'Sales per order');
+  await expect(picker).toBeFocused();
+  await expect(page.locator('.tile-editor [role=alert]')).toBeEmpty();
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/calculation-phone.png' });
+  await apply.press('Enter');
+  const commitRepair = review.getByRole('button', { name: 'Update to v4' });
+  await expect(commitRepair).toBeFocused();
+  await expect(review).toContainText('Saved measure · Sales per order · v4');
+  assert.equal(updates.length, beforeRepair);
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/calculation-staged-phone.png' });
+  await page.keyboard.press('Enter');
+  await finishSave();
+  assert.equal(updates.length, beforeRepair + 1);
+  assert.deepEqual(dashboard.tiles[0].measure, { id: 'average', modelRevision: 4 });
+  assert.deepEqual(dashboard.tiles[0].reportFilters, filters);
+  assert.deepEqual(dashboard.selections, prompt);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  console.log('Nested calculations, shared dimensions, inherited filters and hidden calculation repair passed.');
+
   await button('Create dashboard').click();
   await page.getByLabel('Dashboard name').fill('Archive list');
   await choose('Schemoo model', 'Order books');

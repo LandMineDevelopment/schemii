@@ -7,7 +7,7 @@ import { renderReportFilters, renderParameterValues } from '#model/filter-contro
 import { aggregateChoices, fieldLabel } from '#model/model-columns.js';
 import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
-import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, isKpiMeasure, savedMeasure } from './dashboard-state.js';
+import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, dimensionLimit, isKpiMeasure, savedMeasure } from './dashboard-state.js';
 import { measurePicker } from './tile-measures.js';
 import { fieldProblems } from './repair-state.js';
 
@@ -77,7 +77,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   // The model and catalog are fixed for this editor, even when changing a
   // tile field or tab re-renders the controls.
   const choicesByMode = new Map();
-  function fieldList(title, key, measure = false, allowed) {
+  function fieldList(title, key, measure = false, allowed, limit = 64) {
     const host = element('section', { className: 'field-section', dataset: { fieldList: key } });
     host.append(element('h3', { text: title }));
     const mode = !measure ? 'raw' : current.kind === 'kpi' ? 'kpi' : 'measure';
@@ -86,9 +86,9 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     const choices = stale ? [] : allowed ? choicesByMode.get(mode).filter(field => allowed.has(fieldKey(field))) : choicesByMode.get(mode);
     const select = modelSelect(`Add ${title.toLowerCase()}`, choices.map((field, index) => [String(index), field.label]), '', value => {
       const field = choices[Number(value)]; if (!field) return;
-      if (current[key].length >= (allowed ? 63 : 64)) {
+      if (current[key].length >= limit) {
         invalid = true;
-        error.textContent = allowed ? 'A saved measure allows up to 63 dimensions.' : 'Choose no more than 64 output columns.';
+        error.textContent = allowed ? `This measure allows up to ${limit} dimensions.` : 'Choose no more than 64 output columns.';
         return;
       }
       const options = aggregateChoices(modelDraft, catalog, field);
@@ -153,7 +153,9 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     const allowed = selected && new Set(selected.dimensions?.map(fieldKey));
     const stale = current.measure && !selected;
     const count = drillSourceCount(current, selected);
-    if (exposed || invalid || count > 64 || stale || (allowed && current.dimensions.some(field => !allowed.has(fieldKey(field))))
+    const limit = selected ? dimensionLimit(selected) : 64;
+    if (exposed || invalid || count > 64 || stale || current.dimensions.length > limit
+      || (allowed && (!allowed.size || current.dimensions.some(field => !allowed.has(fieldKey(field)))))
       || (current.kind === 'kpi' && current.measures.length && !isKpiMeasure(current))) validate();
     disposeSelects(body); body.replaceChildren();
     tabbar.replaceChildren();
@@ -173,10 +175,10 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
           focusPicker(body.querySelector('.tile-measure') || body.querySelector('[data-field-list=measures]'));
         });
         if (picker) body.append(picker);
-        if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, allowed));
+        if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, allowed, limit));
         if (!current.measure) body.append(fieldList('Measures', 'measures', true));
         if (!stale) body.append(element('p', { className: 'hint', text: current.detailFields.length
-          ? `Drill-through uses ${count} of 64 distinct source fields, including this view.`
+          ? `Tile and drill-through use ${count} of 64 distinct source fields.`
           : 'No drill. Add optional drill-through columns to show contributing records.' }));
       }
     } else if (tab === 'filters') {
@@ -187,7 +189,8 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
       renderReportFilters(filters, { draft: modelDraft, catalog, onChange: () => { current.reportFilters = modelDraft.reportFilters; refreshValidation(); }, onLoadDomain });
       body.prepend(element('p', { className: 'hint', text: 'These filters apply only to this tile. Required model slicers are controlled by the dashboard.' }));
     } else {
-      const guidance = current.measure ? 'Choose columns that keep one row per contributing record.' : 'Related columns can repeat contributing records.';
+      const guidance = selected?.operation ? 'Viewers choose a component to see its raw contributing records. Choose columns that keep one row per record.'
+        : current.measure ? 'Choose columns that keep one row per contributing record.' : 'Related columns can repeat contributing records.';
       body.append(element('p', { className: 'hint', text: stale ? 'Choose a measure to check the drill column limit.'
         : `${count} of 64 distinct source fields across this view and drill-through. ${guidance}` }));
       if (current.detailFields.length) {
@@ -199,7 +202,9 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     }
     if (focusList) {
       const section = body.querySelector(`[data-field-list="${focusList}"]`);
-      (section.querySelectorAll('.field-output')[focusIndex] || section.querySelector('input')).focus();
+      const target = section.querySelectorAll('.field-output')[focusIndex] || section.querySelector('input:enabled');
+      if (target) target.focus();
+      else focusPicker(body.querySelector('.tile-measure'));
     }
   }
   function close() {

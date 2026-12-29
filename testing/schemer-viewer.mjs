@@ -37,7 +37,8 @@ const data = {
   total: [[count], [[10]]],
 };
 data.share = data.status;
-const drills = [];
+const drills = [], detailPlans = [];
+let staleDrill = false;
 const plans = { monthly: { drillAvailable: true }, status: { drillAvailable: true }, total: { scalar: true, drillAvailable: false } };
 async function response(route, path) {
   const ok = json => route.fulfill({ json });
@@ -48,15 +49,21 @@ async function response(route, path) {
     const shared = { id: model.id, name: model.name, database: model.database, namespace: model.namespace, revision: model.revision, bindingKey: 'a'.repeat(64), definition: { scopes: [] } };
     return ok({ dashboard, model: permissions.edit ? model : shared, catalog: permissions.edit ? catalog : {}, permissions });
   }
+  if (path.endsWith('/plan')) {
+    detailPlans.push(route.request().postDataJSON());
+    return ok({ drill: true, sql });
+  }
   if (!path.endsWith('/executions/stream')) return route.abort();
   const { selection } = route.request().postDataJSON();
   if (selection) drills.push(selection);
   const batch = selection ? [path.split('/').at(-3)] : tiles.map(tile => tile.id);
   const frames = [{ type: 'start', tiles: batch.map(tileId => ({
-    tileId, plan: { ...(!selection && plans[tileId]), ...(permissions.edit && { sql }) },
+    tileId, plan: { ...(!selection || staleDrill ? plans[tileId] : { drill: true }),
+      ...(permissions.edit && !(selection && plans[tileId].drillComponents) && { sql }) },
   })) }];
   for (const tileId of batch) {
-    const [names, rows, completion] = data[selection ? 'report' : tileId];
+    const sample = selection && !staleDrill ? selection.componentIndex === undefined ? data.report : data.raw[selection.componentIndex] : data[tileId];
+    const [names, rows, completion] = sample;
     frames.push({ type: 'rows', tileId, columns: names.map(name => ({ name })), rows },
       { type: 'complete', tileId, rowCount: rows.length, ...completion });
   }
@@ -299,17 +306,150 @@ await offlineReport(response, async page => {
   assert.deepEqual(sourceReads, []);
   delete plans.kpi.scalar;
   plans.bar.drillAvailable = false;
+  // A valid labeled preview stays visible, but a lone numerator cannot
+  // stand in for the complete set of contributing components.
   plans.aggregate.drillComponents = [{ componentIndex: 0, role: 'Numerator', grain: 'group', label: 'Units' }];
   await page.reload();
   await expect(card('kpi').locator('.empty-state')).toContainText('aggregation report');
   await expect(card('kpi').locator('.kpi-value')).toHaveCount(0);
   await open('aggregate');
   await expect(viewer.locator('tbody')).toContainText('paid');
-  await expect(viewer.locator('.drill-mark')).toHaveCount(0);
+  await expect(viewer.locator('.drill-mark, .component-picker')).toHaveCount(0);
   await close();
   await open('bar');
   await expect(viewer.locator('.bar-group')).toHaveCount(2);
   await expect(viewer.locator('.drill-mark')).toHaveCount(0);
+  await close();
   console.log('Projected measure tiles, scalar proof, keyboard drill, CSV labels and selection export passed.');
+
+  // A nested calculation may reuse an input at both grains. Its index comes
+  // from the plan, never from a label, array position or a local formula.
+  const pin = { id: 'weighted', modelRevision: 1 };
+  const calculation = { ...pin, outputIndex: 2, calculation: { operation: 'percent_of_total',
+    numeratorId: 'rate', denominatorId: 'rate', denominatorGrain: 'total', filterScope: 'filtered' } };
+  const components = [
+    { componentIndex: 0, label: 'Units sold', role: 'Numerator / Numerator', grain: 'group' },
+    { componentIndex: 3, label: 'Orders', role: 'Denominator / Denominator', grain: 'total' },
+    { componentIndex: 1, label: 'Orders', role: 'Numerator / Denominator', grain: 'group' },
+    { componentIndex: 2, label: 'Units sold', role: 'Denominator / Numerator', grain: 'total' },
+  ];
+  const tile = { id: 'weighted', kind: 'aggregate', title: 'Order share', dimensions: [status, date], measures: [], detailFields: [] };
+  tiles.splice(0, tiles.length, tile);
+  plans.weighted = { outputLabels: ['Status', 'Date', 'Order share'], drillAvailable: true, drillComponents: components };
+  data.weighted = [['status', 'day', 'output'], [['paid', null, 0.625]], { limitReached: true }];
+  data.raw = {
+    0: [['Order ID', 'Units'], [[8, 3]]],
+    3: [['Order ID', 'Units'], [[8, 3], [12, 7]]],
+  };
+  const mark = { dimensions: [{ ...status, value: 'paid' }, { ...date, value: null }], measureIndex: 0 };
+  const picker = viewer.getByRole('region', { name: 'Choose a component' });
+  const options = picker.getByRole('button');
+  const selectedCell = viewer.locator('.expanded-chart-body td').last();
+  const initial = drills.length;
+  for (const edit of [true, false]) {
+    permissions.edit = edit;
+    if (edit) { tile.measure = pin; tile.detailFields = [field('id'), field('units')]; plans.weighted.measure = calculation; }
+    else { delete tile.measure; tile.detailFields = []; delete plans.weighted.measure; }
+    const size = edit ? 'desktop' : 'phone';
+    await page.setViewportSize(edit ? { width: 1440, height: 900 } : { width: 390, height: 844 });
+    await page.reload();
+    await open('weighted');
+    await selectedCell.press('Enter');
+    await expect(options.first()).toBeFocused();
+    await expect(options).toHaveCount(4);
+    await expect(options.first()).toHaveAccessibleName('Units sold Selected group Numerator / Numerator');
+    await expect(options.nth(1)).toHaveAccessibleName('Orders All filtered groups Denominator / Denominator');
+    await expect(picker).toContainText('outside the preview');
+    await expect(viewer.locator('.drill-pane .viewer-footer')).toBeHidden();
+    if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/choices-' + size + '.png' });
+    await page.keyboard.press('Escape');
+    await expect(selectedCell).toBeFocused();
+    const before = drills.length;
+    await selectedCell.press('Space');
+    await expect(options.first()).toBeFocused();
+    assert.equal(drills.length, before);
+    await page.keyboard.press('Enter');
+    await expect(viewer.locator('.drill-body table')).toBeVisible();
+    assert.deepEqual(drills.at(-1), { ...mark, componentIndex: 0 });
+    await expect(viewer.locator('.drill-body tbody tr')).toHaveCount(1);
+    await expect(viewer.locator('.filter-chips')).toContainText('ordered_at is NULL');
+    await expect(viewer.locator('.drill-pane .pane-title')).toBeFocused();
+    await button('Change component').press('Enter');
+    await expect(options.first()).toBeFocused();
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    await expect(viewer.locator('.drill-body table')).toBeVisible();
+    const selection = { ...mark, componentIndex: 3 };
+    assert.deepEqual(drills.at(-1), selection);
+    await expect(viewer.locator('.filter-chips')).toContainText('Orders · Denominator / Denominator · All filtered groups');
+    await expect(viewer.locator('.filter-chips')).not.toContainText('paid');
+    await expect(viewer.locator('.drill-pane')).toContainText('Raw contributing records');
+    await expect(viewer.locator('.drill-body')).toContainText('Order ID');
+    await expect(viewer.locator('.drill-body tbody tr')).toHaveCount(2);
+    if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/contributors-' + size + '.png' });
+    const payload = { expectedRevision: 1, selections: {}, selection };
+    if (edit) {
+      await button('Show detail SQL').click();
+      await expect(page.getByRole('dialog', { name: 'Detail rows · generated SQL' })).toBeVisible();
+      assert.deepEqual(detailPlans, [payload]);
+      await button('Close SQL').click();
+      const raw = page.waitForEvent('download');
+      await button('Cached CSV').click();
+      assert.equal(await readFile(await (await raw).path(), 'utf8'), '"Order ID","Units"\r\n"8","3"\r\n"12","7"');
+    } else {
+      await expect(button('Show detail SQL')).toHaveCount(0);
+      await expect(button('Cached CSV')).toHaveCount(0);
+    }
+    await page.evaluate(() => {
+      HTMLFormElement.prototype.submit = function () { window.selected = JSON.parse(new FormData(this).get('payload')); };
+    });
+    await button('Download selected records').click();
+    await page.waitForFunction(() => window.selected);
+    assert.deepEqual(await page.evaluate(() => window.selected), payload);
+    await button('Close details').click();
+    await expect(selectedCell).toBeFocused();
+    await close();
+  }
+  assert.equal(detailPlans.length, 1);
+  permissions.drill = permissions.export = false;
+  await page.reload();
+  await open('weighted');
+  await expect(viewer.locator('tbody')).toContainText('0.625');
+  await expect(viewer.locator('.drill-mark, .component-picker, .viewer-footer button')).toHaveCount(0);
+  await close();
+  Object.assign(permissions, { edit: true, drill: true, export: true });
+  tile.measure = pin;
+  plans.weighted.measure = { ...calculation, modelRevision: 2 };
+  await page.reload();
+  await open('weighted');
+  await expect(viewer.locator('.empty-state')).toContainText('does not match');
+  await expect(viewer.locator('.drill-mark, .component-picker, .viewer-footer button')).toHaveCount(0);
+  assert.equal(drills.length, initial + 4);
+  await close();
+
+  // An ungrouped result has one filtered set, even with a denominator at
+  // total grain. A stale preview cannot be used as its contributor grid.
+  Object.assign(permissions, { edit: false, drill: true, export: false });
+  delete tile.measure;
+  Object.assign(tile, { kind: 'kpi', dimensions: [], detailFields: [] });
+  data.weighted = [['output'], [[1]]];
+  plans.weighted = { scalar: true, outputLabels: ['Share'], drillAvailable: true, drillComponents: [
+    { componentIndex: 0, label: 'Orders', role: 'Numerator and denominator', grain: 'total' },
+  ] };
+  staleDrill = true;
+  await page.reload();
+  await open('weighted');
+  await viewer.locator('.kpi-value').press('Enter');
+  await expect(options.first()).toHaveAccessibleName('Orders All filtered rows Numerator and denominator');
+  await options.first().press('Enter');
+  await expect(viewer.locator('.drill-body')).toContainText('do not match the selected component');
+  await expect(viewer.locator('.drill-body table')).toHaveCount(0);
+  staleDrill = false;
+  await button('Retry detail rows').press('Enter');
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  await expect(viewer.locator('.filter-chips')).toContainText('All filtered rows');
+  assert.deepEqual(drills.at(-1), { dimensions: [], measureIndex: 0, componentIndex: 0 });
+  await close();
+  console.log('Composite group and total drill choices, keyboard return, raw CSV, plan and export parity, grants and stale preview passed.');
   console.log('Measure names, row sizing, overlap, scroll cues, SQL, selection scope, pane retention and grants passed.');
 });
