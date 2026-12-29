@@ -245,8 +245,8 @@ class ReportAccess(_ReportTarget):
                 or current.connection_id != self.source.profile_id or current.database != self.profile.database):
             raise _changed()
         previous = self._model
-        if previous is not None and (previous.namespace != current.namespace
-                                     or previous.definition != current.definition):
+        if previous is not None and (previous.namespace != current.namespace or previous.definition != current.definition
+                                     or (self.dashboard.has_named_measures and previous.revision != current.revision)):
             raise ApiProblem(409, "model_revision_conflict", "The report model changed. Reload the report.")
         self._model = current
         return current
@@ -321,13 +321,13 @@ class ReportCatalogs:
     def __init__(self, base, access):
         self.base, self.access = base, access
 
-    def get(self, services, actor, connection_id, namespace, *, fresh=False):
+    def get(self, services, actor, connection_id, namespace, *, fresh=False, require_readable=False):
         # ModelCatalogs projects grants through this report's scoped connection.
         if (services.connections is not self.access or actor != self.access.actor
                 or connection_id != self.access.profile.id
                 or namespace != self.access.current_model().namespace):
             raise ApiProblem(403, "report_source_forbidden", "This report cannot use that database connection.")
-        catalog = self.base.get(services, actor, connection_id, namespace, fresh=True)
+        catalog = self.base.get(services, actor, connection_id, namespace, fresh=True, require_readable=require_readable)
         # Recheck application grants and revisions after target I/O.
         self.access.check()
         return catalog

@@ -236,7 +236,8 @@ def dashboard_context(dashboard_id: str, request: Request,
         # Context is a read of the current model so Schemer can offer an explicit
         # dashboard update when its saved model revision is stale.
         model, profile = load_model_with_profile(services, principal.user_id, dashboard.model_id)
-        catalog = model_catalog(services, principal.user_id, model, fresh=True)
+        catalog = model_catalog(services, principal.user_id, model, fresh=True,
+                                require_readable=dashboard.has_named_measures)
         if permissions["edit"]:
             source = document(model)
             if is_file_id(profile.id):
@@ -274,7 +275,8 @@ async def dashboard_parameter_values(dashboard_id: str, body: ParameterValuesReq
         if not permissions["edit"] and model.revision != dashboard.model_revision:
             raise ApiProblem(409, "model_revision_conflict", "Ask the report owner to update this dashboard.")
         with parameter_lookup_errors(permissions):
-            catalog = await run_native(model_catalog, services, principal.user_id, model, fresh=True)
+            catalog = await run_native(model_catalog, services, principal.user_id, model, fresh=True,
+                                       require_readable=dashboard.has_named_measures)
             if not permissions["edit"]:
                 check_viewer_parameter(viewer_scopes(model, dashboard, catalog), body)
             plan = await run_native(domain_query, catalog, model, body)

@@ -211,7 +211,7 @@ def readable_fields(definition, catalog):
 def viewer_dashboard(services, actor, dashboard):
     """Use one current grant-scoped catalog for both the dashboard and assistant controls."""
     model = load_model(services, actor, dashboard.model_id)
-    catalog = model_catalog(services, actor, model, fresh=True)
+    catalog = model_catalog(services, actor, model, fresh=True, require_readable=dashboard.has_named_measures)
     return project_viewer_dashboard(model, dashboard, catalog)
 
 
@@ -238,6 +238,7 @@ def project_viewer_dashboard(model, dashboard, catalog):
                 "report_filters": [],
                 "selections": {},
                 "dimensions": [field for field in tile.dimensions if readable(field)],
+                "measure": None,
                 "measures": [field for field in tile.measures if readable(field)],
                 "detail_fields": [
                     field for field in tile.detail_fields if readable(field)
@@ -353,6 +354,9 @@ def report_planning(permissions):
             raise
         raise ApiProblem(422, "invalid_dashboard", "Ask the report owner to review this tile.") from error
     except ApiProblem as error:
+        if not permissions["edit"] and (error.code.startswith(("measure_", "invalid_measure_"))
+                                        or error.code == "invalid_dashboard"):
+            raise ApiProblem(error.status_code, "invalid_dashboard", "Ask the report owner to review this tile.") from error
         if permissions["edit"] or error.code not in {
             "model_source_drift", "field_not_exposed", "invalid_model_query", "parameter_unbound",
         }:

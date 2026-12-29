@@ -2,8 +2,8 @@
 from datetime import datetime
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from pydantic import Field, model_validator
-from schemii.schemoo.models import Contract, SelectedField, ScopeSelection, ReportFilter
+from pydantic import Field, model_serializer, model_validator
+from schemii.schemoo.models import Contract, MeasureReference, SelectedField, ScopeSelection, ReportFilter
 
 KPI_GUIDANCE = "For a KPI, aggregate one source field. To show each group, switch to an aggregation report."
 DRILL_LIMIT = "Tile and drill columns together can use at most 64 distinct source fields."
@@ -48,7 +48,7 @@ class TimeAnalysis(Contract):
         return self
 
 
-class DashboardTile(Contract):
+class InlineDashboardTile(Contract):
     id: str = Field(min_length=1, max_length=100)
     title: str = Field(min_length=1, max_length=128)
     kind: Literal["detail", "aggregate", "bar", "line", "donut", "kpi"]
@@ -60,9 +60,13 @@ class DashboardTile(Contract):
     limit: int = Field(default=100, ge=1, le=100)
     time_analysis: TimeAnalysis | None = None
 
-    def drill_sources(self) -> list[SelectedField]:
+    @property
+    def measure_count(self) -> int:
+        return len(self.measures)
+
+    def drill_sources(self, measures=None) -> list[SelectedField]:
         """One raw source per column, including measures used under several aggregates."""
-        fields = [*self.dimensions, *self.measures, *self.detail_fields]
+        fields = [*self.dimensions, *(self.measures if measures is None else measures), *self.detail_fields]
         return list({(field.table, field.column): field for field in fields}.values())
 
     @model_validator(mode="after")
@@ -71,21 +75,21 @@ class DashboardTile(Contract):
             raise ValueError("Tile title cannot be blank")
         if any(f.aggregate != "none" for f in self.dimensions + self.detail_fields):
             raise ValueError("Dimensions and detail columns must be raw fields")
-        if len(self.dimensions) + len(self.measures) > 64:
+        if len(self.dimensions) + self.measure_count > 64:
             raise ValueError("A tile supports at most 64 output fields")
         for fields in (self.dimensions, self.measures, self.detail_fields):
             if len({(f.table, f.column, f.aggregate) for f in fields}) != len(fields):
                 raise ValueError("Duplicate tile fields are not allowed")
         if self.kind == "detail":
-            if not self.detail_fields or self.dimensions or self.measures:
+            if not self.detail_fields or self.dimensions or self.measure_count:
                 raise ValueError("Detail tiles require detail columns and no grouped fields")
-        elif not self.measures:
+        elif not self.measure_count:
             raise ValueError("Analytic tiles require at least one measure")
         if self.kind in {"bar", "line", "donut"} and not self.dimensions:
             raise ValueError("Charts require at least one dimension")
-        if self.kind == "donut" and len(self.measures) != 1:
+        if self.kind == "donut" and self.measure_count != 1:
             raise ValueError("Donut charts require exactly one measure")
-        if self.kind == "kpi" and (self.dimensions or len(self.measures) != 1):
+        if self.kind == "kpi" and (self.dimensions or self.measure_count != 1):
             raise ValueError("KPI tiles require one measure and no dimensions")
         if self.time_analysis:
             if (self.time_analysis.table, self.time_analysis.column) not in {(f.table, f.column) for f in self.dimensions}:
@@ -95,6 +99,33 @@ class DashboardTile(Contract):
         return self
 
 
+class DashboardTile(InlineDashboardTile):
+    measure: MeasureReference | None = Field(
+        default=None,
+        description="One visible base measure at the dashboard's model revision. Leave measures empty. "
+                    "To switch back to inline fields, send measure: null on the same tile.",
+    )
+
+    @property
+    def measure_count(self) -> int:
+        return len(self.measures) + int(self.measure is not None)
+
+    @model_validator(mode="after")
+    def valid_measure(self):
+        if self.measure and self.measures:
+            raise ValueError("Choose either a saved measure or inline measures.")
+        if self.measure and self.time_analysis:
+            raise ValueError("Time analysis is unavailable for saved measures.")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_tile(self, handler):
+        data = handler(self)
+        if self.measure is None:
+            data.pop("measure", None)
+        return data
+
+
 class _DashboardDefinition(Contract):
     name: str = Field(min_length=1, max_length=128)
     model_id: str = Field(pattern=r"^model_[0-9a-f]{32}$")
@@ -102,6 +133,10 @@ class _DashboardDefinition(Contract):
     optional_filters: list[str] = Field(default_factory=list, max_length=20)
     selections: dict[str, ScopeSelection] = Field(default_factory=dict, max_length=20)
     tiles: list[DashboardTile] = Field(default_factory=list, max_length=64)
+
+    @property
+    def has_named_measures(self) -> bool:
+        return any(tile.measure is not None for tile in self.tiles)
 
     @model_validator(mode="after")
     def valid_dashboard(self):
@@ -120,7 +155,7 @@ class DashboardCreate(_DashboardDefinition):
     @model_validator(mode="after")
     def valid_analytics(self):
         for tile in self.tiles:
-            if tile.kind == "kpi" and tile.measures[0].aggregate == "none":
+            if tile.kind == "kpi" and tile.measures and tile.measures[0].aggregate == "none":
                 raise ValueError(f"{tile.title}: {KPI_GUIDANCE}")
             if tile.detail_fields and len(tile.drill_sources()) > 64:
                 raise ValueError(f"{tile.title}: {DRILL_LIMIT}")

@@ -19,7 +19,7 @@ from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.schemoo.service import load_model, model_catalog, domain_query
 from schemii.schemoo.domain import ParameterValuesRequest
 from .access import available_dashboards
-from .dashboard_models import DashboardUpdate
+from .dashboard_models import DashboardUpdate, InlineDashboardTile
 from .ai_decision import action_guard, authorize, dashboard_inventory, report_target
 from .viewer import report_planning, check_viewer_parameter, parameter_lookup_errors, readable_fields, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardConflictError
@@ -125,10 +125,16 @@ class ParameterValues(Contract):
     parameter_id: str = Field(min_length=1, max_length=200)
     search: str = Field(default="", max_length=500)
 
-_ARGUMENTS = {"list_dashboards": Empty, "get_dashboard": Empty,
-              "plan_tile": Tile, "execute_tile": Tile, "drill_tile": DrillTile,
-              "parameter_values": ParameterValues,
-              "update_dashboard": DashboardUpdate}
+AiDashboardUpdate = create_model(
+    "AiDashboardUpdate", __base__=DashboardUpdate,
+    tiles=(list[InlineDashboardTile], Field(default_factory=list, max_length=64)),
+)
+
+_ARGUMENTS: dict[str, type[Contract]] = {
+    "list_dashboards": Empty, "get_dashboard": Empty,
+    "plan_tile": Tile, "execute_tile": Tile, "drill_tile": DrillTile,
+    "parameter_values": ParameterValues, "update_dashboard": AiDashboardUpdate,
+}
 _ACTION_TYPES = [create_model("Schemer" + "".join(part.title() for part in name.split("_")),
     __base__=Contract, operation=(Literal[name], ...), args=(model, ...))
     for name, model in _ARGUMENTS.items()]
@@ -221,7 +227,7 @@ def _dashboard_summary(bundle, *, with_fields=False):
     elif dashboard.optional_filters or with_fields:
         model = load_model(bundle.services, bundle.owner, dashboard.model_id, dashboard.model_revision)
         scopes = model.definition.scopes
-    if file_target(bundle.binding):
+    if file_target(bundle.binding) or bundle.dashboard.has_named_measures:
         result = context(bundle, bundle.owner, dashboard.id)
     else:
         result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
@@ -265,6 +271,8 @@ def redact_context(context):
 
 def _plan_tile(bundle, tile_id, selections, selection=None):
     dashboard = bundle.dashboard
+    if any(tile.id == tile_id and tile.measure for tile in dashboard.tiles):
+        raise ApiProblem(422, "report_action_forbidden", "Open the dashboard to run this tile.")
     planning = None
     with report_planning(bundle.permissions):
         if selections and set(selections) - set(dashboard.optional_filters):
@@ -401,6 +409,9 @@ def _execute(current, owner, dashboard_id, parsed):
     if name == "update_dashboard":
         if not current.permissions["edit"]:
             raise ApiProblem(403, "report_action_forbidden", "Only this dashboard's author can edit it.")
+        if current.dashboard.has_named_measures:
+            raise ApiProblem(422, "report_action_forbidden", "Open the dashboard to edit this report.")
+        args = DashboardUpdate.model_validate(args.model_dump())
         if args.model_id != current.dashboard.model_id:
             raise ApiProblem(422, "dashboard_model_immutable", "This dashboard cannot switch models.")
         try:
