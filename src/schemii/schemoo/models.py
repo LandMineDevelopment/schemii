@@ -242,10 +242,18 @@ class MeasureInput(MeasureField):
     family: Literal["integer", "numeric", "float", "text", "date", "time", "timestamp", "boolean", "uuid"]
 
 
+MeasureId = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[^\s\x00]+$")]
+
+
+class MeasureReference(Contract):
+    id: MeasureId
+    modelRevision: int = Field(ge=1, strict=True)
+
+
 class ModelMeasure(Contract):
     """One physical fact occurrence, identified by the input alias and ordered key."""
 
-    id: str = Field(min_length=1, max_length=200, pattern=r"^[^\s\x00]+$")
+    id: MeasureId
     label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")]
     visibility: Literal["visible", "hidden"]
     input: MeasureInput
@@ -327,12 +335,23 @@ class ReportFilter(Contract):
     conditions: list[Condition] = Field(default_factory=list, max_length=32)
 
 
-class ExploreState(Contract):
+class InlineExplore(Contract):
     root: str = Field(default="", max_length=200)
     fields: list[SelectedField] = Field(default_factory=list, max_length=64)
     selections: dict[str, ScopeSelection] = Field(default_factory=dict, max_length=20)
     reportFilters: list[ReportFilter] = Field(default_factory=list, max_length=32)
     limit: int = Field(default=100, ge=1, le=100)
+
+
+class ExploreState(InlineExplore):
+    measure: MeasureReference | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_explore(self, handler):
+        data = handler(self)
+        if self.measure is None:
+            data.pop("measure", None)
+        return data
 
 
 class ModelCreate(Contract):

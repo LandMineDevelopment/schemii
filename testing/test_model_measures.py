@@ -92,7 +92,7 @@ def edge(target, source_column, target_column="id"):
     )
 
 
-class ModelMeasureTest(unittest.TestCase):
+class ModelFixture(unittest.TestCase):
     def connect(self, engine, parts=("db",)):
         self.connection = "pg_" + "a" * 32
         resource = TargetResource(engine, parts)
@@ -126,10 +126,11 @@ class ModelMeasureTest(unittest.TestCase):
             self.services, "author", self.connection, "main"
         )
 
-    def setUp(self):
-        self.connect("postgresql", ("host", 5432, "db"))
         self.request = Mock()
         self.request.app.state.services = self.services
+
+    def setUp(self):
+        self.connect("postgresql", ("host", 5432, "db"))
         self.principal = Principal(user_id="author", authentication_source="session")
         self.measure = dict(
             id="sold",
@@ -191,10 +192,10 @@ class ModelMeasureTest(unittest.TestCase):
         update = models.ModelUpdate(
             name=model.name, definition=definition, expected_revision=model.revision
         )
-        return service.replace_model_definition(
-            self.services, "author", model.id, update
-        )
+        return service.replace_model_definition(self.services, "author", model.id, update)
 
+
+class ModelMeasureTest(ModelFixture):
     def test_create_reopen_rename_layout_stale_omission_and_clear(self):
         created = self.create()
         self.access.check_operation.assert_called_with(

@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from sqlglot import exp
 from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import source_issues
+from .measure_queries import resolve_measure
 from .measures import validate_measures
 from .source_contract import model_contract
 from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
@@ -117,8 +118,11 @@ class _ModelWrite:
     access: ProductConnectionAccess
     binding: TargetBinding
     permissions: TargetPermissions
+    model_revision: int | None
 
     def check_write(self, actor, model, locked: LockedConnection | None = None):
+        if self.model_revision is not None and model.revision != self.model_revision:
+            raise ModelConflictError(model.revision)
         identity = self.binding.identity
         if ((model.connection_owner_id or actor) != identity.owner_id
                 or (is_file_id(model.connection_id) and identity.resource.parts != (model.database,))):
@@ -136,7 +140,7 @@ def model_write_access(services, owner, model, *, measured=False):
     if isinstance(access, AssistantModelAccess):
         return access
     binding, permissions = access.check_permissions(owner, model.connection_id, TargetOperation.MODEL_READ)
-    return _ModelWrite(access, binding, permissions)
+    return _ModelWrite(access, binding, permissions, model.revision if measured else None)
 
 
 def _source_profile(services, owner, model):
@@ -321,9 +325,10 @@ def patch_model_definition(services, owner, model_id, body):
 class QueryPlanner:
     """One authorized catalog and definition snapshot for a single request."""
 
-    def __init__(self, catalog, definition, fingerprint=""):
+    def __init__(self, catalog, definition, fingerprint="", *, model_revision=None):
         self.catalog = catalog
         self.rules = document(definition)
+        self.model_revision = model_revision
         self.fingerprint = fingerprint
         exposed = self.rules.get("exposedFields")
         self.allowed = None if exposed is None else {(f["table"], f["column"]) for f in exposed}
@@ -331,7 +336,7 @@ class QueryPlanner:
     @cached_property
     def issues(self):
         issues = source_issues(self.catalog.document, self.rules)
-        if self.catalog.assistant and issues:
+        if (self.catalog.assistant or self.model_revision is not None) and issues:
             # The saved baseline can name columns and keys absent from the
             # readable projection. Preserve blocking validation and warn once.
             blocked = any(issue.get("severity", "breaking") == "breaking" for issue in issues)
@@ -361,6 +366,7 @@ class QueryPlanner:
 
     def plan(self, explore, *, bounded=True, participation_fields=None, scope_outer_nodes=None) -> GeneratedQuery:
         query = document(explore)
+        named = resolve_measure(self.catalog, self.rules, self.model_revision, query) if query.get("measure") else None
         if not query.get("root"):
             query["root"] = self.rules.get("root", "")
         # Keep the original error precedence. Hidden fields must fail before
@@ -372,8 +378,10 @@ class QueryPlanner:
         diagnostics = {}
         try:
             preview = self.preview
+            if named:
+                validate_measures(self.catalog, {**self.rules, "measures": [named]}, preview=preview)
             diagnostics = {"cycleEdges": list(preview.cycle_edges)}
-            result = preview.compile({**self.rules, **query}, bounded=bounded,
+            result = preview.compile({**self.rules, **query}, bounded=bounded, named_measure=named,
                                      participation_fields=participation_fields,
                                      scope_outer_nodes=scope_outer_nodes)
         except ValueError as error:
@@ -390,6 +398,21 @@ class QueryPlanner:
 
 def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True) -> QueryPlan:
     return QueryPlanner(catalog, definition, fingerprint).plan(explore, bounded=_bounded).render()
+
+
+def plan_explore(services, owner, model, explore, *, draft=None, expected=None) -> QueryPlan:
+    """Only an owned saved snapshot can supply revision evidence to the planner."""
+    named = explore.measure is not None
+    if named and draft is not None and draft != model.definition:
+        raise ApiProblem(422, "measure_draft", "Save model changes before previewing a named measure.")
+    catalog = model_catalog(services, owner, model, fresh=named or expected is not None,
+                            expected=expected, require_readable=named)
+    if not named:
+        return plan_query(catalog, draft or model.definition, explore, model.catalog_fingerprint)
+    # Use the authoritative revision again after waiting on target inspection.
+    saved = load_model(services, owner, model.id, model.revision)
+    planner = QueryPlanner(catalog, saved.definition, saved.catalog_fingerprint, model_revision=saved.revision)
+    return planner.plan(explore).render()
 
 
 def execute_query(services, owner, model, console_id, plan: QueryPlan, tasks, *, expected,

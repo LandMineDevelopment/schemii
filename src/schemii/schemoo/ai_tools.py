@@ -29,7 +29,7 @@ from . import routes
 from .api_errors import api_errors
 from .domain import ParameterValuesRequest
 from .catalog import assistant_inspections
-from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelGraph, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
+from .models import Contract, InlineExplore, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelGraph, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
 from .service import AssistantModelAccess, model_catalog
 from .store import ModelConflictError
 
@@ -73,24 +73,18 @@ class PageArguments(ResultReference):
     cursor: str | None = Field(default=None, min_length=1, max_length=512)
 
 
-class AiQueryExplore(ExploreState):
+class AiQueryExplore(InlineExplore):
     fields: list[SelectedField] = Field(min_length=1, max_length=64,
         description="Include the user's chosen query outputs and aggregates for this action. Catalog and exposed fields are not chosen outputs. If none are chosen, ask the user before calling this action.")
-
-
-class AiPlanRequest(routes.PlanRequest):
-    explore: AiQueryExplore
-
-
-class AiValidateRequest(routes.ValidateRequest):
-    explore: AiQueryExplore
 
 
 def _bound(model):
     reference = ModelReference.model_fields["model_id"]
     fields: dict[str, tuple[Any, Any]] = {"model_id": (reference.annotation, deepcopy(reference))}
     if "definition" in model.model_fields:
-        fields["definition"] = (ModelGraph | None, None) if model is AiValidateRequest else (ModelGraph, ...)
+        fields["definition"] = (ModelGraph | None, None) if model is routes.ValidateRequest else (ModelGraph, ...)
+    if "explore" in model.model_fields:
+        fields["explore"] = (AiQueryExplore if model in (routes.ValidateRequest, routes.PlanRequest) else InlineExplore, ...)
     if "console_id" in model.model_fields:
         field = deepcopy(model.model_fields["console_id"])
         field.default_factory = lambda: "con_" + secrets.token_hex(16)
@@ -171,7 +165,7 @@ _BODIES = {
     "update_model": ModelUpdate, "patch_model": ModelPatch,
     "update_layout": LayoutUpdate, "update_explore": ExploreUpdate,
     "create_preview": PreviewCreate, "update_preview": PreviewUpdate,
-    "validate_model": AiValidateRequest, "plan_model": AiPlanRequest,
+    "validate_model": routes.ValidateRequest, "plan_model": routes.PlanRequest,
     "explain_model": routes.ExecutionRequest, "analyze_model": routes.ExecutionRequest,
     "execute_model": routes.ExecutionRequest, "parameter_values": ParameterValuesRequest,
     "domain_values": routes.AuthorDomainRequest,
@@ -179,6 +173,7 @@ _BODIES = {
 _ARGUMENTS = {
     **{name: _bound(model) for name, model in _BODIES.items()},
     "create_model": create_model("AiCreateRequest", __base__=routes.CreateRequest,
+                                 explore=(InlineExplore, Field(default_factory=InlineExplore)),
                                  definition=(ModelGraph, Field(default_factory=ModelGraph))),
     "catalog": CatalogArguments,
     "list_models": Contract, "list_connections": Contract, "list_namespaces": ConnectionArguments,
@@ -310,7 +305,7 @@ def _model_context(model):
         return model.model_dump(mode="json", by_alias=True, include={
             "id", "name", "revision", "layout_revision", "explore_revision", "namespace", "connection_id"})
     result = model.model_dump(mode="json", by_alias=True,
-        exclude={"definition": {"sourceContract", "exposedFields", "measures"}, "explore": {"fields"}})
+        exclude={"definition": {"sourceContract", "exposedFields", "measures"}, "explore": True if model.explore.measure else {"fields"}})
     result["fieldExposureRestricted"] = model.definition.exposedFields is not None
     result["exploreFieldCount"] = len(model.explore.fields)
     return result
@@ -492,7 +487,7 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
             # Merge the approved revision only. The store rechecks it when saving.
             if read.explore_revision != args.expected_revision:
                 raise ModelConflictError(read.explore_revision)
-            body["explore"] = {**read.explore.model_dump(), **body["explore"]}
+            body["explore"] = {**read.explore.model_dump(exclude={"measure"}), **body["explore"]}
         kwargs["body"] = _BODIES[name].model_validate(body)
     elif name in {"delete_model", "delete_preview"}:
         kwargs["expected_revision"] = args.expected_revision
@@ -514,6 +509,8 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
         return _model_receipt(result)
     if name in {"create_preview", "update_preview"}:
         return _preview_receipt(_json(result))
+    if name == "list_previews":
+        return {"previews": [_json(p) for p in result.previews if not p.explore.measure]}
     if name == "get_model":
         context = _model_context(result)
         if file_target(binding):

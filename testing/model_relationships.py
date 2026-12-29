@@ -177,12 +177,10 @@ def check_model(api, user, fixture, reader, sources, step=nullcontext):
         columns = {(t["name"], c["name"]): c for t in catalog["tables"] for c in t["columns"]}
         assert columns.keys() == COLUMNS
         for (_, name), column in columns.items():
-            assert column["family"] == ("text" if name == "title" else "integer")
-            assert column["comparisonGroup"]
+            assert column["comparisonGroup"] and column["family"] == ("text" if name == "title" else "integer")
     with step("model-save"):
         request = model_request(catalog)
-        saved = api(user, "POST", "/schemoo/models", request, 201)
-        path = "/schemoo/models/" + saved["id"]
+        path = "/schemoo/models/" + api(user, "POST", "/schemoo/models", request, 201)["id"]
         model = api(user, "GET", path)
         query = dict(expectedRevision=model["revision"], explore=model["explore"])
 
@@ -196,8 +194,7 @@ def check_model(api, user, fixture, reader, sources, step=nullcontext):
         source["pairs"][1]["sourceColumn"] = "dst"
         error = api(user, "POST", path + "/validate", dict(**query, definition=draft), 422)["error"]
         assert error["code"] == "model_source_drift"
-        assert any(i["kind"] == "changed_relationship" and i["relationshipId"] == source_id
-                   for i in error["details"]["issues"])
+        assert ("changed_relationship", source_id) in {(i["kind"], i.get("relationshipId")) for i in error["details"]["issues"]}
 
     with step("model-rows"):
         check_rows(api, user, path, query, DETAIL, reader if Op.AI_READ in fixture.reads else None)
@@ -234,25 +231,26 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
 
 
 def check_number_scope(api, user, catalog):
-    request = dict(model_request(catalog), name="Required book number")
-    definition = request["definition"]
-    # Both pages match book 7. The link's summary should still total 7 on each page.
-    definition["edges"][0] = dict(id="book", kind="logical", source="link", target="src",
-                                  sourceColumn="book", targetColumn="book")
-    total = dict(id="total", label="Total", operation="sum", column="book")
-    summary = dict(kind="aggregate", source="link", groupBy=KEYS["links"], outputs=[total])
-    definition["nodes"].append(dict(id="summary", table="links", label="Summary", derivation=summary))
-    request["explore"]["fields"] = [dict(table="src", column="book"), dict(table="summary", column="total")]
-    alternative = dict(id="by-book", inputs=[dict(id="book", type="number", label="Book")],
-                       conditions=[dict(table=t, column="book", parameterId="book") for t in ("link", "src")])
-    definition["scopes"] = [dict(id="books", kind="required", rowBehavior="keep_unmatched", alternatives=[alternative])]
+    request = inputs.number_scope_request(model_request(catalog), KEYS)
     model = api(user, "POST", "/schemoo/models", request, 201)
     path = "/schemoo/models/" + model["id"]
 
-    def query(value, root="link"):
-        explore = dict(model["explore"], root=root, selections=dict(books=dict(values=dict(book=value))))
+    def query(value, root="link", **outputs):
+        explore = dict(outputs or model["explore"], root=root, selections=dict(books=dict(values=dict(book=value))))
         return dict(expectedRevision=model["revision"], explore=explore)
 
+    previews = path + "/previews"
+    pin = dict(id="pages", modelRevision=model["revision"])
+    initial = query("8", "src", measure=pin)
+    saved = api(user, "POST", previews, dict(name="Pages", explore=initial["explore"]), 201)
+    named = query("7", "src", measure=pin)
+    update = dict(name=saved["name"], expectedRevision=saved["revision"], explore=named["explore"])
+    updated = api(user, "PUT", previews + "/" + saved["id"], update)
+    reopened, = api(user, "GET", previews)["previews"]
+    assert reopened == updated and reopened["revision"] == saved["revision"] + 1
+    assert reopened["explore"]["measure"] == pin
+    named["explore"] = reopened["explore"]
+    assert check_rows(api, user, path, named, [[14]])["measure"]["id"] == "pages"
     large = 9007199254740993
     for root in ("link", "src"):
         check_rows(api, user, path, query("7", root), [[7, 7], [7, 7]])
@@ -265,8 +263,7 @@ def check_number_scope(api, user, catalog):
 
     # The only row has book 7. Rounding the first input would expose that row.
     for value in ("7.0000000000000001", "1e-999999", "1e999999", "NaN", "1__2", True):
-        error = api(user, "POST", path + "/plan", query(value), 422)["error"]
-        assert error["code"] == "invalid_model_query"
+        assert api(user, "POST", path + "/plan", query(value), 422)["error"]["code"] == "invalid_model_query"
 
 
 def tool_catalog(services, actor, namespace, reader):
