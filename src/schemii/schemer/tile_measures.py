@@ -48,22 +48,15 @@ def measure_fields(planner, tile):
     ]
 
 
-def validation_selections(scopes, dashboard, tile):
-    """Compile every selected rule at save time, leaving prompts unanswered.
+def validation_selections(prompts, dashboard, tile):
+    """Only defer inputs the viewer can supply through dashboard controls.
 
     These typed operands exist only in the validation copy. The planner still
     checks bindings, supplied values, defaults, paths, and join cardinality.
     The resulting plan must never be executed, returned or saved.
     """
     result = {**dashboard.selections, **tile.selections}
-    for scope in scopes:
-        if (
-            scope.requirement == "optional"
-            and scope.id not in dashboard.optional_filters
-        ):
-            # A measure can activate this rule, but the viewer has no control
-            # for it. In that case the model must provide a usable default.
-            continue
+    for scope in prompts:
         selected = result.get(scope.id) or ScopeSelection()
         option = next(
             (

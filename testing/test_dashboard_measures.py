@@ -256,6 +256,42 @@ class DashboardMeasuresTest(fixtures.ModelFixture):
                 **optional,
             )
 
+    def conditional_input(self, field, scope_id="minimum", **options):
+        self.rules["scopes"].append(
+            dict(
+                id=scope_id,
+                kind="conditional",
+                requirement="required",
+                rowBehavior="require_matching",
+                **fixtures.alternatives(
+                    dict(field, operator="gte", parameterId="min"),
+                    inputs=[dict(id="min", type="integer", **options)],
+                ),
+            )
+        )
+
+    def test_conditional_input_must_be_saved_when_no_viewer_control_exists(self):
+        self.conditional_input(INPUT)
+        self.publish()
+        with self.assertRaises(ApiProblem) as missing:
+            self.dashboard(KPI)
+        self.assertEqual(missing.exception.details["parameterId"], "min")
+        saved = self.dashboard(
+            dict(KPI, selections={"minimum": dict(values={"min": 4})})
+        )
+        self.assertEqual(
+            self.plan(saved).document["parameterValues"]["minimum"], {"min": 4}
+        )
+
+    def test_conditional_input_uses_defaults_and_ignores_absent_sources(self):
+        self.conditional_input(INPUT, defaultValue=3)
+        self.rules["edges"].append(fixtures.edge("other", "order_id"))
+        self.conditional_input(fixtures.field("other", "line"), "unused")
+        self.publish()
+        plan = self.plan(self.dashboard(KPI))
+        self.assertEqual(plan.document["parameterValues"]["minimum"], {"min": 3})
+        self.assertNotIn("unused", plan.document["activeScopes"])
+
     def test_added_detail_alias_does_not_activate_conditional_filter_or_drop_unmatched_facts(
         self,
     ):
