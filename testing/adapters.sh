@@ -15,6 +15,7 @@ if [[ $# != 1 ]]; then
       target_setup='CREATE SCHEMA ddl_source AUTHORIZATION writer;
 CREATE SCHEMA "A1.New" AUTHORIZATION writer;
 CREATE SCHEMA "A1.Live" AUTHORIZATION writer;
+CREATE SCHEMA "Transfer.New" AUTHORIZATION writer;
 CREATE SCHEMA ddl_refusal AUTHORIZATION writer;'
       ;;
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;

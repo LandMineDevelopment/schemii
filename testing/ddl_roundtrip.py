@@ -14,7 +14,7 @@ import psycopg
 from psycopg import sql
 
 import adapter_fixtures as inputs
-from ddl_transfer import WORKSPACES, reopen, upgraded_store
+from ddl_transfer import WORKSPACES, reopen, transfer, upgraded_store
 from working_reviews import stage
 
 from schemii.common.backends import BackendUnavailableError, TargetOperation, registry
@@ -215,22 +215,8 @@ def execute(request, plan):
         assert monotonic() < deadline
         sleep(0.02)
         receipt = request("GET", "/schemii/migration-executions/" + receipt["id"])
-    print(
-        json.dumps(
-            {
-                k: receipt[k]
-                for k in (
-                    "status",
-                    "completedStepCount",
-                    "commitOutcome",
-                    "syncStatus",
-                    "errorCode",
-                )
-            }
-        ),
-        file=sys.stderr,
-        flush=True,
-    )
+    fields = ("status", "completedStepCount", "commitOutcome", "syncStatus", "errorCode")
+    print(json.dumps({key: receipt[key] for key in fields}), file=sys.stderr, flush=True)
     return receipt
 
 
@@ -464,6 +450,9 @@ def exercise(db, request, connections, actor, profile, timings):
         final = plan(path)
         assert final["catalogFingerprint"] == reviewed["catalogFingerprint"] and decoys() == original
         assert final["complete"] and final["driftStatus"] == "none" and not final["steps"] and not final["adoption"]
+
+    with stage(timings, "transfer"):
+        transfer(db, request, open_workspace, plan, execute)
 
 
 def check(api, origin, timings):

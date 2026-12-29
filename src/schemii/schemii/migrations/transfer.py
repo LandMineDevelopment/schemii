@@ -127,7 +127,7 @@ def _preview(
         or summary.issues or not review.import_complete or review.warnings
     ):
         block("incomplete_import", "Use a destination with a complete catalog import and baseline.")
-    source_warnings = list(getattr(inputs.source, "portable_warnings", []))
+    source_warnings = inputs.source.portable_warnings
     if source_warnings:
         block("source_coverage", "Review the source warnings and use a complete design before copying.")
     drift = bool(review.external_changes or catalog.fingerprint != baseline.catalog.fingerprint)
