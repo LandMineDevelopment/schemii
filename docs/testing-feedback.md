@@ -143,8 +143,11 @@ The managed-file command registers each mounted file twice and grants a
 reader access to one profile in disposable PostgreSQL metadata. A
 competing startup must be refused while the original app stays ready.
 After shutdown, one fresh process checks all mounted providers concurrently
-using separate sessions. It checks the picker, saved diagram, model, shared dashboard, drill
-and export. It changes grants in the active session and checks that the
+using separate sessions. It checks the picker, saved diagram, model, saved
+measure, dashboard impact review and update, sharing, drill and export.
+The shared adapter suite exercises the same reviewed update on all engines
+and owns the additional numeric input and alternative-root cases.
+The restart changes grants in the active session and checks that the
 second profile cannot unlock the first profile's saved work. Record this
 run separately. It adds no cases to the shared CI count.
 
