@@ -1,6 +1,8 @@
 #output-label { margin-left: 0; font: inherit; color: inherit; }
-#model-measures .section-heading { margin-bottom: 4px; }
-.new-measure { padding-inline: 10px; font-size: 12px; }
+#model-measures .section-heading { margin-bottom: 4px; flex-wrap: wrap; }
+.measure-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.measure-actions .ui-button { padding-inline: 9px; font-size: 12px; }
+#measure-preview .measure-actions { justify-content: flex-end; margin-bottom: 10px; }
 .measure-list { max-height: 23dvh; overflow-y: auto; }
 .measure-list button {
   display: flex;
@@ -32,7 +34,9 @@
   overflow-wrap: anywhere;
   font-size: 13px;
 }
-#warnings .measure-plan p { margin: 3px 0 0; }
+#warnings .measure-plan p, .measure-body .measure-plan p { margin: 3px 0 0; }
+.measure-body .measure-plan { margin: 0; }
+.measure-editor .mf-dialog-error { overflow-wrap: anywhere; }
 .preview-add.grouping { grid-template-columns: minmax(0,1fr) auto; }
 .preview-add.grouping > :first-child { grid-column: auto; }
 .preview-output.grouping .field-name { grid-column: 2; }
@@ -83,7 +87,7 @@
   .measure-row { gap: 8px; }
   .measure-checks > div { grid-template-columns: minmax(0,1fr); }
   .measure-editor .mf-label :is(select, input), .measure-choice input, #fields .grouping input { min-height: 42px; font-size: 16px; padding-inline: 6px; }
-  .measure-checks label, .measure-list button, .new-measure, .measure-editor .ui-button { min-height: 42px; }
+  .measure-checks label, .measure-list button, .measure-actions .ui-button, .measure-editor .ui-button { min-height: 42px; }
   .measure-editor .mf-dialog-footer .ui-button { padding-inline: 9px; }
   .measure-editor .mf-dialog-footer { padding-top: 8px; }
 }

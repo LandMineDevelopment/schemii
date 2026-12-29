@@ -1,21 +1,24 @@
 import { draftExplore, exposedFields, sameDocument } from "./model-state.js";
 import { nodeColumns } from "./model-columns.js";
+import { bindMeasure, fieldKey, measureIndex } from "./measure-choices.js";
 
 export const PREVIEW_OUTPUT_LIMIT = 64;
 
-export const fieldKey = field => JSON.stringify([field.table, field.column]);
+export { fieldKey };
 
 // A measure always occupies the last output. Keep incompatible saved choices
 // available for review, but never send them as a different query.
 export function previewOutputs(draft, model) {
   const pin = draft.measure;
   if (!pin) return { limit: PREVIEW_OUTPUT_LIMIT, allows: () => true };
-  const selected = model.definition.measures?.find(item => item.id === pin.id);
+  const index = measureIndex(model.definition);
+  const selected = index.get(pin.id);
+  const binding = selected && bindMeasure(index, selected);
   const problem = !selected ? "This measure is unavailable."
     : selected.visibility !== "visible" ? "This measure is hidden."
     : pin.modelRevision !== model.revision ? `This measure uses revision ${pin.modelRevision}. The model is now at revision ${model.revision}.`
-    : "";
-  const measure = problem ? null : selected;
+    : binding.issue || "";
+  const measure = problem ? null : binding.measure;
   const allowed = new Set(measure?.dimensions?.map(fieldKey));
   const allows = field => (!field.aggregate || field.aggregate === "none") && allowed.has(fieldKey(field));
   const limit = PREVIEW_OUTPUT_LIMIT - 1;
@@ -38,10 +41,21 @@ export function previewOutputs(draft, model) {
 export function measurePlanIssue(draft, plan) {
   const pin = draft.measure;
   if (!pin && !plan?.measure) return "";
-  if (!pin || pin.id !== plan?.measure?.id || pin.modelRevision !== plan.measure.modelRevision
-    || plan.measure.outputIndex !== draft.fields.length || !plan.measure.grain || !Array.isArray(plan.measure.effectiveScopes)) {
-    return "The returned plan does not match this measure. Reload the model before running.";
-  }
+  const mismatch = "The returned plan does not match this measure. Reload the model before running.";
+  const result = plan?.measure;
+  if (!pin || pin.id !== result?.id || pin.modelRevision !== result.modelRevision
+    || result.outputIndex !== draft.fields.length || !result.grain || !Array.isArray(result.effectiveScopes)) return mismatch;
+  const index = measureIndex(draft);
+  const item = index.get(pin.id);
+  if (item?.visibility !== "visible" || result.label !== item.label || result.aggregate !== item.aggregate) return mismatch;
+  if (item.aggregate) return result.calculation ? mismatch : "";
+  const { measure, components } = bindMeasure(index, item);
+  const { operation, numeratorId, denominatorId, denominatorGrain, filterScope } = item;
+  if (!measure || !sameDocument(result.calculation, { operation, numeratorId, denominatorId, denominatorGrain, filterScope })
+    || !sameDocument(result.componentIds, components.map(entry => entry.id))
+    || !sameDocument(result.dimensions, measure.dimensions) || result.grain.table !== measure.input.table
+    || result.grain.keyCount !== measure.factKey.length || result.units !== item.units
+    || result.displayFormat !== item.displayFormat) return mismatch;
   return "";
 }
 
