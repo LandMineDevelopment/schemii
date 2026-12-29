@@ -10,25 +10,10 @@ from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.models import ResolvedPostgresConnection
 from schemii.common.connections.operations import TargetChangedError
 
-from ..admission import Lease
 from ..codec import normalize
 from ..gateway import IDLE_TRANSACTION_TIMEOUT_MS, PsycopgPostgresGateway
 from ..transactions import physical_identity
-
-
-def namespace_oid(gateway: PsycopgPostgresGateway, lease: Lease, namespace: str) -> str:
-    """A dropped and recreated schema can have the same name and contents."""
-    row = gateway._one(
-        gateway._execute_rows(
-            lease,
-            "SELECT oid::text AS id FROM pg_catalog.pg_namespace WHERE nspname = %s",
-            (namespace,),
-        )
-    )
-    oid = row.get("id")
-    if not isinstance(oid, str) or not oid.isdigit():
-        raise CatalogValidationError()
-    return oid
+from .catalog_snapshot import read_locked_catalog
 
 
 @contextmanager
@@ -76,13 +61,13 @@ def locked_catalog(
             gateway._execute_statement(lease, f"LOCK TABLE {relations} IN ACCESS SHARE MODE")
 
         def inspect() -> SchemaModel:
-            native = gateway._introspect_connection(lease, target, namespace)
-            if native.fingerprint != plan.catalog_fingerprint:
-                raise MigrationStaleError(native.fingerprint)
             identity = physical_identity(gateway, lease, target.database)
-            identity["namespace_oid"] = namespace_oid(gateway, lease, namespace)
+            native, oid = read_locked_catalog(gateway, lease, target.database, namespace)
+            identity["namespace_oid"] = oid
             if identity != plan.target_identity:
                 raise TargetChangedError()
+            if native.fingerprint != plan.catalog_fingerprint:
+                raise MigrationStaleError(native.fingerprint)
             lease.check_access()
             return normalize(native, identity=binding.identity)
 

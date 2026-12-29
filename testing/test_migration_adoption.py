@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Event
@@ -19,6 +19,8 @@ from schemii.common.backends.ddl import DDLPlan, MigrationStep, MigrationWarning
 from schemii.common.connections.operations import (
     AuthorizedTarget, GrantLifetime, TargetBinding, TargetChangedError, TargetPermissions,
 )
+from schemii.common.connections.service import ConnectionService, LockedConnection
+from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
 from schemii.common.metadata.models import get_current_principal
 from schemii.schemii.designs.models import SchemiiDesignReplace
 from schemii.schemii.designs.store import InMemoryDesignRepository
@@ -149,12 +151,15 @@ class Adoption(TestCase):
     def save(self, content):
         self.designs.replace(*self.key, SchemiiDesignReplace(expected_design_revision=1, content=content))
 
-    def test_http_acknowledges_only_this_review_and_reopens_a_noop(self):
+    def client(self):
         app = FastAPI()
         install_api_error_handlers(app)
         app.include_router(router)
         app.dependency_overrides[get_current_principal] = lambda: SimpleNamespace(user_id=OWNER)
         app.state.services = SimpleNamespace(migrations=self.service)
+        return TestClient(app)
+
+    def test_http_acknowledges_only_this_review_and_reopens_a_noop(self):
         plan = self.plan()
         self.assertFalse(plan.apply_capable)
         self.assertEqual(plan.adoption.database, "library")
@@ -165,7 +170,7 @@ class Adoption(TestCase):
                          ("tables.items.columns.label.defaultExpression", None, "7"))
         path = f"/migration-plans/{plan.id}"
         payload = dict(reviewDigest=plan.review_digest, expectedDesignRevision=1)
-        with TestClient(app) as client:
+        with self.client() as client:
             for extra in ({}, {"confirmExternalChanges": 1}, {"confirmExternalChanges": True, "sql": "ignored"}):
                 self.assertEqual(client.post(path + "/adoptions", json=payload | extra).status_code, 422)
             self.session.wait.assert_not_called()
@@ -185,6 +190,37 @@ class Adoption(TestCase):
         self.assertEqual(self.plan().drift_status, "none")
         with self.assertRaises(MigrationServiceError):
             self.adopt(plan)
+
+    def test_revocation_on_exit_acknowledges_the_commit_without_disclosing_saved_facts(self):
+        self.check_denied_delivery(ConnectionNotFoundError())
+
+    def test_changed_profile_on_exit_acknowledges_the_commit_without_disclosing_saved_facts(self):
+        self.check_denied_delivery(TargetChangedError())
+
+    def check_denied_delivery(self, denial):
+        plan = self.plan()
+        admit = self.access.use_operation.side_effect
+
+        @contextmanager
+        def revoked(*args, **kwargs):
+            with admit(*args, **kwargs) as target:
+                yield target
+            self.assertEqual(self.repository.get_plan(OWNER, plan.id).plan.status, "resolved")
+            raise denial
+
+        self.access.use_operation.side_effect = revoked
+        payload = dict(reviewDigest=plan.review_digest, expectedDesignRevision=1, confirmExternalChanges=True)
+        with self.client() as client:
+            result = client.post(f"/migration-plans/{plan.id}/adoptions", json=payload)
+        self.assertEqual(result.status_code, 409)
+        error = result.json()["error"]
+        self.assertEqual(error["code"], "migration_adoption_committed_reload_required")
+        self.assertEqual(error["details"], {"committed": True})
+        self.assertFalse(error["retryable"])
+        self.assertNotIn("items", result.text)
+        self.assertEqual(self.designs.get(*self.key).revision, 2)
+        self.assertEqual(self.repository.current_baseline(*self.key).revision, 2)
+        self.session.wait.assert_called_once()
 
     def test_review_and_persisted_authority_round_trip(self):
         plan = self.plan()
@@ -312,8 +348,6 @@ class Adoption(TestCase):
         self.assertIsNone(self.service.get_plan(OWNER, current.id).adoption)
 
     def test_lost_access_during_inspection_rolls_back_the_checkpoint(self):
-        from schemii.common.connections.store import ConnectionNotFoundError
-
         plan = self.plan()
         self.session.after_wait.side_effect = lambda: setattr(
             self.access.check_permissions, "side_effect", ConnectionNotFoundError()
@@ -387,8 +421,6 @@ class Adoption(TestCase):
         self.assertEqual(self.adopt(plan).baseline_revision, 2)
 
     def test_writer_pin_is_limited_to_the_final_inspection_even_on_error(self):
-        from schemii.common.connections.service import LockedConnection
-
         plan = self.plan()
         pin = LockedConnection(object(), Mock())
         held = []
@@ -404,18 +436,12 @@ class Adoption(TestCase):
         self.assertIsNone(self.access.use_operation.call_args.kwargs["recheck_pin"]())
 
     def test_registered_session_locks_read_only_and_rechecks_on_the_writer_cursor(self):
-        from contextlib import closing
-        from unittest.mock import MagicMock
-
-        from pglast import parse_sql
-
+        from testing.test_adoption_fence import CatalogLease, parse_statement
         from schemii.common.admin_config import AdminConfig
         from schemii.common.backends.ddl import AdoptionSession as AdoptionCapability
         from schemii.common.backends.errors import MigrationStaleError
         from schemii.common.backends.registry import BackendRegistry
         from schemii.common.connections.models import PostgresConnectionCreate
-        from schemii.common.connections.service import ConnectionService, LockedConnection
-        from schemii.common.connections.store import ConnectionNotFoundError, InMemoryConnectionRepository
         from schemii.schemii.migrations.review import reviewed_plan
 
         plan = self.plan()
@@ -439,18 +465,12 @@ class Adoption(TestCase):
             ):
                 self.assertIsInstance(session, AdoptionCapability)
                 gateway = session._gateway
-                lease = MagicMock()
+                lease = CatalogLease()
                 lease.check_access.side_effect = gateway.scope.recheck
-                lease.cursor.return_value.fetchall.return_value = []
-
-                def read(*_):
-                    lease.check_access()
-                    return source()
-
+                identity = dict(lease.identity, namespace_oid=lease.header["namespace_oid"])
                 with (
                     patch.object(gateway, "_connect", return_value=lease),
-                    patch.object(gateway, "_introspect_connection", side_effect=read),
-                    session.lock_adoption(replace(ddl, binding=target.binding)) as inspect,
+                    session.lock_adoption(replace(ddl, binding=target.binding, target_identity=identity)) as inspect,
                 ):
                     self.assertIsNone(auth.capability_revision.call_args.kwargs["cursor"])
                     pin = LockedConnection(object(), profile)
@@ -463,13 +483,12 @@ class Adoption(TestCase):
                             inspect()
                     auth.capability_revision.return_value = 7
                     pin = None
-                statements = [call.args[0] for call in lease.cursor.return_value.execute.call_args_list]
+                statements = [sql for sql, _, _ in lease.calls]
                 self.assertIn("READ COMMITTED, READ ONLY", statements[0])
                 self.assertTrue(any("pg_advisory_xact_lock" in sql for sql in statements))
                 self.assertIn('LOCK TABLE ONLY "books"."items" IN ACCESS SHARE MODE', statements)
                 for sql in statements:
-                    statement, = parse_sql(sql.replace("%s", "'books'"))
-                    self.assertIn(type(statement.stmt).__name__, {
+                    self.assertIn(parse_statement(sql), {
                         "TransactionStmt", "VariableSetStmt", "SelectStmt", "LockStmt",
                     })
                 lease.rollback.assert_called_once()

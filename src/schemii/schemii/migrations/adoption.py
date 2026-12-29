@@ -15,25 +15,49 @@ from .planner import ReconciliationResult, _id_list, _item_map
 from .repository import BaselineRecord, PlanRecord
 
 
-def _changes(before: Any, after: Any, path: str = "") -> Iterator[AdoptionChange]:
+def _segment(name: str) -> str:
+    # Dots delimit path segments. An unquoted "order" describes the list itself.
+    if name.isidentifier() and name != "order":
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _label(item: dict[str, Any], tables: dict[str, str]) -> str:
+    name = _segment(item.get("name") or item["id"])
+    if "sourceTableId" in item:
+        source = item["sourceTableId"]
+        return f"{_segment(tables.get(source, source))}.{name}"
+    if "relationName" in item:
+        return f"{_segment(item['relationName'])}.{name}"
+    if "identityArguments" in item:
+        return f"{name}({item['identityArguments']})"
+    return name
+
+
+def _changes(
+    before: Any,
+    after: Any,
+    old_tables: dict[str, str],
+    new_tables: dict[str, str],
+    path: str = "",
+) -> Iterator[AdoptionChange]:
     """Compare actual saved values, including baseline-only deltas and order."""
     if before == after:
         return
     if isinstance(before, dict) and isinstance(after, dict):
         for key in dict.fromkeys((*before, *after)):
             child = f"{path}.{key}" if path else key
-            yield from _changes(before.get(key), after.get(key), child)
+            yield from _changes(before.get(key), after.get(key), old_tables, new_tables, child)
     elif _id_list(before) and _id_list(after):
         old, new = _item_map(before), _item_map(after)
         for key in dict.fromkeys((*old, *new)):
-            item = new.get(key) or old[key]
-            name = item.get("name") or key
-            yield from _changes(old.get(key), new.get(key), f"{path}.{name}")
+            name = _label(new[key], new_tables) if key in new else _label(old[key], old_tables)
+            yield from _changes(old.get(key), new.get(key), old_tables, new_tables, f"{path}.{name}")
         if [k for k in old if k in new] != [k for k in new if k in old]:
             yield AdoptionChange(
                 object_path=f"{path}.order",
-                before=[item.get("name") or key for key, item in old.items()],
-                after=[item.get("name") or key for key, item in new.items()],
+                before=[_label(item, old_tables) for item in old.values()],
+                after=[_label(item, new_tables) for item in new.values()],
             )
     else:
         yield AdoptionChange(object_path=path, before=before, after=after)
@@ -44,6 +68,8 @@ def _delta(before: SchemiiDesignContent, after: SchemiiDesignContent) -> list[Ad
         _changes(
             before.model_dump(mode="json", by_alias=True),
             after.model_dump(mode="json", by_alias=True),
+            {table.id: table.name for table in before.tables},
+            {table.id: table.name for table in after.tables},
         )
     )
 

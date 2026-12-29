@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 
 from schemii.common.backends import BackendUnavailableError
@@ -10,6 +11,7 @@ from schemii.common.backends.ddl import AdoptionSession
 from schemii.common.backends.errors import GatewayError, MigrationStaleError
 from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.operations import (
+    AuthorizedTarget,
     TargetBinding,
     TargetChangedError,
     TargetOperation,
@@ -159,14 +161,33 @@ def reconcile_review(
             check_expiry()
 
         pin: LockedConnection | None = None
-        with access.use_operation(
-            owner,
-            authority.connection_id,
-            operation,
-            expected=binding,
-            check_access=lambda: check_sources(pin),
-            recheck_pin=(lambda: pin) if isinstance(request, MigrationAdoptionRequest) else None,
-        ) as target:
+        published = False
+
+        @contextmanager
+        def review_access() -> Iterator[AuthorizedTarget]:
+            try:
+                with access.use_operation(
+                    owner,
+                    authority.connection_id,
+                    operation,
+                    expected=binding,
+                    check_access=lambda: check_sources(pin),
+                    recheck_pin=(lambda: pin) if isinstance(request, MigrationAdoptionRequest) else None,
+                ) as target:
+                    yield target
+            except Exception:
+                if not published:
+                    raise
+                # A final delivery check can deny the saved contents after the
+                # transaction returned. Never invite a second publication.
+                raise MigrationServiceError(
+                    409,
+                    "migration_adoption_committed_reload_required",
+                    "Live changes were saved. Reload the workspace to see the result.",
+                    details={"committed": True},
+                ) from None
+
+        with review_access() as target:
             if target.binding != binding or target.adapter.database != authority.database:
                 raise TargetChangedError()
             check_sources()
@@ -189,7 +210,7 @@ def reconcile_review(
                             require_review(record, binding, request.review_digest)
                             authorize(locked)
 
-                        return repository.reconcile_drift(
+                        result = repository.reconcile_drift(
                             record=record,
                             expected_design_revision=request.expected_design_revision,
                             resolved_content=authority.merged_content,
@@ -197,6 +218,8 @@ def reconcile_review(
                             resolutions=[],
                             authorize=writer_authorization(publish, check_turn),
                         )
+                        published = True
+                        return result
                 catalog = session.inspect_catalog()
                 _check_catalog(record, binding, catalog)
             authorize(None)

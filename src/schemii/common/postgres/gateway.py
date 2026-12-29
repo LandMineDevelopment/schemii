@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 import secrets
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -90,6 +90,18 @@ def literal_namespace(namespace: str) -> bool:
         and "\x00" not in namespace
         and len(namespace.encode()) <= 63
     )
+
+
+class CatalogGroup(NamedTuple):
+    """One bounded pg_catalog query shared by snapshot and streaming reads."""
+
+    category: str
+    query: str
+    limit: int
+    fields: tuple[str, ...]
+
+    def parameters(self, namespace: str, maximum_bytes: int) -> tuple[Any, ...]:
+        return (maximum_bytes,) * len(self.fields) + (namespace, self.limit + 1)
 
 
 class ColumnConversionBatch(AbstractContextManager):
@@ -615,57 +627,47 @@ class PsycopgPostgresGateway:
                 (ddl_search_path(namespace), namespace),
             )
         )
+        self._require_namespace(namespace_row)
+        text_budget = [0]
+        groups = [
+            self._bounded_rows(database_connection, group, namespace, text_budget)
+            for group in self._catalog_groups()
+        ]
+        return self._catalog_from_groups(namespace, {**metadata, **namespace_row}, groups)
+
+    @staticmethod
+    def _require_namespace(namespace_row: Mapping[str, Any]) -> None:
         if namespace_row.get("namespace_exists") is not True:
             if namespace_row.get("namespace_exists") is False:
                 raise NamespaceNotFoundError()
             raise CatalogValidationError()
 
-        text_budget = [0]
-        groups = [
-            self._bounded_rows(
-                database_connection, "types", TYPES_QUERY, namespace,
-                self._limits.maximum_types, text_budget, ("definition",),
-            ),
-            self._bounded_rows(
-                database_connection, "tables", TABLES_QUERY, namespace,
-                self._limits.maximum_tables, text_budget, ("partition_key",),
-            ),
-            self._bounded_rows(
-                database_connection, "columns", COLUMNS_QUERY, namespace,
-                self._limits.maximum_columns, text_budget, ("default_expression",),
-            ),
-            self._bounded_rows(
-                database_connection, "constraints", CONSTRAINTS_QUERY, namespace,
-                self._limits.maximum_constraints, text_budget, ("definition",),
-            ),
-            self._bounded_rows(
-                database_connection, "indexes", INDEXES_QUERY, namespace,
-                self._limits.maximum_indexes, text_budget, ("definition", "predicate"),
-            ),
-            self._bounded_rows(
-                database_connection, "triggers", TRIGGERS_QUERY, namespace,
-                self._limits.maximum_triggers, text_budget, ("definition",),
-            ),
-            self._bounded_rows(
-                database_connection, "functions", FUNCTIONS_QUERY, namespace,
-                self._limits.maximum_functions, text_budget,
+    def _catalog_groups(self) -> tuple[CatalogGroup, ...]:
+        limits = self._limits
+        return (
+            CatalogGroup("types", TYPES_QUERY, limits.maximum_types, ("definition",)),
+            CatalogGroup("tables", TABLES_QUERY, limits.maximum_tables, ("partition_key",)),
+            CatalogGroup("columns", COLUMNS_QUERY, limits.maximum_columns, ("default_expression",)),
+            CatalogGroup("constraints", CONSTRAINTS_QUERY, limits.maximum_constraints, ("definition",)),
+            CatalogGroup("indexes", INDEXES_QUERY, limits.maximum_indexes, ("definition", "predicate")),
+            CatalogGroup("triggers", TRIGGERS_QUERY, limits.maximum_triggers, ("definition",)),
+            CatalogGroup(
+                "functions", FUNCTIONS_QUERY, limits.maximum_functions,
                 ("identity_arguments", "arguments", "return_type", "definition"),
             ),
-            self._bounded_rows(
-                database_connection, "views", VIEWS_QUERY, namespace,
-                self._limits.maximum_views, text_budget, ("query_definition",),
-            ),
-        ]
-        if sum(len(rows) for rows in groups) > self._limits.maximum_total_objects:
-            raise CatalogLimitError(
-                "total_objects",
-                self._limits.maximum_total_objects,
-                sum(len(rows) for rows in groups),
-            )
+            CatalogGroup("views", VIEWS_QUERY, limits.maximum_views, ("query_definition",)),
+        )
+
+    def _catalog_from_groups(
+        self, namespace: str, metadata: Mapping[str, Any], groups: list[list[dict[str, Any]]],
+    ) -> PostgresCatalog:
+        total = sum(len(rows) for rows in groups)
+        if total > self._limits.maximum_total_objects:
+            raise CatalogLimitError("total_objects", self._limits.maximum_total_objects, total)
         return self._build_catalog(
             namespace=namespace,
             metadata=metadata,
-            catalog_overlaps=tuple(namespace_row["catalog_overlaps"]),
+            catalog_overlaps=tuple(metadata["catalog_overlaps"]),
             type_rows=groups[0],
             table_rows=groups[1],
             column_rows=groups[2],
@@ -676,15 +678,25 @@ class PsycopgPostgresGateway:
             view_rows=groups[7],
         )
 
-    @staticmethod
+    @classmethod
     def _execute_rows(
+        cls,
         database_connection: Any,
         query: str,
         parameters: tuple[Any, ...] = (),
         *,
         maximum: int | None = None,
-        row_consumer: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        cls._read_rows(database_connection, query, parameters, maximum=maximum, consume=rows.append)
+        return rows
+
+    @staticmethod
+    def _read_rows(
+        database_connection: Any, query: str, parameters: tuple[Any, ...], *,
+        maximum: int | None, consume: Callable[[dict[str, Any]], None],
+    ) -> None:
+        """Process each bounded page without retaining a second copy of the result."""
         database_connection.check_access()
         cursor: Any | None = None
         try:
@@ -694,33 +706,18 @@ class PsycopgPostgresGateway:
                 else database_connection.cursor()
             )
             cursor.execute(query, parameters)
-            rows: list[dict[str, Any]] = []
-            if maximum is not None and hasattr(cursor, "fetchmany"):
-                while len(rows) <= maximum:
-                    raw_rows = cursor.fetchmany(min(32, maximum + 1 - len(rows)))
-                    if not isinstance(raw_rows, Sequence):
-                        raise TypeError
-                    if not raw_rows:
-                        break
-                    for row in raw_rows:
-                        if not isinstance(row, Mapping):
-                            raise TypeError
-                        converted = dict(row)
-                        if row_consumer is not None:
-                            row_consumer(converted)
-                        rows.append(converted)
-            else:
-                raw_rows = cursor.fetchall()
+            remaining = maximum + 1 if maximum is not None and hasattr(cursor, "fetchmany") else None
+            while remaining is None or remaining > 0:
+                raw_rows = cursor.fetchall() if remaining is None else cursor.fetchmany(min(32, remaining))
                 if not isinstance(raw_rows, Sequence):
                     raise TypeError
                 for row in raw_rows:
                     if not isinstance(row, Mapping):
                         raise TypeError
-                    converted = dict(row)
-                    if row_consumer is not None:
-                        row_consumer(converted)
-                    rows.append(converted)
-            return rows
+                    consume(dict(row))
+                if remaining is None or not raw_rows:
+                    break
+                remaining -= len(raw_rows)
         except GatewayError:
             raise
         except Exception:
@@ -797,46 +794,34 @@ class PsycopgPostgresGateway:
         return result
 
     def _bounded_rows(
-        self,
-        database_connection: Any,
-        category: str,
-        query: str,
-        namespace: str,
-        limit: int,
-        text_budget: list[int],
-        bounded_text_fields: tuple[str, ...],
+        self, database_connection: Any, group: CatalogGroup, namespace: str, text_budget: list[int],
     ) -> list[dict[str, Any]]:
-        def consume(row: dict[str, Any]) -> None:
-            for field_name in bounded_text_fields:
-                byte_count = row.pop(f"{field_name}_bytes", None)
-                if byte_count is None:
-                    if row.get(field_name) is not None:
-                        raise CatalogValidationError()
-                    continue
-                if type(byte_count) is not int or byte_count < 0:
-                    raise CatalogValidationError()
-                if byte_count > self._limits.maximum_definition_bytes:
-                    raise CatalogLimitError(
-                        "catalog_text",
-                        self._limits.maximum_definition_bytes,
-                        byte_count,
-                    )
-            self._consume_text((row,), text_budget)
-
-        rows = self._execute_rows(
-            database_connection,
-            query,
-            (
-                *(self._limits.maximum_definition_bytes for _ in bounded_text_fields),
-                namespace,
-                limit + 1,
-            ),
-            maximum=limit,
-            row_consumer=consume,
+        rows: list[dict[str, Any]] = []
+        self._read_rows(
+            database_connection, group.query,
+            group.parameters(namespace, self._limits.maximum_definition_bytes),
+            maximum=group.limit,
+            consume=lambda row: self._consume_catalog_row(group, text_budget, rows, row),
         )
-        if len(rows) > limit:
-            raise CatalogLimitError(category, limit, len(rows))
         return rows
+
+    def _consume_catalog_row(
+        self, group: CatalogGroup, text_budget: list[int], rows: list[dict[str, Any]], row: dict[str, Any],
+    ) -> None:
+        if len(rows) >= group.limit:
+            raise CatalogLimitError(group.category, group.limit, len(rows) + 1)
+        for field_name in group.fields:
+            byte_count = row.pop(f"{field_name}_bytes", None)
+            if byte_count is None:
+                if row.get(field_name) is not None:
+                    raise CatalogValidationError()
+                continue
+            if type(byte_count) is not int or byte_count < 0:
+                raise CatalogValidationError()
+            if byte_count > self._limits.maximum_definition_bytes:
+                raise CatalogLimitError("catalog_text", self._limits.maximum_definition_bytes, byte_count)
+        self._consume_text((row,), text_budget)
+        rows.append(row)
 
     def _consume_text(
         self,

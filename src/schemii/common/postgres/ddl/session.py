@@ -40,7 +40,8 @@ from ..gateway import (
     ddl_search_path,
     quote_identifier,
 )
-from .adoption import locked_catalog, namespace_oid
+from .adoption import locked_catalog
+from .catalog_snapshot import namespace_oid
 from .compiler import compile_migration_steps
 from .conversions import compile_conversion, conversion_candidates
 from ..transactions import current_transaction, physical_identity, transaction_status
