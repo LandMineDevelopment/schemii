@@ -82,13 +82,11 @@ export function dashboardUpdate(dashboard, patch = {}) {
 // A refreshed context may already be newer than the model the author saw.
 export function modelRevisionPatch(dashboard, displayed, context, selections) {
   const { dashboard: current, model } = context;
-  if (current.id !== dashboard.id || current.revision !== dashboard.revision ||
-      model.id !== displayed.id || model.revision !== displayed.revision) {
+  if (current?.id !== dashboard.id || current.revision !== dashboard.revision ||
+      model?.id !== displayed.id || model.revision !== displayed.revision) {
     throw new Error('The dashboard or model changed. Refresh before updating.');
   }
-  const eligible = new Set(model.definition.scopes.filter(scope => scope.requirement === 'optional').map(scope => scope.id));
-  const optionalFilters = (dashboard.optionalFilters || []).filter(id => eligible.has(id));
-  return { modelRevision: model.revision, optionalFilters, selections };
+  return { modelRevision: model.revision, selections };
 }
 
 export function markSelection(tile, row, measureIndex) {

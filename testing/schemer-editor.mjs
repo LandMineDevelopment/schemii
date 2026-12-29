@@ -1,7 +1,7 @@
 // Offline editor and library regression. Run with node testing/schemer-editor.mjs.
 import assert from 'node:assert/strict';
 import { expect } from '@playwright/test';
-import { offlineReport } from './schemer-fixture.mjs';
+import { offlineReport, savedModelImpact } from './schemer-fixture.mjs';
 
 const api = '/api/v1/schemer/dashboards';
 const columns = [{ name: 'id', family: 'integer' }, { name: 'status', family: 'text' }, { name: 'spend', family: 'integer' }];
@@ -26,6 +26,7 @@ async function response(route, path) {
   }
   if (path === api) return ok({ dashboards: viewer && blocked ? [] : [dashboard, created].filter(Boolean)
     .map(({ id, name, tiles }) => ({ id, name, tileCount: tiles.length })) });
+  if (path === api + '/models/m/impact') return ok(savedModelImpact(dashboard, model));
   if (path === api + '/a') {
     const payload = route.request().postDataJSON();
     updates.push(payload);
@@ -129,14 +130,22 @@ await offlineReport(response, async page => {
   columns.push(...extra);
   dashboard.tiles[0].detailFields = extra.map(({ name }) => ({ table: 'o', column: name, aggregate: 'none' }));
   const update = page.locator('#update-dashboard-model');
-  const submit = page.locator('.tile-editor').getByRole('button', { name: 'Update to v2' });
-  async function repairForUpdate() {
+  const review = page.locator('.dashboard-repair');
+  const submit = review.getByRole('button', { name: 'Update to v2' });
+  async function startRepairs() {
+    await expect(update).toBeVisible();
     await update.press('Enter');
+    await expect(review.getByRole('button', { name: 'Repair tiles' })).toBeFocused();
+    await page.keyboard.press('Enter');
+  }
+  async function repairForUpdate() {
+    await startRepairs();
     await page.getByRole('tab', { name: 'Drill-through columns' }).press('Enter');
     await button('Turn off drill and clear columns').press('Enter');
     await button('Next repair').press('Enter');
     await expect(page.getByLabel('Tile title')).toHaveValue('By order');
     await choose('Analytics view', 'Aggregation report');
+    await button('Stage changes').press('Enter');
     assert.equal(held, null);
   }
   await page.reload();
@@ -146,7 +155,7 @@ await offlineReport(response, async page => {
   dashboard.revision++; // A competing save after the repair dialog opened.
   const original = structuredClone(dashboard);
   await submit.press('Enter');
-  await expect(page.locator('.tile-editor [role=alert]')).toContainText('Refresh before updating');
+  await expect(review.getByRole('alert')).toContainText('Refresh before updating');
   await button('Cancel').press('Enter');
   await expect(page.locator('.tile-editor')).toHaveCount(0);
   assert.equal(held, null);
@@ -245,7 +254,7 @@ await offlineReport(response, async page => {
   await page.reload();
   await button('Edit Status').press('Enter');
   await expect(update).toBeFocused();
-  await update.press('Enter');
+  await startRepairs();
   await button('Next repair').press('Enter');
   await expect(picker).toHaveValue('');
   await expect(page.locator('.tile-measure')).toContainText('Recognized sales');
@@ -254,12 +263,13 @@ await offlineReport(response, async page => {
   await choose('Saved measure', 'Recognized sales');
   await button('Next repair').press('Enter');
   await expect(page.getByLabel('Tile title')).toHaveValue('Total sales');
-  const apply = page.locator('.tile-editor').getByRole('button', { name: 'Update to v3' });
+  const apply = button('Stage changes');
   await apply.press('Enter');
   await expect(page.locator('.tile-editor [role=alert]')).toContainText('Choose a saved measure again');
   assert.equal(updates.length, before);
   await choose('Saved measure', 'Recognized sales');
   await apply.press('Enter');
+  await review.getByRole('button', { name: 'Update to v3' }).press('Enter');
   await finishSave();
   assert.equal(updates.length, before + 1);
   assert.equal(dashboard.modelRevision, 3);

@@ -100,6 +100,8 @@ function selector(path, method, body) {
     return intent(`${tile ? 'tile' : 'dashboard'}.${code}${drill}`, dashboard, tile && decodeURIComponent(tile));
   }
   if (read) return;
+  const impact = /^schemer\/dashboards\/models\/([^/]+)\/impact$/.exec(key);
+  if (impact) return intent('dashboard.impact', impact[1]);
   const query = { 'schemer/plan': 'plan', 'schemer/query': 'run', 'schemer/query/stream': 'stream', 'schemer/query/export': 'export' }[key];
   if (query) return intent('query.' + query, body?.modelId);
   const preview = /^schemoo\/models\/([^/]+)\/(plan|validate|executions|explain|parameter-values|domain-values|duplicate)$/.exec(key);

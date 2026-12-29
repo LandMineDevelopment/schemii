@@ -28,11 +28,15 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     get catalog() { return catalog; },
     get saving() { return saving; },
     get editable() { return permissions.edit; },
+    get modelLink() { return access().modelAuthor ? $('review-dashboard-model').href : null; },
     get selections() { return slicerDraft.selections; },
     get editVersion() { return slicerEditVersion; },
     checkLeave, beginSave, modelNeedsUpdate, loadDomainOptions, stopRuns, runAll,
     readContext: (id, signal) => reportRead(contextUrl(id), { signal }),
-    acceptSave, renderTiles, renderHeading, adoptModel,
+    readImpact: (source, signal) => reportRead(`${API}/models/${encodeURIComponent(source.id)}/impact`,
+      { method: 'POST', signal, body: { expectedRevision: source.revision } }),
+    verifyContext: context => verifyReportContext(currentView(), context),
+    acceptSave, renderTiles, adoptModel,
   });
   const streams = new DashboardStreams({
     changed: id => grid.schedule(id),
@@ -154,7 +158,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       changed(saved); renderHeading();
     }
   }
-  async function adoptModel(context, version) {
+  function adoptModel(context, version) {
     model = context.model; catalog = context.catalog; permissions = context.permissions;
     slicersDirty = version !== slicerEditVersion;
     labels.clear(); renderHeading();
@@ -163,7 +167,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       return message('Model updated. Apply your newer filter changes when ready.');
     }
     renderSlicers(); renderTiles();
-    message('Dashboard updated to the current model.'); await runAll();
+    message('Dashboard updated to the current model.'); void runAll();
   }
 
   function renderHeading() {
@@ -177,9 +181,10 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   function renderModelUpdate() {
     const stale = modelNeedsUpdate();
     $('model-update').hidden = !stale || !permissions.edit;
-    if (!stale) return;
+    if (!stale || !permissions.edit) return;
+    $('review-dashboard-model').hidden = !access().modelAuthor;
     const review = dashboard.tiles.some(tile => tile.measure) ? ' Reselect each saved measure before saving.' : '';
-    $('model-update-message').textContent = `This dashboard uses ${model.name} v${dashboard.modelRevision}. Updating to v${model.revision} validates every tile and slicer.${review}`;
+    $('model-update-message').textContent = `This dashboard uses ${model.name} v${dashboard.modelRevision}. Review tiles and filters before updating to v${model.revision}.${review}`;
     $('review-dashboard-model').href = `/schemoo?model=${encodeURIComponent(model.id)}`;
     $('update-dashboard-model').textContent = `Update to v${model.revision}${slicersDirty ? ' and apply filters' : ''}`;
   }
@@ -350,6 +355,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     $('filter-summary').hidden = $('slicer-panel').hidden = $('dashboard-content').hidden = true;
     $('toggle-dashboard-filters').setAttribute('aria-expanded', 'false');
     $('dashboard-source').removeAttribute('title');
+    $('review-dashboard-model').removeAttribute('href');
+    $('model-update-message').textContent = '';
     $('dashboard-name').textContent = $('dashboard-source').textContent = $('dashboard-status').textContent = '';
     $('tile-grid').inert = $('slicers').inert = false;
     setSaving(false);
@@ -391,7 +398,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       history.replaceState(null, '', `/schemer?dashboard=${encodeURIComponent(id)}`);
       renderHeading(); renderSlicers(); renderTiles();
       message('');
-      if (modelNeedsUpdate()) message(staleModelMessage(permissions.edit));
+      if (modelNeedsUpdate()) message(permissions.edit && !access().modelAuthor
+        ? 'The source model changed. Review this dashboard before updating.' : staleModelMessage(permissions.edit));
       else void runAll(true);
     } catch (error) {
       if (controller.signal.aborted || contextRequest !== controller) return;
@@ -475,7 +483,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     openDashboard, clearView, checkLeave, retryMessage, reportRead,
     get dashboard() { return dashboard; },
     get permissions() { return permissions; },
-    get dirty() { return slicersDirty; },
+    get dirty() { return slicersDirty || editor.reviewing; },
     get saving() { return saving; },
     get busy() { return Date.now() < retryAt; },
     get opening() { return contextRequest?.dashboardId ?? deferredOpen?.id; },

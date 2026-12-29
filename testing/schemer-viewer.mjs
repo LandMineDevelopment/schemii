@@ -242,9 +242,11 @@ await offlineReport(response, async page => {
   }
   Object.assign(permissions, { edit: true, export: true, drill: true });
   plans.kpi.measure = { ...measure, outputIndex: 0 };
+  data.kpi[1][0][0] = '00123';
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
   await expect(card('kpi').locator('.kpi-value span')).toHaveText(label);
+  await expect(card('kpi').locator('.kpi-value strong')).toHaveText('00123');
   await open('aggregate');
   const download = page.waitForEvent('download');
   await button('Cached CSV').click();
@@ -253,11 +255,12 @@ await offlineReport(response, async page => {
 
   permissions.edit = false;
   delete plans.kpi.measure;
+  data.kpi[1][0][0] = '1e4';
   for (const tile of tiles) { delete tile.measure; tile.detailFields = []; }
   const sourceReads = [];
   page.on('request', request => { if (request.url().includes('/api/v1/schemoo/') || request.url().endsWith('/plan')) sourceReads.push(request.url()); });
   await page.reload();
-  await expect(card('kpi').locator('strong')).toHaveText('20.5');
+  await expect(card('kpi').locator('strong')).toHaveText('1e4');
   await expect(card('bar').locator('.bar-measure-caption')).toHaveText(label);
   await expect(card('line').locator('.chart-legend')).toHaveText(label);
   await expect(card('donut').locator('.donut-entry')).toHaveCount(2);

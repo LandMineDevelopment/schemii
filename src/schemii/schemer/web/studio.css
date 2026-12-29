@@ -369,3 +369,37 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .sort-column::after { content: '↕'; grid-column: 2; grid-row: 1; color: var(--faint); }
 [aria-sort=ascending] .sort-column::after { content: '↑'; color: var(--accent); }
 [aria-sort=descending] .sort-column::after { content: '↓'; color: var(--accent); }
+
+.dashboard-repair {
+  width: min(700px, calc(100vw - 24px)); max-height: calc(var(--ui-visual-viewport-height) - 32px);
+  overflow-wrap: anywhere;
+}
+.dashboard-repair[open] { display: grid; grid-template-rows: auto minmax(96px, 1fr) auto; }
+.repair-body { overflow: auto; padding: 16px 18px; background: var(--canvas); font-size: 13px; }
+.repair-body ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
+.repair-body li + li, .repair-body .hint { margin-top: 5px; }
+.repair-tile, .repair-filters { padding-block: 14px; border-bottom: 1px solid var(--line); }
+.repair-tile:last-child { border: 0; padding-bottom: 0; }
+.repair-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.repair-row .actions { flex: none; }
+.repair-row .attention { color: var(--warning); font-size: 12px; }
+.repair-tile > p { margin-top: 6px; }
+.repair-values .mf-parameter-block { padding: 10px 12px; margin-bottom: 0; }
+.repair-values .mf-heading, .repair-values .mf-label { margin: 0; }
+.repair-values .mf-heading { margin-top: 6px; }
+.repair-values > .sm-help-heading, .repair-values .mf-parameter-block > button, .repair-values .mf-scope-status { display: none; }
+.repair-losses { margin-top: 10px; padding: 10px 12px; background: var(--panel-2); border-radius: var(--radius); }
+.repair-losses strong { color: var(--warning); }
+.repair-losses label, .repair-choices > label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.repair-body input[type=checkbox] { accent-color: var(--accent); min-width: 17px; margin: 0; }
+.repair-filters summary { font-weight: 600; }
+.repair-filters[open] summary { margin-bottom: 12px; }
+.dashboard-repair .error-message, .tile-editor .error-message { max-height: 18vh; overflow: auto; }
+@media (max-width: 540px) {
+  .dashboard-repair .ui-button { min-height: 40px; }
+  .dashboard-repair .ui-dialog__head, .dashboard-repair .ui-dialog__actions, .repair-body { padding: 12px; }
+  .repair-row { align-items: start; flex-direction: column; gap: 8px; }
+  .repair-row .actions, .repair-row .ui-button, .dashboard-repair .ui-dialog__actions .ui-button { flex: 1; }
+  .repair-row .actions { width: 100%; }
+  .repair-filters .mf-label input { font-size: 16px; }
+}

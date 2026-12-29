@@ -9,11 +9,12 @@ import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
 import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, isKpiMeasure, savedMeasure } from './dashboard-state.js';
 import { measurePicker } from './tile-measures.js';
+import { fieldProblems } from './repair-state.js';
 
 function icon(name, label, onClick, disabled = false) {
   const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = onClick; button.disabled = disabled; return button;
 }
-export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext, saveLabel = 'Apply & run' }) {
+export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext, saveLabel = 'Apply & run', exposed }) {
   const current = structuredClone(tile);
   current.selections ||= {};
   current.detailFields ||= [];
@@ -59,6 +60,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   let tab = 'fields', pending = false, invalid = false;
   function validate() {
     const issues = tileErrors(current, model, catalog);
+    if (exposed) issues.push(...fieldProblems(current, model, catalog, exposed));
     const problem = issues.join(' ');
     if (error.textContent !== problem) error.textContent = problem;
     invalid = Boolean(problem);
@@ -109,7 +111,8 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     current[key].forEach((field, index) => {
       const row = element('div', { className: 'field-output', attrs: { tabindex: -1 } });
       row.append(element('span', { text: fieldLabel(modelDraft, catalog, field) }));
-      if (allowed && !allowed.has(fieldKey(field))) row.firstChild.append(element('strong', { className: 'error', text: ' · Incompatible' }));
+      if (exposed && !exposed.has(fieldKey(field))) row.firstChild.append(element('strong', { className: 'error', text: ' · Unavailable' }));
+      else if (allowed && !allowed.has(fieldKey(field))) row.firstChild.append(element('strong', { className: 'error', text: ' · Incompatible' }));
       const dateDimension = !current.measure && key === 'dimensions' && timeDimensions({ dimensions: [field] }, model, catalog).length > 0;
       const grouped = current.timeAnalysis?.table === field.table && current.timeAnalysis?.column === field.column;
       if (dateDimension) {
@@ -149,7 +152,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     const allowed = selected && new Set(selected.dimensions?.map(fieldKey));
     const stale = current.measure && !selected;
     const count = drillSourceCount(current, selected);
-    if (invalid || count > 64 || stale || (allowed && current.dimensions.some(field => !allowed.has(fieldKey(field))))
+    if (exposed || invalid || count > 64 || stale || (allowed && current.dimensions.some(field => !allowed.has(fieldKey(field))))
       || (current.kind === 'kpi' && current.measures.length && !isKpiMeasure(current))) validate();
     disposeSelects(body); body.replaceChildren();
     tabbar.replaceChildren();
@@ -180,7 +183,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
       const optionalDraft = { ...modelDraft, scopes: modelDraft.scopes.filter(scope => scope.kind !== 'required' && scope.requirement !== 'optional') };
       if (optionalDraft.scopes.length) renderParameterValues(parameters, { draft: optionalDraft, catalog, force: true,
         requiredScopeIds: selected?.requiredScopeIds, onChange: () => { current.selections = optionalDraft.selections; }, onLoadDomain });
-      renderReportFilters(filters, { draft: modelDraft, catalog, onChange: () => { current.reportFilters = modelDraft.reportFilters; }, onLoadDomain });
+      renderReportFilters(filters, { draft: modelDraft, catalog, onChange: () => { current.reportFilters = modelDraft.reportFilters; refreshValidation(); }, onLoadDomain });
       body.prepend(element('p', { className: 'hint', text: 'These filters apply only to this tile. Required model slicers are controlled by the dashboard.' }));
     } else {
       const guidance = current.measure ? 'Choose columns that keep one row per contributing record.' : 'Related columns can repeat contributing records.';

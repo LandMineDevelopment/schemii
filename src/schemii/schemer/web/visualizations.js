@@ -169,7 +169,10 @@ function drawPlot(host, tile, result, view, options, series) {
   }
   const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
-    const value = element('div', { className: 'kpi-value' }, [element('strong', { text: format(result.rows[0][0]) }), element('span', { text: result.columns[0].name })]);
+    // Text extrema and exact decimal strings must retain their original digits.
+    const raw = result.rows[0][0];
+    const text = typeof raw === 'number' ? format(raw) : label(raw);
+    const value = element('div', { className: 'kpi-value' }, [element('strong', { text }), element('span', { text: result.columns[0].name })]);
     chartMark(value, 'View contributing records', drill(result.rows[0], 0)); host.append(value); return;
   }
   if (tile.timeAnalysis && options.length > 1) {

@@ -33,7 +33,7 @@ export function appliedFilterSummary(scopes, selections, labels = new Map()) {
 }
 
 export function renderFilterSummary(host, applied, dirty) {
-  host.replaceChildren(element('span', { className: 'hint', text: applied.length ? 'Applied' : 'No filters applied' }),
+  host.replaceChildren(element('span', { className: 'hint', text: applied.length ? 'Applied' : 'No dashboard-wide filters' }),
     ...applied.slice(0, 3).map(text => element('span', { className: 'filter-summary-chip', text, attrs: { title: text } })));
   if (applied.length > 3) host.append(element('span', { className: 'hint', text: '+' + (applied.length - 3) + ' more', attrs: { title: applied.slice(3).join('\n') } }));
   if (dirty) host.append(element('span', { className: 'filter-summary-pending', text: 'Unapplied changes' }));
