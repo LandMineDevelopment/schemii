@@ -111,6 +111,7 @@ class PostgreSQLGeneration(TestCase):
             ("integer, extra text", None),
             ("integer) INHERITS (other", None),
             ("integer", "abs("),
+            ("integer", "coalesce($1, 0)"),
             ("integer", "1 UNIQUE"),
             ("integer", "(SELECT 1)"),
             ("integer", "label"),
@@ -151,7 +152,7 @@ class PostgreSQLGeneration(TestCase):
                     id="index_" + "3" * 32,
                     name="by_label",
                     expression="lower(label) DESC NULLS LAST, label text_pattern_ops",
-                    predicate="label <> '; -- /*'",
+                    predicate="label <> '; -- /* $1'",
                 )
             ],
         )
@@ -195,6 +196,32 @@ class PostgreSQLGeneration(TestCase):
         renamed.tables[0].name = "stock"
         renamed.tables[0].columns[0].name = "title"
         self.assertEqual(compare(renamed, table_design()).remaining_step_count, 2)
+
+    def test_routine_replacement_keeps_comments_and_requires_replace(self):
+        def design(prefix, value):
+            return SchemiiDesignContent.model_validate(
+                {
+                    "functions": [
+                        dict(
+                            id="routine_" + "1" * 32,
+                            definition=f"{prefix} FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT {value}; $$",
+                        )
+                    ]
+                }
+            )
+
+        live = design("CREATE", 1)
+        for prefix in (
+            "/* résumé */ CREATE",
+            "CREATE /* update */",
+            "CREATE OR REPLACE",
+        ):
+            with self.subTest(prefix=prefix):
+                desired = design(prefix, 2)
+                self.assertIn(prefix, DIALECT.export_design(desired, "sql"))
+                delta = compare(desired, live)
+                self.assertFalse(delta.blockers)
+                self.assertEqual(delta.remaining_step_count, 1)
 
     def test_rendered_statement_count_and_kind_must_match_the_design(self):
         # A caller can edit an in-memory source after its contract was derived.

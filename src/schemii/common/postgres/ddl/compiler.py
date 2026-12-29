@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import AbstractSet, Mapping, Sequence
 
 from pglast import ast, parse_sql
@@ -27,7 +26,7 @@ from schemii.common.backends.design import (
 
 from ..designs.validation import validate_relation_names, validate_table_sources
 from ..gateway import quote_identifier
-from ..rendering import create_view, qualified, statement, table_maps
+from ..rendering import create_view, qualified, replace_routine, statement, table_maps
 from ..schema_source import physical_relations
 from ..statements import checked_script
 from .conversions import CompiledConversion
@@ -48,9 +47,6 @@ from .tables import (
     plan_relationship_changes,
     plan_table_changes,
 )
-
-
-_CREATE_ROUTINE = re.compile(r"^\s*CREATE\s+(FUNCTION|PROCEDURE)\b", re.IGNORECASE)
 
 
 def _routine_parameters_require_migration(
@@ -210,21 +206,13 @@ def _plan_function_changes(plan: Draft) -> None:
             )
         if after is not None:
             source = statement(after.definition)
-            operation = "create"
-            if before is not None:
-                source = _CREATE_ROUTINE.sub(
-                    lambda match: f"CREATE OR REPLACE {match.group(1).upper()}",
-                    source,
-                    count=1,
-                )
-                operation = "replace"
             plan.pending.append(
                 PendingStep(
                     55,
                     after.kind,
                     f"functions.{after.name}({after.identity_arguments})",
-                    operation,
-                    source,
+                    "replace" if before else "create",
+                    replace_routine(source) if before else source,
                 )
             )
 

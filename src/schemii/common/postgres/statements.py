@@ -74,9 +74,12 @@ def _matches(node: dict[str, Any], kind: str, operation: str) -> bool:
         expected = "MATVIEW" if kind == "materialized_view" else kind.upper()
         return stmt["removeType"] == f"OBJECT_{expected}"
     if kind in {"function", "procedure"}:
-        return "CreateFunctionStmt" in node and node["CreateFunctionStmt"].get(
-            "is_procedure", False
-        ) == (kind == "procedure")
+        routine = node.get("CreateFunctionStmt")
+        return (
+            routine is not None
+            and routine.get("is_procedure", False) == (kind == "procedure")
+            and (operation != "replace" or bool(routine.get("replace")))
+        )
     if kind == "materialized_view":
         return node.get("CreateTableAsStmt", {}).get("objtype") == "OBJECT_MATVIEW"
     return any(tag in node for tag in _CREATE.get(kind, ()))

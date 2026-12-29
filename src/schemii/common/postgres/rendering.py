@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pglast import scan
+
 from schemii.common.backends.design import (
     DesignCheckConstraint,
     DesignColumn,
@@ -24,6 +26,17 @@ def qualified(namespace: str | None, name: str) -> str:
 
 def statement(source: str) -> str:
     return source.strip().rstrip(";") + ";"
+
+
+def replace_routine(source: str) -> str:
+    """Insert OR REPLACE in a parsed routine header without rewriting its body."""
+    for token in scan(source):
+        if token.name in {"SQL_COMMENT", "C_COMMENT", "CREATE"}:
+            continue
+        if token.name in {"FUNCTION", "PROCEDURE"}:
+            return source[: token.start] + "OR REPLACE " + source[token.start :]
+        break  # Already CREATE OR REPLACE.
+    return source
 
 
 def column_definition(column: DesignColumn) -> str:
