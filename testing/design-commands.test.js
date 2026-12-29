@@ -7,7 +7,7 @@ import { createWorkspaceOperationController } from "../src/schemii/schemii/web/a
 function editor({ syncTableRevision = () => {} } = {}) {
   const state = {
     activeWorkspace: { id: "one" }, selectedTableId: "t", activeLayer: "tables",
-    design: { revision: 7, content: { tables: [{ id: "t", name: "orders" }] } },
+    design: { workspaceId: "one", revision: 7, content: { tables: [{ id: "t", name: "orders" }] } },
     designHistory: { undo: { title: "Rename", crossesBaseline: true, delta: [{ path: ["tables"] }] } },
   };
   const preview = { designRevision: 7, reviewDigest: "review", baseline: { id: "base", revision: 2, label: "saved" },
@@ -20,7 +20,11 @@ function editor({ syncTableRevision = () => {} } = {}) {
   };
   const hooks = {
     state,
-    api: { previewDesignBaselineReset: () => preview, resetDesignToBaseline: write, undoDesign: write, replaceDesign: write,
+    api: { previewDesignBaselineReset: () => preview, resetDesignToBaseline: write, undoDesign: write,
+      replaceDesign(workspaceId, body) {
+        writes.push({ workspace: workspaceId, body });
+        return { workspaceId, revision: 8, fingerprint: "edited", content: body.content };
+      },
       getDesignDeletionImpact: () => ({ designRevision: 7, target: { objectId: "t", name: "orders", kind: "table" } }) },
     workspaceLayout: { restore: () => [], flush: () => true },
     changes: { clear() {}, show() {}, prepare: () => ({ finish() {}, restore() {} }) },
@@ -110,7 +114,7 @@ for (const confirmed of [false, true]) {
     let released = false;
     hooks.api.getDesignSnapshot = () => {
       if (!confirmed) throw new Error("offline");
-      return { design: { revision: 8, content: { tables: [table] } }, history: {} };
+      return { design: { workspaceId: "one", revision: 8, fingerprint: "edited", content: { tables: [table] } }, history: {} };
     };
     const save = commands.saveTable(table, () => { released = true; });
     if (confirmed) await save;
@@ -121,3 +125,40 @@ for (const confirmed of [false, true]) {
     assert.deepEqual(writes[0].body.content.tables, [table]);
   });
 }
+
+test("only the acknowledged workspace and content can release a draft, even at the same revision", async () => {
+  for (const mismatch of [{ workspaceId: "other" }, { fingerprint: "unrelated" }, { revision: 9 }]) {
+    const { state, hooks, commands } = editor();
+    const original = state.design;
+    hooks.api.getDesignSnapshot = () => ({ design: { ...original, revision: 8, fingerprint: "edited", ...mismatch } });
+    await assert.rejects(commands.saveTable({ id: "t", name: "sales" }, assert.fail), { code: "design_conflict" });
+    assert.equal(state.design, original);
+  }
+});
+
+test("a late save cannot resume after switching workspaces during its snapshot read", async () => {
+  const { state, hooks, commands } = editor();
+  hooks.api.getDesignSnapshot = () => {
+    state.activeWorkspace = { id: "other" };
+    return { design: { ...state.design, revision: 8, fingerprint: "edited" } };
+  };
+  assert.equal(await commands.saveTable({ id: "t", name: "sales" }, assert.fail), null);
+});
+
+test("a normalized no-op can acknowledge the original revision", async () => {
+  const { state, hooks, commands } = editor();
+  const saved = { ...state.design, fingerprint: "unchanged" };
+  hooks.api.replaceDesign = () => saved;
+  hooks.api.getDesignSnapshot = () => ({ design: structuredClone(saved) });
+  const result = await commands.saveTable(saved.content.tables[0]);
+  assert.equal(result.revision, 7);
+  assert.equal(result, state.design);
+});
+
+test("a broken layout in a confirmed snapshot cannot release the draft", async () => {
+  const { state, hooks, commands } = editor();
+  hooks.api.getDesignSnapshot = () => ({ design: { ...state.design, revision: 8, fingerprint: "edited" } });
+  hooks.workspaceLayout.restore = () => { throw new Error("Missing layout"); };
+  await assert.rejects(commands.saveTable({ id: "t", name: "sales" }, assert.fail), /Missing layout/);
+  assert.equal(state.design.revision, 7);
+});

@@ -28,7 +28,7 @@ function selection(state) {
 export function createWorkspaceSession({
   browser = window, signal, api, state, commitWorkspaceState, layout, camera, canvas, inspectorPane,
   display, picker, connections, designEditors, tableEditor, sqlConsole, working, snapshots,
-  clearInspection, confirmOpen, showToast, errorToast,
+  clearInspection, askConfirmation, confirmOpen, showToast, errorToast,
 }) {
   const history = createWorkspaceNavigationHistory(browser.history);
   const navigation = createWorkspaceNavigationController();
@@ -130,6 +130,19 @@ export function createWorkspaceSession({
       ]);
       if (!request.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
       if (refreshWorkspace && workspace?.id !== workspaceId) throw new Error("The current workspace could not be verified.");
+      if (design.workspaceId !== workspaceId) throw new Error("The saved design belongs to another workspace.");
+      // A dirty table is a complete column list. Installing a different revision
+      // beneath it could turn another writer's additions into deletions.
+      if (tableEditor.hasDraft && (design.revision !== state.design?.revision || design.fingerprint !== state.design?.fingerprint)) {
+        const discard = await new Promise(resolve => askConfirmation({
+          title: "Replace this table draft?",
+          message: `Loading saved revision ${design.revision} will discard your local table edits. The saved table may have changed or been deleted.`,
+          label: "Discard draft and reload", cancelLabel: "Keep editing",
+          callback: () => resolve(true), onCancel: () => resolve(false),
+        }));
+        if (!discard || signal.aborted || !request.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
+        tableEditor.releaseDraft();
+      }
       const patch = { design, designLayout: savedLayout, designHistory: history };
       if (workspace && workspace.revision >= state.activeWorkspace.revision) {
         patch.activeWorkspace = workspace;

@@ -24,20 +24,22 @@ export function createDesignCommands({
   }
 
   function conflictPanel(error) {
-    const conflict = error instanceof ApiError && error.code === "design_conflict";
+    const conflict = error instanceof ApiError && ["design_conflict", "design_reload_failed"].includes(error.code);
     return errorPanel(error, {
       retryLabel: conflict ? "Reload design" : null,
       onRetry: conflict ? () => loadActiveDesign() : null,
     });
   }
 
-  function install({ design, layout, history }, selection = {}, render = true) {
+  function install({ design, layout, history }, selection = {}, render = true, beforeInstall) {
+    const canvasPositions = workspaceLayout.restore(design, layout);
+    beforeInstall?.();
     commitWorkspaceState({
       design, designLayout: layout, designHistory: history, ...selection,
       ...(!render && { catalog: state.catalog }),
     }, {
       render, canvasMode: render ? "catalog" : "positions",
-      canvasPositions: workspaceLayout.restore(design, layout),
+      canvasPositions,
     });
     if (!render) syncTableRevision();
   }
@@ -46,9 +48,8 @@ export function createDesignCommands({
     const transition = await changes.prepare(snapshot.design.content, reveal);
     try {
       if (!operation.isCurrent()) return null;
-      beforeInstall?.();
       state.catalogError = null;
-      install(snapshot, selection);
+      install(snapshot, selection, true, beforeInstall);
       transition.finish();
       return snapshot.design;
     } finally {
@@ -56,13 +57,37 @@ export function createDesignCommands({
     }
   }
 
+  // The snapshot includes layout and history, but another writer can advance it
+  // after the PUT. Never release the draft or return that writer's revision.
+  async function confirmedSnapshot(source, saved, signal) {
+    const { workspaceId } = source;
+    if (saved?.workspaceId !== workspaceId || !Number.isSafeInteger(saved.revision)
+        || saved.revision < source.revision || !saved.fingerprint) {
+      throw new ApiError("Could not confirm the save. Reload the design before retrying.", { code: "design_reload_failed" });
+    }
+    let snapshot;
+    try {
+      snapshot = await api.getDesignSnapshot(workspaceId, { signal });
+    } catch (error) {
+      throw new ApiError(`Revision ${saved.revision} was saved but could not be reloaded. ${error.message}`, {
+        ...error, code: "design_reload_failed",
+      });
+    }
+    const design = snapshot?.design;
+    if (design?.workspaceId !== workspaceId || design.revision !== saved.revision || design.fingerprint !== saved.fingerprint) {
+      throw new ApiError(`Revision ${saved.revision} was saved, but the design changed. Reload to review the current revision.`,
+        { code: "design_conflict" });
+    }
+    return snapshot;
+  }
+
   async function replaceActiveDesign(content, {
     selectedTableId = state.selectedTableId, selectedViewId = state.selectedViewId,
     historyGroupId = null, revealChanges = false, source = state.design, beforeInstall,
   } = {}) {
-    const workspaceId = state.activeWorkspace?.id;
+    const workspaceId = source?.workspaceId;
     function requireSource() {
-      if (!source || !workspaceId || source !== state.design || state.activeWorkspace?.id !== workspaceId
+      if (!workspaceId || source !== state.design || state.activeWorkspace?.id !== workspaceId
           || state.historySubmitting || state.catalogLoading) {
         throw new Error("The design changed. Review the current design and try again.");
       }
@@ -72,13 +97,13 @@ export function createDesignCommands({
     requireSource();
     const operation = begin(workspaceId);
     try {
-      await api.replaceDesign(workspaceId, {
+      const saved = await api.replaceDesign(workspaceId, {
         expectedDesignRevision: source.revision,
         content,
         ...(historyGroupId ? { historyGroupId } : {}),
       }, { signal: operation.signal });
       if (!operation.isCurrent()) return null;
-      const snapshot = await api.getDesignSnapshot(workspaceId, { signal: operation.signal });
+      const snapshot = await confirmedSnapshot(source, saved, operation.signal);
       if (!operation.isCurrent()) return null;
       return await present(snapshot, operation, {
         reveal: revealChanges, beforeInstall, selection: { selectedTableId, selectedViewId },
