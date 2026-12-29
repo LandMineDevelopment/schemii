@@ -314,6 +314,24 @@ def exercise(db, request, connections, actor, profile, timings):
             ):
                 assert feature in reasons["ddl_refusal.unsafe." + name]
             assert dialect.dump_schema(unsupported) == before
+        # PostgreSQL can remove a pg_catalog qualifier when deparsing. Never
+        # rebind those references to same-named user objects on a later export.
+        db.execute("""
+            DROP TABLE ddl_refusal.unsafe;
+            CREATE TYPE ddl_refusal.regrole AS ENUM ('local');
+            CREATE TABLE ddl_refusal.roles(who pg_catalog.regrole);
+            CREATE FUNCTION ddl_refusal.pg_backend_pid() RETURNS int
+                LANGUAGE sql AS $$SELECT -1$$;
+            CREATE VIEW ddl_refusal.pid AS SELECT pg_catalog.pg_backend_pid() AS system_pid;
+        """)
+        with review("ddl_refusal") as (dialect, _, collision):
+            snapshot = dialect.dump_schema(collision)
+            with raises(DesignValidationError) as error:
+                dialect.import_design(dialect.load_schema(snapshot))
+            reasons = {i["objectName"]: i["reason"] for i in error.exception.details["issues"]}
+            assert "pg_catalog.regrole" in reasons["tables.roles.columns.who"]
+            assert "pg_catalog.pg_backend_pid" in reasons["views.pid"]
+            assert dialect.dump_schema(collision) == snapshot
 
     def desired_from(baseline, destination):
         desired, warnings, complete = catalog_design(

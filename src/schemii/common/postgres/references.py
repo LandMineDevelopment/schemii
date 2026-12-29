@@ -101,6 +101,7 @@ class SourceReferences(Visitor):
         self.relations: set[tuple[str, ...]] = set()
         self.inputs: set[tuple[tuple[str, ...], str | None]] = set()
         self.unary_calls: set[tuple[str, ...]] = set()
+        self.bare_calls: set[str] = set()
 
     def _binding(self, parts, arg):
         if isinstance(arg, ast.A_Const) and arg.isnull:
@@ -136,6 +137,8 @@ class SourceReferences(Visitor):
         self._coerce(node.typeName, node.arg)
 
     def visit_FuncCall(self, ancestors, node):
+        if len(node.funcname) == 1:
+            self.bare_calls.add(node.funcname[0].sval)
         args = node.args or ()
         if not args:
             return

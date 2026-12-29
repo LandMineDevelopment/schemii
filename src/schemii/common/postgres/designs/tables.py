@@ -347,6 +347,11 @@ def import_tables(
 
     # Export receives the document alone. A warning cannot keep a changed
     # key, check or generation mode out of an otherwise valid SQL script.
+    refuse_lossy_import(catalog, blockers)
+    return tables, column_ids
+
+
+def refuse_lossy_import(catalog: PostgresCatalog, blockers: list[ImportIssue]) -> None:
     if blockers:
         first = blockers[0]
         raise DesignValidationError(
@@ -364,4 +369,3 @@ def import_tables(
                 ],
             },
         )
-    return tables, column_ids

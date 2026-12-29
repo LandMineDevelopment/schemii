@@ -25,7 +25,7 @@ from ..schema_source import (
     target_independent_routine,
     target_independent_trigger,
 )
-from .tables import _issue, _semantic_id, import_tables
+from .tables import _issue, _semantic_id, import_tables, refuse_lossy_import
 from .validation import validate_content
 
 
@@ -220,5 +220,12 @@ def import_design(schema: SchemaModel, saved: str | None = None) -> DesignImport
         views=views,
         triggers=triggers,
     )
-    validate_content(content)
+    dependencies = validate_content(content)
+    refuse_lossy_import(
+        catalog,
+        [
+            ImportIssue("binding", path, f"Cannot distinguish {name} from pg_catalog.{name} after deparsing")
+            for path, name in dependencies.ambiguous_imports(catalog.catalog_overlaps)
+        ],
+    )
     return DesignImport(content, tuple(issues))

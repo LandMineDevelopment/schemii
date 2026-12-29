@@ -197,7 +197,8 @@ class NamespaceBinding(TestCase):
                 view(
                     1,
                     "facts",
-                    f"SELECT /* é */ {routine}(), pg_catalog.{routine}(), '{routine}()' AS note",
+                    f"SELECT /* é */ {routine}() AS local_pid, "
+                    f"pg_catalog.{routine}() AS system_pid, '{routine}()' AS note",
                 )
             ]
             plan = review(design)
@@ -205,13 +206,32 @@ class NamespaceBinding(TestCase):
             for sql in (export(design), "\n".join(s.sql for s in plan.steps)):
                 self.assertIn(f'"label" "books".{kind}', sql)
                 self.assertIn(
-                    f'/* é */ "books".{routine}(), pg_catalog.{routine}()', sql
+                    f'/* é */ "books".{routine}() AS local_pid, '
+                    f"pg_catalog.{routine}() AS system_pid", sql
                 )
                 self.assertIn(f"'{routine}()' AS note", sql)
             design.views[0].definition = f"SELECT '{kind}'::regtype AS kind"
             with self.assertRaisesRegex(DesignValidationError, "views.facts"):
                 export(design)
             self.assertEqual(review(design).blockers[0].object_path, "views.facts")
+
+    def test_relation_row_type_binds_including_arrays_but_not_literal_inputs(self):
+        from testing.test_postgres_dependencies import export, review, view
+
+        design = table_design("regrole[]")
+        other = table_design().tables[0]
+        other.id = "table_" + "3" * 32
+        other.columns[0].id = "column_" + "4" * 32
+        other.name = "regrole"
+        design.tables.append(other)
+        plan = review(design)
+        self.assertFalse(plan.blockers)
+        for sql in (export(design), "\n".join(step.sql for step in plan.steps)):
+            self.assertIn('"label" "books".regrole[]', sql)
+        design.views = [view(1, "facts", "SELECT 'regrole'::regtype AS typ")]
+        with self.assertRaisesRegex(DesignValidationError, "views.facts"):
+            export(design)
+        self.assertEqual(review(design).blockers[0].object_path, "views.facts")
 
     def test_catalog_shadowing_requires_an_explicit_source(self):
         from testing.test_postgres_dependencies import design_type, export, review, view

@@ -35,8 +35,9 @@ class LocalNames(Visitor):
 
     def __init__(self, namespace: str | None, content: SchemiiDesignContent):
         self.prefix = quote_identifier(namespace) + "." if namespace else ""
-        self.types = {t.name for t in content.types}
-        self.calls = self.types | {f.name for f in content.functions}
+        declared = {t.name for t in content.types}
+        self.calls = declared | {f.name for f in content.functions}
+        self.types = declared | {t.name for t in content.tables} | {v.name for v in content.views}
         self.positions: set[int] = set()
 
     def visit_TypeName(self, ancestors, node):
@@ -48,7 +49,7 @@ class LocalNames(Visitor):
             self.positions.add(node.location)
 
     def bind(self, statement: str, path: str) -> str:
-        if not self.prefix or not self.calls:
+        if not self.prefix or not (self.calls or self.types):
             return statement
         self.positions.clear()
         try:

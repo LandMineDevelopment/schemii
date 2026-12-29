@@ -93,7 +93,8 @@ class Dependencies:
         self.namespace = namespace
         self._previous = previous
         self.names = LocalNames(namespace, content)
-        self.types = self.names.types
+        self.types = {t.name for t in content.types}
+        self.bare_references: dict[str, set[str]] = {}
         # A newly authored expression may still call a type being dropped.
         self._cast_types = self.types | previous.types if previous else self.types
         self.views = {view.name for view in content.views}
@@ -143,6 +144,10 @@ class Dependencies:
         self, owner: str, path: str, refs: SourceReferences
     ) -> ObjectDependencies:
         uses = self.objects.setdefault(owner, ObjectDependencies(path))
+        bare = refs.bare_calls & self.names.calls
+        bare.update(p[0] for p in refs.types if len(p) == 1 and p[0] in self.names.types)
+        if bare:
+            self.bare_references.setdefault(path, set()).update(bare)
 
         def resolve(kind: str, parts: tuple[str, ...]) -> None:
             name = parts[-1]
@@ -190,7 +195,7 @@ class Dependencies:
             else:
                 # An OID input is a string literal, not an identifier location.
                 # Require its explicit schema instead of editing literal data.
-                if kind == "regtype" and len(binding) == 1 and binding[0] in self.types:
+                if kind == "regtype" and len(binding) == 1 and binding[0] in self.names.types:
                     uses.ambiguous = binding[0]
                 resolve("relation" if kind == "regclass" else "type", binding)
         if isinstance(refs, QueryReads):
@@ -321,6 +326,24 @@ class Dependencies:
                 details={"object": path},
             )
         return self.record(item.id, path, refs)
+
+    def ambiguous_imports(self, overlaps: tuple[str, ...]) -> list[tuple[str, str]]:
+        """Catalog-first deparsing can hide an explicit pg_catalog qualifier."""
+        if not overlaps:
+            return []
+        for routine in self.content.functions:
+            self._declaration(routine)
+        for trigger in self.content.triggers:
+            self._declaration(trigger)
+        for view in self.content.views:
+            refs = physical_relations(view.definition, self.namespace)
+            self.record(view.id, f"views.{view.name}", refs)
+        collisions = set(overlaps)
+        return [
+            (path, name)
+            for path, names in self.bare_references.items()
+            for name in sorted(names & collisions)
+        ]
 
     def prepare_sql(self) -> None:
         """Check phase boundaries and order only physical, non-deferred references."""

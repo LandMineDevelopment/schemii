@@ -18,11 +18,19 @@ CONNECTION_TEST_QUERY = """
 # with the existing namespace check, before reading any object definitions.
 CATALOG_NAMESPACE_QUERY = """
     /* schemii_namespace_exists */
-    SELECT pg_catalog.set_config('search_path', %s, true) AS catalog_path, EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_namespace AS n
-        WHERE n.nspname = %s
-    ) AS namespace_exists
+    SELECT pg_catalog.set_config('search_path', %s, true) AS catalog_path,
+           target.oid IS NOT NULL AS namespace_exists,
+           ARRAY(
+               (SELECT typname FROM pg_catalog.pg_type WHERE typnamespace = target.oid
+                UNION ALL
+                SELECT proname FROM pg_catalog.pg_proc WHERE pronamespace = target.oid)
+               INTERSECT
+               (SELECT typname FROM pg_catalog.pg_type WHERE typnamespace = 'pg_catalog'::regnamespace
+                UNION ALL
+                SELECT proname FROM pg_catalog.pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace)
+               ORDER BY 1
+           )::text[] AS catalog_overlaps
+    FROM (SELECT (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = %s) AS oid) AS target
 """
 
 NAMESPACES_QUERY = r"""

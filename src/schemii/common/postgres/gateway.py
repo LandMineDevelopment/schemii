@@ -665,6 +665,7 @@ class PsycopgPostgresGateway:
         return self._build_catalog(
             namespace=namespace,
             metadata=metadata,
+            catalog_overlaps=tuple(namespace_row["catalog_overlaps"]),
             type_rows=groups[0],
             table_rows=groups[1],
             column_rows=groups[2],
@@ -872,6 +873,7 @@ class PsycopgPostgresGateway:
         *,
         namespace: str,
         metadata: Mapping[str, Any],
+        catalog_overlaps: tuple[str, ...],
         type_rows: list[dict[str, Any]],
         table_rows: list[dict[str, Any]],
         column_rows: list[dict[str, Any]],
@@ -1118,14 +1120,10 @@ class PsycopgPostgresGateway:
             server_version=metadata["server_version"],
             server_version_num=metadata["server_version_num"],
             server_timezone=metadata["server_timezone"],
+            catalog_overlaps=catalog_overlaps,
             types=types,
             tables=tables,
-            relationships=tuple(
-                sorted(
-                    relationships,
-                    key=lambda item: (item.source_table, item.name),
-                )
-            ),
+            relationships=tuple(sorted(relationships, key=lambda r: (r.source_table, r.name))),
             functions=functions,
             views=tuple(views),
             materialized_views=tuple(materialized_views),
