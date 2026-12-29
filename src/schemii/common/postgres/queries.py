@@ -265,7 +265,9 @@ INDEXES_QUERY = """
     JOIN pg_catalog.pg_class AS tab ON tab.oid = i.indrelid
     JOIN pg_catalog.pg_namespace AS n ON n.oid = tab.relnamespace
     JOIN pg_catalog.pg_am AS am ON am.oid = idx.relam
-    LEFT JOIN pg_catalog.pg_constraint AS con ON con.conindid = i.indexrelid
+    -- A foreign key can reference a standalone unique index without owning it.
+    LEFT JOIN pg_catalog.pg_constraint AS con
+      ON con.conindid = i.indexrelid AND con.contype IN ('p', 'u', 'x')
     CROSS JOIN LATERAL (
         SELECT raw_definition.value,
                pg_catalog.octet_length(raw_definition.value) AS byte_count

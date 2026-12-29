@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
 from schemii.common.backends.registry import design_dialect
 from schemii.common.backends.schema import SchemaModel
+from schemii.schemii.migrations.errors import MigrationServiceError
 from schemii.schemii.workspaces.models import WorkspaceImportIssue, WorkspaceImportSummary
 
 from .models import DesignObjectPosition, SchemiiDesignLayoutContent
@@ -50,7 +51,12 @@ def _layout(content: SchemiiDesignContent) -> SchemiiDesignLayoutContent:
 def import_catalog(catalog: SchemaModel) -> ImportedDesign:
     """Only editable, structured designs can seed an authored workspace."""
     dialect = design_dialect({"engine": catalog.engine, "version": catalog.version})
-    imported = dialect.import_design(catalog)
+    try:
+        imported = dialect.import_design(catalog)
+    except DesignValidationError as error:
+        raise MigrationServiceError(
+            422, "unsupported_design_import", str(error), details=error.details
+        ) from error
     content = imported.document
     if not isinstance(content, SchemiiDesignContent) or catalog.captured_at is None:
         raise ValueError("Expected a structured design")

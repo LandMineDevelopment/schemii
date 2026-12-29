@@ -10,15 +10,18 @@ from schemii.common.backends.design import (
     DesignIndex,
     DesignKeyConstraint,
     DesignTable,
+    DesignValidationError,
     ImportIssue,
 )
 
 from ..models import PostgresCatalog, PostgresTable
 from ..schema_source import (
     SchemaSourceError,
+    UnsupportedModifier,
     check_expression,
     expression_column_names,
     index_source,
+    validate_key_source,
 )
 
 
@@ -69,17 +72,10 @@ def import_tables(
 ) -> tuple[list[DesignTable], dict[tuple[str, str], str]]:
     tables: list[DesignTable] = []
     column_ids: dict[tuple[str, str], str] = {}
+    blockers: list[ImportIssue] = []
 
     for source_table in catalog.tables:
         object_name = f"{source_table.namespace}.{source_table.name}"
-        if not source_table.columns:
-            _issue(
-                issues,
-                "table",
-                object_name,
-                "Tables without columns are not represented by the desired-design model",
-            )
-            continue
         table_id = _semantic_id(catalog, "table", source_table.name)
         columns: list[DesignColumn] = []
         for source_column in sorted(
@@ -92,6 +88,14 @@ def import_tables(
                 source_column.name,
             )
             column_ids[(source_table.name, source_column.name)] = column_id
+            if source_column.generated == "virtual":
+                _issue(
+                    blockers,
+                    "column",
+                    f"{object_name}.{source_column.name}",
+                    "The design would change this VIRTUAL generated column to STORED",
+                )
+                continue
             generated_expression = (
                 source_column.default_expression
                 if source_column.generated is not None
@@ -149,6 +153,13 @@ def import_tables(
             *source_table.unique_constraints,
         ]
         for source_key in source_keys:
+            try:
+                validate_key_source(source_key.definition)
+            except SchemaSourceError as error:
+                _issue(
+                    blockers, "constraint", f"{object_name}.{source_key.name}", str(error)
+                )
+                continue
             ids = [column_ids[(source_table.name, name)] for name in source_key.columns]
             keys.append(
                 DesignKeyConstraint(
@@ -195,7 +206,7 @@ def import_tables(
                 ]
             except (SchemaSourceError, KeyError) as error:
                 _issue(
-                    issues,
+                    blockers if isinstance(error, UnsupportedModifier) else issues,
                     "constraint",
                     f"{object_name}.{source_check.name}",
                     str(error) or "The check references an unavailable column",
@@ -258,7 +269,7 @@ def import_tables(
                 )
             except (SchemaSourceError, KeyError) as error:
                 _issue(
-                    issues,
+                    blockers if isinstance(error, UnsupportedModifier) else issues,
                     "index",
                     f"{object_name}.{source_index.name}",
                     str(error) or "The index references an unavailable column",
@@ -291,6 +302,17 @@ def import_tables(
                     "Invalid PostgreSQL index state is not represented by the desired-design model",
                 )
 
+        # Even zero-column tables can own checks and expression indexes.
+        if blockers:
+            continue
+        if not source_table.columns:
+            _issue(
+                issues,
+                "table",
+                object_name,
+                "Tables without columns are not represented by the desired-design model",
+            )
+            continue
         if source_table.kind == "partitioned_table" or source_table.is_partition:
             _issue(
                 issues,
@@ -323,4 +345,23 @@ def import_tables(
             )
         )
 
+    # Export receives the document alone. A warning cannot keep a changed
+    # key, check or generation mode out of an otherwise valid SQL script.
+    if blockers:
+        first = blockers[0]
+        raise DesignValidationError(
+            f"Cannot import {first.object_name}. {first.reason}.",
+            details={
+                "operation": "import_design",
+                "catalogFingerprint": catalog.fingerprint,
+                "issues": [
+                    {
+                        "category": item.category,
+                        "objectName": item.object_name,
+                        "reason": item.reason,
+                    }
+                    for item in blockers
+                ],
+            },
+        )
     return tables, column_ids
