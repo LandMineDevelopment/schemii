@@ -27,6 +27,7 @@ test("grouping uses every visible component and counts shared calculations only 
     calculations.push({ ...rate, id: String(i), numeratorId: previous, denominatorId: previous });
   }
   assert.deepEqual(rules().groups, [region]);
+  assert.equal(rules().limit, 62); // Two distinct inputs, even with repeated references.
   assert(!rules().allows(product));
   for (const changes of [{ visibility: "hidden" }, { aggregate: "max" }, { requiredScopeIds: [] },
     { input: { ...attempts.input, table: "alias" } }, { factKey: ["id", "tenant"] }, { id: "missing" }]) {

@@ -21,7 +21,8 @@ export function previewOutputs(draft, model) {
   const measure = problem ? null : binding.measure;
   const allowed = new Set(measure?.dimensions?.map(fieldKey));
   const allows = field => (!field.aggregate || field.aggregate === "none") && allowed.has(fieldKey(field));
-  const limit = PREVIEW_OUTPUT_LIMIT - 1;
+  // The filtered relation must fit each distinct input before aggregation.
+  const limit = PREVIEW_OUTPUT_LIMIT - (binding?.components?.length ?? 1);
   const seen = new Set();
   const groups = draft.fields.filter(field => {
     const key = fieldKey(field);
