@@ -1,4 +1,5 @@
 import { element } from "#common/dom.js";
+import { confirmAction } from "#common/confirmation.js";
 import { createIconElement, downloadContent } from "#common/ui.js";
 
 function action(text, name) {
@@ -73,10 +74,26 @@ export function bindDesignExport({
         throw new Error("Refresh the saved design before downloading");
       }
       const revision = design.revision;
-      const type = format === "schemii_json" ? "JSON" : "SQL";
+      const type = format === "schemii_portable" ? "JSON" : "SQL";
       showToast(`Preparing ${type} for revision ${revision}…`);
-      const file = await api.exportDesign(workspaceId, { expectedDesignRevision: revision, format },
+      const fetchFile = format => api.exportDesign(workspaceId, { expectedDesignRevision: revision, format },
         { signal: request.controller.signal });
+      let file;
+      try {
+        file = await fetchFile(format);
+      } catch (error) {
+        if (!current()) return;
+        if (format !== "schemii_portable" || !["invalid_design_file", "design_file_limit"].includes(error.code)) throw error;
+        const approved = await confirmAction({
+          title: "Portable export unavailable", message: error.message,
+          details: `Recovery JSON keeps the design from revision ${revision} for manual reference. It cannot be imported and omits source warnings.`,
+          destructive: false, confirmLabel: "Download recovery JSON", busyLabel: "Preparing…",
+          onConfirm: () => {}, signal: request.controller.signal,
+        });
+        if (!current()) return;
+        if (!approved) return showToast("Download cancelled.");
+        file = await fetchFile("schemii_json");
+      }
       if (!current()) return;
       if (file?.workspaceId !== workspaceId || file.designRevision !== revision
           || file.mediaType !== `application/${type.toLowerCase()}` || typeof file.content !== "string" || !file.fileName) {
@@ -97,7 +114,7 @@ export function bindDesignExport({
     }
   }
 
-  for (const [button, saveButton, format] of [[json, saveJson, "schemii_json"], [sql, saveSql, "postgresql_sql"]]) {
+  for (const [button, saveButton, format] of [[json, saveJson, "schemii_portable"], [sql, saveSql, "postgresql_sql"]]) {
     button.addEventListener("click", () => download(format, false), { signal });
     saveButton.addEventListener("click", () => download(format, true), { signal });
   }

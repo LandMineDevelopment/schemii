@@ -2,6 +2,7 @@ import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
 import { createSearchableSelect } from "#common/searchable-select.js";
 import { closeDetailsMenus, createIconButton, createIconElement } from "#common/ui.js";
 import { createLatestRequestController } from "./request-coordinator.js";
+import { bindDesignImport } from "./design-import.js";
 import { publicText, sourceCount, sourceDescriptions } from "./workspace-sources.js";
 
 const byId = id => document.getElementById(id);
@@ -27,13 +28,11 @@ export function createWorkspacePicker({
   openWorkspace, flushLayoutBeforeTransition, navigationIssue, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
 }) {
   const dialog = byId("workspaces-dialog");
-  const filter = byId("workspace-filter");
+  const filter = byId("workspace-filter"), search = filter.closest("label");
   const list = byId("workspaces-list");
-  const search = filter.closest("label");
   const manage = byId("workspace-manage-connections");
   const rows = new Map();
-  const count = byId("workspaces-count");
-  const reload = byId("reload-workspaces-button");
+  const count = byId("workspaces-count"), reload = byId("reload-workspaces-button");
   const form = byId("workspace-form");
   const submit = byId("create-workspace-button");
   const status = byId("workspace-form-status");
@@ -57,7 +56,7 @@ export function createWorkspacePicker({
   const schemas = createLatestRequestController();
   const profile = id => state.connections.find(item => item.id === id);
   let generation = 0;
-  let loadError = null;
+  let loadError = null, lookup = null;
   let submitting = false;
   let sources = { loading: true };
   let labels = new Map();
@@ -70,7 +69,8 @@ export function createWorkspacePicker({
     working.refresh(discovery);
   }
 
-  async function loadWorkspaces() {
+  async function loadWorkspaces({ find } = {}) {
+    if (find) { lookup = find; filter.value = find.name; byId("saved-workspaces").focus(); }
     const request = lists.begin();
     reload.disabled = true;
     loadError = null;
@@ -78,6 +78,7 @@ export function createWorkspacePicker({
     try {
       const workspaces = await api.listWorkspaces({ signal: request.signal });
       if (!request.isCurrent()) return;
+      if (!Array.isArray(workspaces)) throw new Error("Could not read saved designs.");
       state.workspaces = workspaces;
       state.workspacesLoaded = true;
     } catch (error) {
@@ -105,7 +106,7 @@ export function createWorkspacePicker({
   function renderWorkspaces() {
     if (!dialog.open) return;
     rows.clear();
-    search.hidden = !state.workspaces.length;
+    search.hidden = !lookup && !state.workspaces.length;
     if (reload.disabled || loadError) {
       count.textContent = "";
       replace(list, loadError
@@ -113,7 +114,7 @@ export function createWorkspacePicker({
         : element("p", { text: "Loading workspaces…" }));
       return;
     }
-    if (!state.workspaces.length) filter.value = "";
+    if (search.hidden) filter.value = "";
     replace(list, ...state.workspaces.map(workspaceRow));
     filterWorkspaces();
   }
@@ -125,22 +126,22 @@ export function createWorkspacePicker({
     const query = filter.value.trim().toLowerCase();
     let matches = 0;
     for (const [workspace, { card, description }] of rows) {
-      const source = describe(workspace);
+      const source = lookup ? lookup.description : describe(workspace);
       if (description.textContent !== source) description.textContent = source;
-      card.hidden = Boolean(query && !card.querySelector("form") &&
+      card.hidden = lookup ? !lookup.matches(workspace) : Boolean(query && !card.querySelector("form") &&
         ![workspace.name, source].some(text => text.toLowerCase().includes(query)));
       if (!card.hidden) matches++;
     }
-    count.textContent = query ? `${matches} of ${rows.size}` : `(${rows.size})`;
+    count.textContent = lookup ? `· ${lookup.status}` : query ? `${matches} of ${rows.size}` : `(${rows.size})`;
     list.querySelector(".workspace-empty")?.remove();
     if (matches) return;
     const empty = element("div", { className: "workspace-empty" }, [
       pickerIcon(query ? "search" : "workspaces"),
-      element("strong", { text: query ? "No matching workspaces" : "Your designs will appear here" }),
+      element("strong", { text: lookup?.empty ?? (query ? "No matching workspaces" : "Your designs will appear here") }),
     ]);
     if (query) {
       const clear = element("button", { className: "ui-button compact", type: "button", text: "Clear search" });
-      clear.addEventListener("click", () => { filter.value = ""; filterWorkspaces(); filter.focus(); });
+      clear.addEventListener("click", () => { lookup = null; filter.value = ""; filterWorkspaces(); filter.focus(); });
       empty.append(clear);
     }
     list.append(empty);
@@ -236,6 +237,7 @@ export function createWorkspacePicker({
     const index = state.workspaces.findIndex(item => item.id === workspace.id);
     if (index < 0) state.workspaces.unshift(workspace);
     else state.workspaces[index] = workspace;
+    if (reload.disabled || loadError) return loadWorkspaces();
     renderWorkspaces();
   }
 
@@ -410,12 +412,10 @@ export function createWorkspacePicker({
     if (!local && (!namespace || !schema.input.reportValidity())) return;
     if (local && !name) {
       nameInput.setCustomValidity("Enter a workspace name.");
-      nameInput.reportValidity();
-      return;
+      return nameInput.reportValidity();
     }
     const current = generation;
-    submitting = true;
-    form.inert = true;
+    form.inert = submitting = true;
     replace(status);
     syncSubmit();
     try {
@@ -428,8 +428,7 @@ export function createWorkspacePicker({
         return;
       }
       if (!local && (!chosen?.canInspect || chosen !== profile(connectionId) || sources.loading || sources.error)) {
-        status.textContent = "Connection changed. Choose the connection and schema again.";
-        return;
+        return replace(status, "Connection changed. Choose the connection and schema again.");
       }
       const result = local ? null : await api.openSchemaWorkspace({ connectionId, namespace });
       const workspace = local ? await api.createWorkspace({ name }) : result.workspace;
@@ -446,15 +445,19 @@ export function createWorkspacePicker({
       if (current === generation) replace(status, errorPanel(error));
       else errorToast(error);
     } finally {
-      submitting = false;
-      form.inert = false;
+      form.inert = submitting = false;
       syncSubmit();
     }
   }
 
+  const closeImport = bindDesignImport({
+    api, state, signal, dialog, openDialog, navigationIssue, flushLayoutBeforeTransition, remember, openWorkspace, loadWorkspaces,
+  });
   function openWorkspaces({ create = false } = {}) {
+    closeImport();
     generation++;
     closeDetailsMenus();
+    lookup = null;
     filter.value = "";
     showSources();
     openDialog(dialog);
@@ -470,14 +473,13 @@ export function createWorkspacePicker({
     schemas.cancel();
     schema.close();
   }, { signal });
-  reload.addEventListener("click", loadWorkspaces, { signal });
-  reload.addEventListener("click", refreshSources, { signal });
+  reload.addEventListener("click", () => { void loadWorkspaces(); refreshSources(); }, { signal });
   function resume() {
     if (!document.hidden && dialog.open && !snapshots.isOpen && !working.isOpen) refreshSources();
   }
   document.addEventListener("visibilitychange", resume, { signal });
   window.addEventListener("pageshow", event => { if (event.persisted) resume(); }, { signal });
-  filter.addEventListener("input", filterWorkspaces, { signal });
+  filter.addEventListener("input", () => { lookup = null; filterWorkspaces(); }, { signal });
   manage.addEventListener("click", openConnections, { signal });
   refresh.addEventListener("click", refreshSources, { signal });
   localDesign.addEventListener("click", () => chooseSource(null), { signal });

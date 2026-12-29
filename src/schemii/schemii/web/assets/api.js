@@ -4,6 +4,7 @@ import { publicConnection, workspaceDiscovery } from "./workspace-sources.js";
 
 const API_ROOT = "/api/v1";
 const SNAPSHOT_ROOT = `${API_ROOT}/schemii/snapshot-workspaces`;
+const DESIGN_IMPORT_ROOT = `${API_ROOT}/schemii/workspaces/design-import`;
 const CONSOLE_REQUEST_TIMEOUT_MS = 900_000;
 
 const WORKING_ROOT = `${API_ROOT}/schemii/working-copies`;
@@ -179,6 +180,8 @@ export const api = Object.freeze({
     return response.workspaces;
   },
   createWorkspace: (body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces`, { ...options, method: "POST", body }),
+  reviewDesignImport: (body, options) => requestJson(`${DESIGN_IMPORT_ROOT}/review`, { ...options, method: "POST", body }),
+  confirmDesignImport: (body, options) => requestJson(`${DESIGN_IMPORT_ROOT}/confirm`, { ...options, method: "POST", body }),
   openSchemaWorkspace: (body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/postgres`, { ...options, method: "POST", body }),
   getWorkspace: (id, options) => requestJson(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(id)}`, options),
   renameWorkspace: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(id)}`, { ...options, method: "PATCH", body }),
