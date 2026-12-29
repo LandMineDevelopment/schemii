@@ -7,10 +7,13 @@ from pglast import scan
 from schemii.common.backends.design import (
     DesignCheckConstraint,
     DesignColumn,
+    DesignFunction,
     DesignIndex,
     DesignKeyConstraint,
     DesignRelationship,
     DesignTable,
+    DesignTrigger,
+    DesignType,
     DesignView,
     SchemiiDesignContent,
 )
@@ -24,18 +27,39 @@ def qualified(namespace: str | None, name: str) -> str:
     return f"{quote_identifier(namespace)}.{quote_identifier(name)}"
 
 
-def statement(source: str) -> str:
-    return source.strip().rstrip(";") + ";"
-
-
-def replace_routine(source: str) -> str:
-    """Insert OR REPLACE in a parsed routine header without rewriting its body."""
-    for token in scan(source):
-        if token.name in {"SQL_COMMENT", "C_COMMENT", "CREATE"}:
-            continue
-        if token.name in {"FUNCTION", "PROCEDURE"}:
-            return source[: token.start] + "OR REPLACE " + source[token.start :]
-        break  # Already CREATE OR REPLACE.
+def declaration(
+    namespace: str | None,
+    item: DesignType | DesignFunction | DesignTrigger,
+    *,
+    replace: bool = False,
+    local_call: bool = False,
+) -> str:
+    """Qualify only parsed declaration targets. Preserve bodies, comments and reads."""
+    source = item.definition.strip().rstrip(";") + ";"
+    if namespace is None:
+        return source
+    tokens = [t for t in scan(source) if t.name not in {"SQL_COMMENT", "C_COMMENT"}]
+    prefix = quote_identifier(namespace) + "."
+    if isinstance(item, DesignTrigger):
+        # ON is reserved. EXECUTE FUNCTION/PROCEDURE introduces the call.
+        if local_call:
+            call = max(
+                i
+                for i, t in enumerate(tokens)
+                if t.name == "EXECUTE"
+                and tokens[i + 1].name in {"FUNCTION", "PROCEDURE"}
+            )
+            start = tokens[call + 2].start
+            source = source[:start] + prefix + source[start:]
+        keyword = next(i for i, t in enumerate(tokens) if t.name == "ON")
+    else:
+        # CREATE [OR REPLACE] FUNCTION/PROCEDURE, CREATE TYPE/DOMAIN.
+        keyword = 3 if tokens[1].name == "OR" else 1
+    start = tokens[keyword + 1].start
+    source = source[:start] + prefix + source[start:]
+    if replace and keyword == 1:
+        start = tokens[keyword].start
+        source = source[:start] + "OR REPLACE " + source[start:]
     return source
 
 

@@ -14,9 +14,11 @@ CONNECTION_TEST_QUERY = """
            pg_catalog.current_setting('server_version') AS server_version
 """
 
-NAMESPACE_EXISTS_QUERY = """
+# Deparse under the same transaction-local visibility as DDL. Set the path
+# with the existing namespace check, before reading any object definitions.
+CATALOG_NAMESPACE_QUERY = """
     /* schemii_namespace_exists */
-    SELECT EXISTS (
+    SELECT pg_catalog.set_config('search_path', %s, true) AS catalog_path, EXISTS (
         SELECT 1
         FROM pg_catalog.pg_namespace AS n
         WHERE n.nspname = %s
@@ -310,7 +312,7 @@ TRIGGERS_QUERY = """
         ) AS raw_definition
     ) AS trigger_definition
     WHERE n.nspname = %s
-      AND c.relkind IN ('r', 'p')
+      AND c.relkind IN ('r', 'p', 'v')
       AND NOT t.tgisinternal
     ORDER BY c.relname, t.tgname
     LIMIT %s

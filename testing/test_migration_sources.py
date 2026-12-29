@@ -170,3 +170,137 @@ class MigrationSources(TestCase):
                     ["column_type_dependency_requires_review"] if dependent else [],
                 )
                 self.assertEqual(result.remaining_step_count, 0 if dependent else 1)
+
+
+class NamespaceBinding(TestCase):
+    def test_only_owned_declarations_are_qualified(self):
+        from testing.test_postgres_dependencies import review
+
+        design = table_design('"Status"')
+        design = SchemiiDesignContent.model_validate(
+            dict(
+                tables=design.tables,
+                types=[
+                    dict(
+                        id="type_" + "1" * 32,
+                        definition="""CREATE /* résumé */ TYPE "Status" AS ENUM ('ready')""",
+                    )
+                ],
+                functions=[
+                    dict(
+                        id="routine_" + "2" * 32,
+                        definition='CREATE /* é */ FUNCTION "f.g"() RETURNS trigger '
+                        "LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$",
+                    ),
+                    dict(
+                        id="routine_" + "3" * 32,
+                        definition="CREATE PROCEDURE proc() LANGUAGE sql AS $$ SELECT other.f() $$",
+                    ),
+                ],
+                triggers=[
+                    dict(
+                        id="trigger_" + "4" * 32,
+                        definition='CREATE TRIGGER "ON" BEFORE UPDATE ON /* ü */ items '
+                        'FOR EACH ROW EXECUTE FUNCTION "f.g"()',
+                    ),
+                    dict(
+                        id="trigger_" + "5" * 32,
+                        definition="CREATE TRIGGER ext AFTER INSERT ON items "
+                        'FOR EACH ROW EXECUTE PROCEDURE other."f.g"()',
+                    ),
+                ],
+            )
+        )
+        saved = DIALECT.export_design(design, "json")
+        script = DIALECT.export_design(
+            design, "sql", namespace="books", include_drops=True
+        )
+        self.assertIn('DROP TRIGGER IF EXISTS "ON" ON "books"."items";', script)
+        self.assertNotIn(" CASCADE;", script)
+        plan = review(design)
+        self.assertFalse(plan.blockers)
+        for sql in [script, "\n".join(step.sql for step in plan.steps)]:
+            for part in [
+                'TYPE "books"."Status"',
+                'TABLE "books"."items"',
+                '/* é */ FUNCTION "books"."f.g"()',
+                'PROCEDURE "books".proc()',
+                "AS $$ SELECT other.f() $$",
+                'ON /* ü */ "books".items',
+                'EXECUTE FUNCTION "books"."f.g"()',
+                'EXECUTE PROCEDURE other."f.g"()',
+            ]:
+                self.assertIn(part, sql)
+        changed = design.model_copy(deep=True)
+        routine = changed.functions[0]
+        routine.definition = routine.definition.replace("RETURN NEW", "RETURN OLD")
+        (step,) = review(changed, design).steps
+        self.assertIn('/* é */ OR REPLACE FUNCTION "books"."f.g"', step.sql)
+        self.assertEqual(DIALECT.export_design(design, "json"), saved)
+
+    def test_stale_or_qualified_declarations_cannot_redirect_the_write(self):
+        from testing.test_postgres_dependencies import function, review
+
+        design = table_design()
+        design.functions = [
+            function("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$")
+        ]
+        for name in ["other.f", "g"]:
+            design.functions[
+                0
+            ].definition = (
+                f"CREATE FUNCTION {name}() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$"
+            )
+            with self.assertRaisesRegex(DesignValidationError, "functions.f"):
+                DIALECT.export_design(design, "sql", namespace="books")
+            plan = review(design)
+            self.assertFalse(plan.steps)
+            self.assertEqual(plan.blockers[0].object_path, "functions.f")
+
+    def test_invalid_or_special_destination_names_do_not_rebind(self):
+        for schema in ["", "$user", "pg_temp", "ä" * 32, "a\x00b"]:
+            with (
+                self.subTest(schema=schema),
+                self.assertRaisesRegex(DesignValidationError, "destination"),
+            ):
+                DIALECT.export_design(table_design(), "sql", namespace=schema)
+
+    def test_view_trigger_round_trip_and_historical_fingerprint(self):
+        import hashlib
+        import json
+        from testing.test_import_fidelity import catalog
+
+        source = json.loads(DIALECT.dump_schema(catalog(17)))
+        view = dict(
+            namespace="books",
+            name="entry",
+            columns=[],
+            query_definition="SELECT 1 AS id",
+        )
+        source["views"] = [view]
+        for with_trigger in (False, True):
+            if with_trigger:
+                view["triggers"] = [
+                    dict(
+                        name="edit",
+                        table="entry",
+                        enabled="origin",
+                        definition="CREATE TRIGGER edit INSTEAD OF INSERT ON books.entry "
+                        "FOR EACH ROW EXECUTE FUNCTION other.process()",
+                    )
+                ]
+            facts = {
+                k: v
+                for k, v in source.items()
+                if k not in {"captured_at", "fingerprint"}
+            }
+            encoded = json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()
+            source["fingerprint"] = hashlib.sha256(encoded).hexdigest()
+            schema = DIALECT.load_schema(json.dumps(source))
+            self.assertEqual(json.loads(DIALECT.dump_schema(schema)), source)
+            self.assertEqual(len(schema.views[0].triggers), int(with_trigger))
+            imported = DIALECT.import_design(schema)
+            self.assertFalse(imported.issues)
+            sql = DIALECT.export_design(imported.document, "sql", namespace="new")
+            self.assertEqual('ON "new".entry' in sql, with_trigger)
+            self.assertEqual("other.process()" in sql, with_trigger)

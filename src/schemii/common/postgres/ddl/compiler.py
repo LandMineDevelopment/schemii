@@ -26,7 +26,7 @@ from ..dependencies import Dependencies
 from ..dependency_checks import prepare_migration
 from ..designs.validation import validate_relation_names
 from ..gateway import quote_identifier
-from ..rendering import create_view, qualified, replace_routine, statement, table_maps
+from ..rendering import create_view, declaration, qualified, table_maps
 from ..statements import checked_script
 from .conversions import CompiledConversion
 from .draft import (
@@ -98,7 +98,7 @@ def _plan_type_changes(plan: Draft) -> None:
                     "type",
                     f"types.{after.name}",
                     "create",
-                    statement(after.definition),
+                    declaration(plan.namespace, after),
                     owner=after.id,
                     order=plan.desired_dependencies.type_order[after.name],
                 )
@@ -196,14 +196,13 @@ def _plan_function_changes(plan: Draft) -> None:
                 )
             )
         if after is not None:
-            source = statement(after.definition)
             plan.pending.append(
                 PendingStep(
                     55,
                     after.kind,
                     f"functions.{after.name}({after.identity_arguments})",
                     "replace" if before else "create",
-                    replace_routine(source) if before else source,
+                    declaration(plan.namespace, after, replace=before is not None),
                     owner=after.id,
                 )
             )
@@ -298,7 +297,11 @@ def _plan_trigger_changes(plan: Draft) -> None:
                     "trigger",
                     f"triggers.{after.relation_name}.{after.name}",
                     "restore_after_physical_reorder" if rebuild else "create",
-                    statement(after.definition),
+                    declaration(
+                        plan.namespace,
+                        after,
+                        local_call=after.id in plan.desired_dependencies.local_trigger_calls,
+                    ),
                     owner=after.id,
                 )
             )

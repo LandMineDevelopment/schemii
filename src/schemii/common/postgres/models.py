@@ -206,6 +206,15 @@ class PostgresView(_PostgresModel):
     name: PostgresIdentifier
     columns: tuple[PostgresColumn, ...]
     query_definition: CatalogText
+    triggers: tuple[PostgresTrigger, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _serialize_view(self, handler: SerializerFunctionWrapHandler):
+        # Empty trigger lists must preserve historical catalog and relation hashes.
+        document = handler(self)
+        if not self.triggers:
+            document.pop("triggers", None)
+        return document
 
 
 class PostgresMaterializedView(_PostgresModel):

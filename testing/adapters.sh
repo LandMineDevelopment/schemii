@@ -2,16 +2,25 @@
 [[ ${BASH_SOURCE[1]-} -ef "$ROOT_DIR/start.sh" ]] || exit 2
 adapter_seconds=27
 extra_setup=
+target_setup=
+ddl_mount=()
 if [[ $# != 1 ]]; then
   [[ $1 == --test-adapters ]] || fail "$1 takes no options"
   case "${2-}:$#" in
     --managed:2|--assistant:2) ;;
+    --ddl:2)
+      ddl_mount=(--mount "type=bind,src=$ROOT_DIR/testing/ddl_roundtrip.py,dst=/testing/ddl_roundtrip.py,readonly")
+      target_setup='CREATE SCHEMA ddl_source AUTHORIZATION writer;
+CREATE SCHEMA "A1.New" AUTHORIZATION writer;
+CREATE SCHEMA "A1.Live" AUTHORIZATION writer;
+CREATE SCHEMA ddl_refusal AUTHORIZATION writer;'
+      ;;
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
     --owners:3|--owners:4)
       [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count"
       [[ $# == 3 || ${4-} =~ ^--(files|bulk|bulk-recovery|controls|turns|credentials|pi|upgrades)$ ]] || fail "unknown owner verification mode"
       ;;
-    *) fail "use --test-adapters with --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi | --upgrades]" ;;
+    *) fail "use --test-adapters with --ddl, --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi | --upgrades]" ;;
   esac
 fi
 set +x
@@ -167,6 +176,7 @@ CREATE ROLE reader LOGIN PASSWORD '$reader';
 ALTER SCHEMA public OWNER TO writer;
 CREATE TABLE secrets(id INTEGER);
 CREATE SCHEMA bookstore AUTHORIZATION writer;
+$target_setup
 SET ROLE writer;
 $seed
 CREATE TABLE bookstore.orders(id INTEGER PRIMARY KEY);
@@ -220,6 +230,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
+    "${ddl_mount[@]}" \
     "$runner" timeout -k 1 "$adapter_seconds" sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
       (cd /run/schemii/managed && sha256sum --strict --quiet -c /run/inputs)

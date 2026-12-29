@@ -18,7 +18,7 @@ from schemii.common.backends.design import (
 from schemii.common.backends.schema import SchemaModel
 
 from ..codec import restore
-from ..models import PostgresMaterializedView, PostgresView
+from ..models import PostgresMaterializedView, PostgresTable, PostgresView
 from ..query_analysis import parse_query_definition
 from ..schema_source import (
     SchemaSourceError,
@@ -170,10 +170,12 @@ def import_design(schema: SchemaModel, saved: str | None = None) -> DesignImport
             _issue(issues, "view", source_view.name, str(error))
 
     triggers: list[DesignTrigger] = []
-    for source_table in catalog.tables:
-        for source_trigger in source_table.triggers:
-            object_name = f"{source_table.name}.{source_trigger.name}"
-            if source_table.name not in table_by_name:
+    targets = table_by_name.keys() | {view.name for view in views}
+    relations: tuple[PostgresTable | PostgresView, ...] = (*catalog.tables, *catalog.views)
+    for relation in relations:
+        for source_trigger in relation.triggers:
+            object_name = f"{relation.name}.{source_trigger.name}"
+            if relation.name not in targets:
                 _issue(
                     issues,
                     "trigger",
@@ -192,7 +194,7 @@ def import_design(schema: SchemaModel, saved: str | None = None) -> DesignImport
                             "id": _semantic_id(
                                 catalog,
                                 "trigger",
-                                source_table.name,
+                                relation.name,
                                 source_trigger.name,
                             ),
                             "definition": definition,

@@ -17,6 +17,7 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 
+from .gateway import literal_namespace
 from .references import QueryReads, SourceReferences, object_inputs
 from .schema_source import (
     SchemaSourceError,
@@ -80,6 +81,12 @@ class Dependencies:
         *,
         previous: Dependencies | None = None,
     ):
+        if namespace is not None and not literal_namespace(namespace):
+            raise DesignValidationError(
+                "Cannot generate SQL. Choose a literal PostgreSQL destination schema "
+                "of at most 63 bytes, without a search_path alias.",
+                details={"object": "namespace"},
+            )
         self.content = content
         self.namespace = namespace
         self._previous = previous
@@ -94,6 +101,10 @@ class Dependencies:
         self.reads: dict[str, QueryReads] = {}
         self.objects: dict[str, ObjectDependencies] = {}
         self.parameters: dict[str, tuple] = {}
+        self.local_trigger_calls: set[str] = set()
+        self._trigger_functions = {
+            f.name for f in content.functions if not f.identity_arguments
+        }
         self._declarations: dict[
             tuple[type, str],
             tuple[ast.CreateFunctionStmt | ast.CreateTrigStmt, SourceReferences],
@@ -270,8 +281,36 @@ class Dependencies:
             refs(statement)
             self._declarations[key] = statement, refs
         statement, refs = self._declarations[key]
-        if isinstance(statement, ast.CreateFunctionStmt):
+        if isinstance(statement, ast.CreateFunctionStmt) and isinstance(
+            item, DesignFunction
+        ):
+            matches = (
+                len(statement.funcname) == 1
+                and statement.funcname[0].sval == item.name
+                and statement.is_procedure == (item.kind == "procedure")
+            )
             self.parameters[item.id] = statement.parameters or ()
+        elif isinstance(statement, ast.CreateTrigStmt) and isinstance(
+            item, DesignTrigger
+        ):
+            matches = (
+                statement.trigname == item.name
+                and not statement.relation.catalogname
+                and not statement.relation.schemaname
+                and statement.relation.relname == item.relation_name
+            )
+            if (
+                len(statement.funcname) == 1
+                and statement.funcname[0].sval in self._trigger_functions
+            ):
+                self.local_trigger_calls.add(item.id)
+        else:
+            matches = False
+        if not matches:
+            raise DesignValidationError(
+                f"Cannot generate SQL for {path}. The declared identity changed.",
+                details={"object": path},
+            )
         return self.record(item.id, path, refs)
 
     def prepare_sql(self) -> None:
@@ -289,9 +328,7 @@ class Dependencies:
                     details={"object": uses.path, "code": "unsupported_dependency"},
                 )
         for trigger in self.content.triggers:
-            # Skip simple triggers without relying on stale derived fields.
-            if "when" in trigger.definition.casefold():
-                self._declaration(trigger)
+            self._declaration(trigger)
         for item in self.content.types:
             uses = self.objects[item.id]
             composite = (uses.types | uses.relations) & self.relations

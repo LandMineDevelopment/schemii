@@ -457,6 +457,12 @@ if __name__ == "__main__":
         ("--recovery",): ("working-recovery", working_claims.check_recovery),
         ("--assistant",): ("working-assistant", working_claims.check_assistant),
     }
+    evidence = [__file__, bulk.__file__]
+    if sys.argv[1:] == ["--ddl"]:
+        import ddl_roundtrip
+
+        suites[("--ddl",)] = ("ddl-roundtrip", ddl_roundtrip.check)
+        evidence.append(ddl_roundtrip.__file__)
     suite, check = suites.get(tuple(sys.argv[1:]), (None, None))
     report = dict(suite=suite, status="failed", timings_ms={})
     try:
@@ -487,6 +493,6 @@ if __name__ == "__main__":
             assert all(None not in cases.values() for cases in report["timings_ms"].values())
         report["status"] = "passed"
     except Exception as error:
-        report.update(working_claims.failure(error, __file__, bulk.__file__))
+        report.update(working_claims.failure(error, *evidence))
     print(json.dumps(report))
     raise SystemExit(report["status"] != "passed")

@@ -114,6 +114,9 @@ def _relation(value: Relation) -> SchemaObject:
         columns=columns,
         fingerprint=fingerprint,
         query_definition=value.query_definition,
+        triggers=tuple(SchemaTrigger.model_validate(item) for item in value.triggers)
+        if isinstance(value, PostgresView)
+        else (),
     )
 
 

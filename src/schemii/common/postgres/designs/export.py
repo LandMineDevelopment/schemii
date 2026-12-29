@@ -6,13 +6,14 @@ from schemii.common.backends.design import DesignValidationError
 
 from ..ddl.expressions import uses_sequence
 from ..dependencies import Dependencies
-from ..gateway import quote_identifier
+from ..gateway import ddl_search_path, quote_identifier
 from ..rendering import (
     create_index,
     create_table,
     create_view,
+    declaration,
+    qualified,
     relationship_sql,
-    statement,
     table_maps,
 )
 from ..statements import Statement, checked_script
@@ -40,7 +41,9 @@ def _require_standalone_default(path: str, default: str | None) -> None:
 
 def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
     content = dependencies.content
+    namespace = dependencies.namespace
     dependencies.prepare_sql()
+    tables, columns = table_maps(content)
     statements: list[Statement] = []
     types = sorted(content.types, key=lambda item: dependencies.type_order[item.name])
     ordered_tables = sorted(
@@ -53,7 +56,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 Statement(
                     "trigger",
                     f"triggers.{trigger.relation_name}.{trigger.name}",
-                    f"DROP TRIGGER IF EXISTS {quote_identifier(trigger.name)} ON {quote_identifier(trigger.relation_name)} CASCADE;",
+                    f"DROP TRIGGER IF EXISTS {quote_identifier(trigger.name)} ON {qualified(namespace, trigger.relation_name)};",
                     "drop",
                 )
             )
@@ -63,7 +66,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 Statement(
                     view.kind,
                     f"views.{view.name}",
-                    f"DROP {kind} IF EXISTS {quote_identifier(view.name)} CASCADE;",
+                    f"DROP {kind} IF EXISTS {qualified(namespace, view.name)};",
                     "drop",
                 )
             )
@@ -73,7 +76,20 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 Statement(
                     routine.kind,
                     f"functions.{routine.name}",
-                    f"DROP {kind} IF EXISTS {quote_identifier(routine.name)}({routine.identity_arguments.strip()}) CASCADE;",
+                    f"DROP {kind} IF EXISTS {qualified(namespace, routine.name)}({routine.identity_arguments.strip()});",
+                    "drop",
+                )
+            )
+        # Detach designed foreign keys explicitly. CASCADE could also delete
+        # dependent objects outside the design, including in another schema.
+        for relationship in content.relationships:
+            source = tables[relationship.source_table_id]
+            statements.append(
+                Statement(
+                    "relationship",
+                    f"relationships.{relationship.name}",
+                    f"ALTER TABLE IF EXISTS {qualified(namespace, source.name)} "
+                    f"DROP CONSTRAINT IF EXISTS {quote_identifier(relationship.name)};",
                     "drop",
                 )
             )
@@ -82,7 +98,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 Statement(
                     "table",
                     f"tables.{table.name}",
-                    f"DROP TABLE IF EXISTS {quote_identifier(table.name)} CASCADE;",
+                    f"DROP TABLE IF EXISTS {qualified(namespace, table.name)};",
                     "drop",
                 )
             )
@@ -92,7 +108,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 Statement(
                     "type",
                     f"types.{design_type.name}",
-                    f"DROP {kind} IF EXISTS {quote_identifier(design_type.name)} CASCADE;",
+                    f"DROP {kind} IF EXISTS {qualified(namespace, design_type.name)};",
                     "drop",
                 )
             )
@@ -103,11 +119,10 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             Statement(
                 "type",
                 f"types.{design_type.name}",
-                dependencies.sql(design_type.id, statement(design_type.definition)),
+                dependencies.sql(design_type.id, declaration(namespace, design_type)),
             )
         )
 
-    tables, columns = table_maps(content)
     for table in ordered_tables:
         for column in table.columns:
             _require_standalone_default(
@@ -118,7 +133,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 "table",
                 f"tables.{table.name}",
                 dependencies.sql(
-                    table.id, create_table(None, table, columns, indent="    ")
+                    table.id, create_table(namespace, table, columns, indent="    ")
                 ),
             )
         )
@@ -128,7 +143,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             Statement(
                 "relationship",
                 f"relationships.{relationship.name}",
-                relationship_sql(None, relationship, tables, columns),
+                relationship_sql(namespace, relationship, tables, columns),
             )
         )
 
@@ -139,7 +154,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                     "index",
                     f"tables.{table.name}.indexes.{index.name}",
                     dependencies.sql(
-                        index.id, create_index(None, table, index, columns)
+                        index.id, create_index(namespace, table, index, columns)
                     ),
                 )
             )
@@ -149,7 +164,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             Statement(
                 routine.kind,
                 f"functions.{routine.name}",
-                dependencies.sql(routine.id, statement(routine.definition)),
+                dependencies.sql(routine.id, declaration(namespace, routine)),
             )
         )
     for view in views:
@@ -157,7 +172,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             Statement(
                 view.kind,
                 f"views.{view.name}",
-                dependencies.sql(view.id, create_view(None, view)),
+                dependencies.sql(view.id, create_view(namespace, view)),
             )
         )
     for trigger in content.triggers:
@@ -165,7 +180,26 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             Statement(
                 "trigger",
                 f"triggers.{trigger.relation_name}.{trigger.name}",
-                dependencies.sql(trigger.id, statement(trigger.definition)),
+                dependencies.sql(
+                    trigger.id,
+                    declaration(
+                        namespace,
+                        trigger,
+                        local_call=trigger.id in dependencies.local_trigger_calls,
+                    ),
+                ),
             )
         )
+    if namespace is not None and statements:
+        statements = [
+            Statement("transaction", "namespace", "BEGIN;", "begin"),
+            Statement(
+                "search_path",
+                "namespace",
+                f"SET LOCAL search_path TO {ddl_search_path(namespace)};",
+                "set",
+            ),
+            *statements,
+            Statement("transaction", "namespace", "COMMIT;", "commit"),
+        ]
     return checked_script(statements, operation="export")

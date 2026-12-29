@@ -31,6 +31,14 @@ relevant check and record its result and elapsed time.
 - For the shared adapter cases, confirm image readiness with
   `./start.sh --check-adapters`, then run `./start.sh --test-adapters`.
   Use `./start.sh --prepare-adapters` to warm missing or stale images.
+- For PostgreSQL schema changes, use the same prepared images and run
+  `./start.sh --test-adapters --ddl` separately. This checks a saved SQL export
+  into an empty schema and a reviewed migration of existing rows beside
+  same-named objects in another schema. It verifies catalog bindings, refusals,
+  rollback, unchanged decoys and an empty second plan. Require exit zero,
+  a passed `ddl-roundtrip` report with `capabilities`, `source`, `export`,
+  `rollback`, `migration` and `convergence` timings, then a separate passed
+  cleanup record. This adds no cases to the paired suite.
 - For persistent managed-file registration and analytics, use the prepared
   images and run `./start.sh --test-adapters --managed`. Check that the
   `managed-files` report passed with timings for `registration` and `restart`,
