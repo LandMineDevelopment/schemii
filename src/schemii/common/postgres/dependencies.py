@@ -19,6 +19,7 @@ from schemii.common.backends.design import (
 
 from .gateway import literal_namespace
 from .references import QueryReads, SourceReferences, object_inputs
+from .rendering import LocalNames
 from .schema_source import (
     SchemaSourceError,
     expression_column_names,
@@ -91,7 +92,8 @@ class Dependencies:
         self.content = content
         self.namespace = namespace
         self._previous = previous
-        self.types = {item.name for item in content.types}
+        self.names = LocalNames(namespace, content)
+        self.types = self.names.types
         # A newly authored expression may still call a type being dropped.
         self._cast_types = self.types | previous.types if previous else self.types
         self.views = {view.name for view in content.views}
@@ -186,6 +188,10 @@ class Dependencies:
             if binding is None:
                 uses.unsupported = min(uses.unsupported or kind, kind)
             else:
+                # An OID input is a string literal, not an identifier location.
+                # Require its explicit schema instead of editing literal data.
+                if kind == "regtype" and len(binding) == 1 and binding[0] in self.types:
+                    uses.ambiguous = binding[0]
                 resolve("relation" if kind == "regclass" else "type", binding)
         if isinstance(refs, QueryReads):
             self.reads[owner] = refs
@@ -408,6 +414,7 @@ class Dependencies:
 
     def sql(self, owner: str, statement: str) -> str:
         uses = self.objects.get(owner)
+        statement = self.names.bind(statement, uses.path if uses else owner)
         if not uses or not uses.external:
             return statement
         header = "".join(

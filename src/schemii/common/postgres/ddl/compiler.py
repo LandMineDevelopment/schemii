@@ -191,7 +191,10 @@ def _plan_function_changes(plan: Draft) -> None:
                     before.kind,
                     f"functions.{before.name}({before.identity_arguments})",
                     "drop",
-                    f"DROP {kind} {qualified(plan.namespace, before.name)}({before.identity_arguments.strip()});",
+                    plan.live_dependencies.names.bind(
+                        f"DROP {kind} {qualified(plan.namespace, before.name)}({before.identity_arguments.strip()});",
+                        f"functions.{before.name}",
+                    ),
                     destructive=True,
                 )
             )

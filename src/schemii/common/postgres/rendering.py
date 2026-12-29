@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pglast import scan
+from pglast import parse_sql, scan
+from pglast.parser import ParseError
+from pglast.visitors import Visitor
 
 from schemii.common.backends.design import (
     DesignCheckConstraint,
@@ -14,6 +16,7 @@ from schemii.common.backends.design import (
     DesignTable,
     DesignTrigger,
     DesignType,
+    DesignValidationError,
     DesignView,
     SchemiiDesignContent,
 )
@@ -25,6 +28,44 @@ def qualified(namespace: str | None, name: str) -> str:
     if namespace is None:
         return quote_identifier(name)
     return f"{quote_identifier(namespace)}.{quote_identifier(name)}"
+
+
+class LocalNames(Visitor):
+    """Bind parsed references without rewriting literals, comments or quoted bodies."""
+
+    def __init__(self, namespace: str | None, content: SchemiiDesignContent):
+        self.prefix = quote_identifier(namespace) + "." if namespace else ""
+        self.types = {t.name for t in content.types}
+        self.calls = self.types | {f.name for f in content.functions}
+        self.positions: set[int] = set()
+
+    def visit_TypeName(self, ancestors, node):
+        if node.names and len(node.names) == 1 and node.names[0].sval in self.types:
+            self.positions.add(node.location)
+
+    def visit_FuncCall(self, ancestors, node):
+        if len(node.funcname) == 1 and node.funcname[0].sval in self.calls:
+            self.positions.add(node.location)
+
+    def bind(self, statement: str, path: str) -> str:
+        if not self.prefix or not self.calls:
+            return statement
+        self.positions.clear()
+        try:
+            self(parse_sql(statement))
+            if any(p is None or p < 0 for p in self.positions):
+                raise ValueError
+        except (ParseError, RecursionError, ValueError) as error:
+            raise DesignValidationError(
+                f"Cannot bind PostgreSQL names for {path}.", details={"object": path}
+            ) from error
+        parts: list[str] = []
+        previous = 0
+        for pos in sorted(self.positions):
+            parts.extend((statement[previous:pos], self.prefix))
+            previous = pos
+        parts.append(statement[previous:])
+        return "".join(parts)
 
 
 def declaration(

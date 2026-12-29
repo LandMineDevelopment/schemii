@@ -173,6 +173,46 @@ class MigrationSources(TestCase):
 
 
 class NamespaceBinding(TestCase):
+    def test_type_and_call_lookup_use_design_names_not_a_catalog_list(self):
+        from testing.test_postgres_dependencies import (
+            design_type,
+            export,
+            function,
+            review,
+            view,
+        )
+
+        for kind, routine in (
+            ("regrole", "pg_backend_pid"),
+            ("int4multirange", "version"),
+        ):
+            design = table_design(kind)
+            design.types = [design_type(1, f"CREATE TYPE {kind} AS ENUM ('ready')")]
+            design.functions = [
+                function(
+                    f"CREATE FUNCTION {routine}() RETURNS int LANGUAGE sql AS $$ SELECT -1 $$"
+                )
+            ]
+            design.views = [
+                view(
+                    1,
+                    "facts",
+                    f"SELECT /* é */ {routine}(), pg_catalog.{routine}(), '{routine}()' AS note",
+                )
+            ]
+            plan = review(design)
+            self.assertFalse(plan.blockers)
+            for sql in (export(design), "\n".join(s.sql for s in plan.steps)):
+                self.assertIn(f'"label" "books".{kind}', sql)
+                self.assertIn(
+                    f'/* é */ "books".{routine}(), pg_catalog.{routine}()', sql
+                )
+                self.assertIn(f"'{routine}()' AS note", sql)
+            design.views[0].definition = f"SELECT '{kind}'::regtype AS kind"
+            with self.assertRaisesRegex(DesignValidationError, "views.facts"):
+                export(design)
+            self.assertEqual(review(design).blockers[0].object_path, "views.facts")
+
     def test_catalog_shadowing_requires_an_explicit_source(self):
         from testing.test_postgres_dependencies import design_type, export, review, view
 

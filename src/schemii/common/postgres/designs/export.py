@@ -76,7 +76,10 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                 Statement(
                     routine.kind,
                     f"functions.{routine.name}",
-                    f"DROP {kind} IF EXISTS {qualified(namespace, routine.name)}({routine.identity_arguments.strip()});",
+                    dependencies.names.bind(
+                        f"DROP {kind} IF EXISTS {qualified(namespace, routine.name)}({routine.identity_arguments.strip()});",
+                        f"functions.{routine.name}",
+                    ),
                     "drop",
                 )
             )
