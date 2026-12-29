@@ -49,11 +49,12 @@ class ModelCatalog:
     dialect: AnalyticsDialect
     assistant: bool = False
     unique_sources: frozenset[str] = frozenset()
+    readable: bool = False
 
 
 def project_catalog(
     live: SchemaModel, projected: SchemaModel, *, binding: TargetBinding, database: str,
-    namespace: str, dialect: AnalyticsDialect, assistant: bool = False,
+    namespace: str, dialect: AnalyticsDialect, assistant: bool = False, readable: bool = False,
 ) -> ModelCatalog:
     """Fields, visible keys and FK comparison evidence share one inspected schema."""
     if (live.namespace != namespace or projected.namespace != namespace
@@ -109,7 +110,7 @@ def project_catalog(
         "tables": tables, "relationships": relationships,
         "notice": "Live schema · Model saves never change the database.", "positions": [],
     }
-    return ModelCatalog(document, columns, dialect, assistant, unique_sources)
+    return ModelCatalog(document, columns, dialect, assistant, unique_sources, readable)
 
 
 def assistant_inspections(binding):
@@ -175,7 +176,7 @@ class ModelCatalogs:
                 else:
                     live = projected = session.inspect_catalog()
         result = project_catalog(live, projected, binding=binding, database=database,
-                                 namespace=namespace, dialect=dialect, assistant=assistant)
+                                 namespace=namespace, dialect=dialect, assistant=assistant, readable=restricted)
         if file_model:
             access.check_operation(owner, connection_id, inspect, expected=binding, **options)
         else:

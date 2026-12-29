@@ -36,15 +36,14 @@ class ModelInUseError(RuntimeError):
 
 
 class ModelConflictError(RuntimeError):
-    def __init__(self, current_revision: int):
+    def __init__(self, current_revision: int, message="This model changed in another request. Reload before saving."):
         self.current_revision = current_revision
-        super().__init__("This model changed in another request. Reload before saving.")
+        super().__init__(message)
 
 
 class PreviewConflictError(ModelConflictError):
     def __init__(self, current_revision: int):
-        super().__init__(current_revision)
-        self.args = ("This saved preview changed in another request. Reload previews before saving or deleting it.",)
+        super().__init__(current_revision, "This saved preview changed in another request. Reload previews before saving or deleting it.")
 
 
 class PreviewNameConflictError(RuntimeError):
@@ -91,6 +90,35 @@ def _check_preview_name(previews, name, replacing_id=None):
     normalized = name.strip().casefold()
     if any(item.id != replacing_id and item.name.strip().casefold() == normalized for item in previews):
         raise PreviewNameConflictError()
+
+
+def _new_preview(current, model_id, request, limit):
+    _check_preview_name(current, request.name)
+    now = datetime.now(timezone.utc)
+    preview = SavedPreview(**request.model_dump(), id=f"preview_{secrets.token_hex(16)}",
+                           model_id=model_id, created_at=now, updated_at=now)
+    _check_previews([*current, preview], limit)
+    return preview
+
+
+def _existing_preview(current, preview_id, expected_revision):
+    preview = next((item for item in current if item.id == preview_id), None)
+    if preview is None:
+        raise ModelNotFoundError("Saved preview was not found")
+    if preview.revision != expected_revision:
+        raise PreviewConflictError(preview.revision)
+    return preview
+
+
+def _updated_preview(current, preview_id, request, limit):
+    preview = _existing_preview(current, preview_id, request.expected_revision)
+    if preview.explore.measure and "measure" not in request.explore.model_fields_set:
+        raise ModelConflictError(preview.revision, "Reload the preview and explicitly select or clear the measure.")
+    _check_preview_name(current, request.name, preview_id)
+    updated = preview.model_copy(update={"name": request.name, "explore": request.explore,
+        "revision": preview.revision + 1, "updated_at": datetime.now(timezone.utc)})
+    _check_previews([updated if item.id == preview_id else item for item in current], limit)
+    return updated
 
 
 class SourceCheck(Protocol):
@@ -140,6 +168,14 @@ def _duplicate_snapshot(source, previews, request, document_limit):
         "id": f"preview_{secrets.token_hex(16)}", "model_id": model.id,
         "revision": 1, "created_at": now + timedelta(microseconds=index),
         "updated_at": now + timedelta(microseconds=index)}) for index, preview in enumerate(previews)]
+    # Only a current pin identifies the snapshot being copied. In particular,
+    # a stale pin to revision 1 must never become current on a new model.
+    visible = {m.id for m in model.definition.measures if m.visibility == "visible"}
+    for item in [model, *copies]:
+        if pin := item.explore.measure:
+            if pin.modelRevision != source.revision or pin.id not in visible:
+                raise ModelConflictError(source.revision, "Reselect or clear unavailable measures in Explore and saved previews before copying.")
+            pin.modelRevision = model.revision
     _check_documents(model.model_dump(mode="json"), document_limit)
     _check_previews(copies, document_limit)
     return model, copies
@@ -284,11 +320,7 @@ class InMemoryModelRepository(_Dependencies):
         request = PreviewCreate.model_validate(request)
         with self._lock:
             current = self.list_previews(owner_id, model_id)
-            _check_preview_name(current, request.name)
-            now = datetime.now(timezone.utc)
-            preview = SavedPreview(**request.model_dump(), id=f"preview_{secrets.token_hex(16)}",
-                model_id=model_id, created_at=now, updated_at=now)
-            _check_previews([*current, preview], self._maximum_document_bytes)
+            preview = _new_preview(current, model_id, request, self._maximum_document_bytes)
             if approval is not None:
                 approval.check_write(owner_id, self._records[owner_id, model_id])
             self._previews.setdefault((owner_id, model_id), {})[preview.id] = preview.model_copy(deep=True)
@@ -298,16 +330,7 @@ class InMemoryModelRepository(_Dependencies):
         request = PreviewUpdate.model_validate(request)
         with self._lock:
             current = self.list_previews(owner_id, model_id)
-            preview = next((item for item in current if item.id == preview_id), None)
-            if preview is None:
-                raise ModelNotFoundError("Saved preview was not found")
-            if preview.revision != request.expected_revision:
-                raise PreviewConflictError(preview.revision)
-            _check_preview_name(current, request.name, preview_id)
-            updated = SavedPreview.model_validate({**preview.model_dump(),
-                **request.model_dump(exclude={"expected_revision"}), "revision": preview.revision + 1,
-                "updated_at": datetime.now(timezone.utc)})
-            _check_previews([updated if item.id == preview_id else item for item in current], self._maximum_document_bytes)
+            updated = _updated_preview(current, preview_id, request, self._maximum_document_bytes)
             if approval is not None:
                 approval.check_write(owner_id, self._records[owner_id, model_id])
             self._previews[owner_id, model_id][preview_id] = updated.model_copy(deep=True)
@@ -315,12 +338,7 @@ class InMemoryModelRepository(_Dependencies):
 
     def delete_preview(self, owner_id, model_id, preview_id, expected_revision, *, approval=None):
         with self._lock:
-            current = self.list_previews(owner_id, model_id)
-            preview = next((item for item in current if item.id == preview_id), None)
-            if preview is None:
-                raise ModelNotFoundError("Saved preview was not found")
-            if preview.revision != expected_revision:
-                raise PreviewConflictError(preview.revision)
+            _existing_preview(self.list_previews(owner_id, model_id), preview_id, expected_revision)
             if approval is not None:
                 approval.check_write(owner_id, self._records[owner_id, model_id])
             del self._previews[owner_id, model_id][preview_id]
@@ -536,15 +554,11 @@ class PostgresModelRepository(_Dependencies):
             # Parent lock serializes the aggregate byte budget and model deletion.
             self._write_row(cursor, owner_id, model_id, approval)
             current = self._preview_rows(cursor, owner_id, model_id)
-            _check_preview_name(current, request.name)
-            now = datetime.now(timezone.utc)
-            preview = SavedPreview(**request.model_dump(), id=f"preview_{secrets.token_hex(16)}",
-                model_id=model_id, created_at=now, updated_at=now)
-            _check_previews([*current, preview], self._maximum_document_bytes)
+            preview = _new_preview(current, model_id, request, self._maximum_document_bytes)
             cursor.execute("""INSERT INTO schemoo.model_previews
                 (id, owner_id, model_id, name, explore, created_at, updated_at)
                 VALUES (%s,%s,%s,%s,%s,%s,%s)""", (preview.id, owner_id, model_id,
-                preview.name, Jsonb(preview.explore.model_dump(mode="json")), now, now))
+                preview.name, Jsonb(preview.explore.model_dump(mode="json")), preview.created_at, preview.updated_at))
             return preview
 
     def update_preview(self, owner_id, model_id, preview_id, request, *, approval=None):
@@ -552,16 +566,7 @@ class PostgresModelRepository(_Dependencies):
         with self._transaction() as cursor:
             self._write_row(cursor, owner_id, model_id, approval)
             current = self._preview_rows(cursor, owner_id, model_id)
-            preview = next((item for item in current if item.id == preview_id), None)
-            if preview is None:
-                raise ModelNotFoundError("Saved preview was not found")
-            if preview.revision != request.expected_revision:
-                raise PreviewConflictError(preview.revision)
-            _check_preview_name(current, request.name, preview_id)
-            updated = SavedPreview.model_validate({**preview.model_dump(),
-                **request.model_dump(exclude={"expected_revision"}), "revision": preview.revision + 1,
-                "updated_at": datetime.now(timezone.utc)})
-            _check_previews([updated if item.id == preview_id else item for item in current], self._maximum_document_bytes)
+            updated = _updated_preview(current, preview_id, request, self._maximum_document_bytes)
             cursor.execute("""UPDATE schemoo.model_previews SET name = %s, explore = %s,
                 revision = %s, updated_at = %s WHERE owner_id = %s AND model_id = %s AND id = %s""",
                 (updated.name, Jsonb(updated.explore.model_dump(mode="json")), updated.revision,
@@ -571,10 +576,5 @@ class PostgresModelRepository(_Dependencies):
     def delete_preview(self, owner_id, model_id, preview_id, expected_revision, *, approval=None):
         with self._transaction() as cursor:
             self._write_row(cursor, owner_id, model_id, approval)
-            current = self._preview_rows(cursor, owner_id, model_id)
-            preview = next((item for item in current if item.id == preview_id), None)
-            if preview is None:
-                raise ModelNotFoundError("Saved preview was not found")
-            if preview.revision != expected_revision:
-                raise PreviewConflictError(preview.revision)
+            _existing_preview(self._preview_rows(cursor, owner_id, model_id), preview_id, expected_revision)
             cursor.execute("DELETE FROM schemoo.model_previews WHERE owner_id = %s AND model_id = %s AND id = %s", (owner_id, model_id, preview_id))

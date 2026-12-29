@@ -7,6 +7,7 @@ per compilation. Filter requirement and unmatched-row handling are independent.
 from sqlglot import exp
 
 from .catalog import ModelCatalog
+from .measure_queries import measure_metadata
 from .join_types import validate_join_types
 from .joins import matching_branches, multiplying_relationships, refuse_repetition, resolve_edges, validate_summary_grain
 from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, uses_list_input, validate_scalar
@@ -298,14 +299,16 @@ class PreparedPreview:
         nodes = [node for key, node in self.model.nodes.items() if key not in self.model.derived]
         return PreparedPreview(self.catalog, {"nodes": nodes, **self._relationships})
 
-    def compile(self, request, *, summary=None, bounded=True, today=None,
+    def compile(self, request, *, summary=None, named_measure=None, bounded=True, today=None,
                 participation_fields=None, scope_outer_nodes=None, parameters=None):
+        if request.get("measure"):
+            raise ValueError("Resolve the measure against a saved model before compiling.")
         validated = _validate_preview_request(
             self, request, today=today, participation_fields=participation_fields,
             scope_outer_nodes=scope_outer_nodes,
         )
         return _PreviewCompiler(
-            _plan_preview(validated, summary=summary), parameters=parameters, bounded=bounded,
+            _plan_preview(validated, summary=summary), parameters=parameters, bounded=bounded, named_measure=named_measure,
         ).compile()
 
 
@@ -343,7 +346,6 @@ class _PreviewPlan:
 
 @dataclass
 class _ScopeParticipation:
-    active_scopes: list[str]
     parameter_values: dict
     source_filters: dict[str, list[dict]]
     preserved_required_nodes: set[str]
@@ -527,7 +529,6 @@ def _resolve_scope_participation(
     active_scope_ids: list[str],
 ) -> _ScopeParticipation:
     """Resolve active scope values and split row predicates from existence predicates."""
-    active: list[str] = []
     parameter_values: dict = {}
     source_filters = {node: [] for node in participating}
     preserved_required_nodes: set[str] = set()
@@ -542,7 +543,6 @@ def _resolve_scope_participation(
         if scope["kind"] == "conditional" and not applicable:
             continue
         scope_id = scope["id"]
-        active.append(scope_id)
         supplied = selected.selection.get("values", {})
         if not isinstance(supplied, dict):
             raise ValueError("Parameter values must be an object.")
@@ -590,13 +590,7 @@ def _resolve_scope_participation(
                 source_filters[item["table"]].append(item)
                 if scope["kind"] == "required":
                     preserved_required_nodes.add(item["table"])
-    return _ScopeParticipation(
-        active_scopes=active,
-        parameter_values=parameter_values,
-        source_filters=source_filters,
-        preserved_required_nodes=preserved_required_nodes,
-        matching=matching,
-    )
+    return _ScopeParticipation(parameter_values, source_filters, preserved_required_nodes, matching)
 
 
 def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
@@ -619,9 +613,7 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
             or any(item["table"] in participating for item in selected.conditions)
         )
     ]
-    scope_participation = _resolve_scope_participation(
-        validated, participating, active_scope_ids
-    )
+    scope_participation = _resolve_scope_participation(validated, participating, active_scope_ids)
     selected = _path_nodes(model, parents, root, {
         item["table"] for item in (*validated.fields, *validated.row_filters)
     })
@@ -657,7 +649,7 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
         summary=summary,
         parents=parents,
         participating=participating,
-        active_scopes=scope_participation.active_scopes,
+        active_scopes=active_scope_ids,
         parameter_values=scope_participation.parameter_values,
         source_filters=scope_participation.source_filters,
         scope_joins=scope_joins,
@@ -671,8 +663,9 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
 class _PreviewCompiler:
     """Compile a planned query into SQL and its user-facing diagnostics."""
 
-    def __init__(self, plan: _PreviewPlan, *, parameters, bounded=True):
+    def __init__(self, plan: _PreviewPlan, *, parameters, bounded=True, named_measure=None):
         self.plan = plan
+        self.named_measure = named_measure
         self.parameters = [] if parameters is None else parameters
         self.validated = plan.validated
         self.model = self.validated.prepared.model
@@ -712,15 +705,8 @@ class _PreviewCompiler:
         needed = {field["column"] for field in self.validated.fields if field["table"] == node}
         outputs = [output for output in definition["outputs"] if output["id"] in needed]
         inner_fields = [{"table": owner, "column": name} for name in definition["groupBy"]]
-        for output in outputs:
-            inner_fields.append({"table": output.get("nodeId", owner), "column": output["column"]})
-        inner_request = {
-            **request,
-            "root": owner,
-            "fields": inner_fields,
-            "filters": [],
-            "reportFilters": [],
-        }
+        inner_fields.extend({"table": output.get("nodeId", owner), "column": output["column"]} for output in outputs)
+        inner_request = {**request, "root": owner, "fields": inner_fields, "filters": [], "reportFilters": []}
         physical = self.validated.prepared.physical
         inner = physical.compile(
             inner_request, summary={**definition, "outputs": outputs},
@@ -747,7 +733,7 @@ class _PreviewCompiler:
     def measure_relationships(self, node, operation, label):
         relationships = multiplying_relationships(self.model, self.outer_graph, node)
         for relationship in relationships:
-            if relationship["toNode"] in self.plan.scope_joins:
+            if self.named_measure or relationship["toNode"] in self.plan.scope_joins:
                 refuse_repetition(operation, label, relationship)
         return relationships
 
@@ -804,10 +790,9 @@ class _PreviewCompiler:
                 if expression not in grouping:
                     grouping.append(expression)
             elif isinstance(aggregate, str) and aggregate in {"count", "count_distinct", "sum", "avg", "min", "max"}:
-                relationships = (
-                    self.measure_relationships(node, aggregate, label)
-                    if aggregate in {"count", "sum", "avg"} else []
-                )
+                relationships = []
+                if self.named_measure or aggregate in {"count", "sum", "avg"}:
+                    relationships = self.measure_relationships(node, aggregate, label)
                 if relationships:
                     message = (
                         f"{aggregate.upper()} of {label} may be affected by repeated rows from joins. "
@@ -822,7 +807,7 @@ class _PreviewCompiler:
                         "relationships": relationships,
                     })
                     warnings.append(message)
-                label = f"{aggregate}({label})"
+                label = self.named_measure["label"] if self.named_measure else f"{aggregate}({label})"
                 expression = aggregate_field(expression, aggregate)
             elif aggregate != "derived" or not summary:
                 raise ValueError("Unsupported aggregation.")
@@ -948,7 +933,11 @@ class _PreviewCompiler:
             required_nodes.extend(plan["requiredNodes"])
             active_scopes.extend(plan["activeScopes"])
             parameter_values.update(plan["parameterValues"])
+        metadata = {}
+        if self.named_measure:
+            metadata["measure"] = measure_metadata(self.named_measure, self.validated.selected_scopes, active_scopes, len(fields) - 1)
         return GeneratedQuery(query, self.model.dialect, self.parameters, {
+            **metadata,
             "outerNodes": [node for node in self.plan.parents if node in self.plan.outer],
             "usedRelationships": list(dict.fromkeys(used_relationships)),
             "requiredNodes": list(dict.fromkeys(required_nodes)),
