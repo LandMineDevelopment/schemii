@@ -68,7 +68,7 @@ async function mount(t) {
     return route.abort();
   });
   await page.goto("https://migration.invalid/");
-  await page.evaluate(async workspace => {
+  const review = await page.evaluateHandle(async workspace => {
     const { initializeUi } = await import("/assets/common/ui.js");
     const { bindWorkspaceFeedback } = await import("/assets/workspace-feedback.js");
     const { api } = await import("/assets/api.js");
@@ -94,11 +94,12 @@ async function mount(t) {
     dialog.addEventListener("close", review.close);
     byId("review-migration-button").disabled = false;
     byId("review-migration-button").onclick = review.open;
+    return review;
   }, workspace);
   const dialog = page.locator("#migration-dialog");
   const open = page.locator("#review-migration-button");
   const button = name => dialog.getByRole("button", { name, exact: true });
-  return { page, dialog, open, server, button, ack: dialog.getByRole("checkbox"), adopt: button("Adopt live changes") };
+  return { page, dialog, open, server, button, review, ack: dialog.getByRole("checkbox"), adopt: button("Adopt live changes") };
 }
 
 test("the exact live changes are visible at both sizes and keyboard dismissal saves nothing", async t => {
@@ -139,7 +140,30 @@ test("the exact live changes are visible at both sizes and keyboard dismissal sa
   await expect(adopt).toBeDisabled();
   await button("Close").click();
   await expect(dialog).toBeHidden();
+  await expect(dialog.locator("#migration-review-body")).toBeEmpty();
   assert.deepEqual(server.saves, []);
+});
+
+test("a queued close leaves an immediately reopened review intact with fresh consent", async t => {
+  const { dialog, open, server, review, ack, adopt } = await mount(t);
+  await open.click();
+  await ack.check();
+  await expect(adopt).toBeEnabled();
+  const openAtClose = await dialog.evaluate(node => new Promise(resolve => {
+    node.addEventListener("close", () => resolve(node.open), { once: true });
+    node.close();
+    document.getElementById("review-migration-button").click();
+  }));
+  assert.equal(openAtClose, true);
+  await expect(ack).toBeVisible();
+  await expect(ack).not.toBeChecked();
+  await expect(adopt).toBeDisabled();
+  assert.deepEqual(server.reviews, [3, 3]);
+  assert.deepEqual(server.saves, []);
+
+  // Page teardown calls the controller directly while the dialog is still open.
+  await review.evaluate(controller => controller.close());
+  await expect(dialog.locator("#migration-review-body")).toBeEmpty();
 });
 
 test("a concurrent workspace rename requires a fresh review and new consent without replay", async t => {
