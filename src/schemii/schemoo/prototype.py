@@ -9,7 +9,7 @@ from sqlglot import exp
 from .catalog import ModelCatalog
 from .join_types import validate_join_types
 from .joins import matching_branches, multiplying_relationships, refuse_repetition, resolve_edges, validate_summary_grain
-from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, validate_scalar
+from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, uses_list_input, validate_scalar
 from .models import Condition
 
 from collections import deque
@@ -102,19 +102,14 @@ def _parameter_value(value, kind, label, today):
 def resolve_parameter(parameter, conditions, supplied, today):
     """Parse one model input without a query. None means a runtime value is still needed."""
     key = parameter["id"]
-    value = supplied.get(key)
-    if value is None or value == "" or value == []:
+    kind, label = parameter.get("type", "text"), parameter.get("label") or key
+    operators = {item.get("operator", "eq") for item in conditions if item.get("parameterId") == key}
+    multiple = uses_list_input(operators - {"is_null", "not_null"}, kind, label)
+    if (value := supplied.get(key)) in (None, "", []):
         value = parameter.get("defaultValue")
-    if value is None or value == [] or isinstance(value, str) and not value.strip():
+    if value in (None, []) or isinstance(value, str) and not value.strip():
         return None
-    kind, label = parameter.get("type", "text"), parameter.get("label", key)
-    operators = [item.get("operator") for item in conditions
-                 if item.get("parameterId") == key and item.get("operator") not in ("is_null", "not_null")]
-    if kind == "source" and not operators:
-        raise ValueError("Choose from source parameters need a source-column binding.")
-    if any(op in ("in", "not_in") for op in operators):
-        if any(op not in ("in", "not_in") for op in operators):
-            raise ValueError(f"{label} cannot bind to both single-value and IN comparisons; use separate parameters.")
+    if multiple:
         return [_parameter_value(member, kind, label, today) for member in filter_values(value)]
     if isinstance(value, list):
         raise ValueError(f"{label} accepts one value; use IN to select multiple values.")

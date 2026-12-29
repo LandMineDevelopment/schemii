@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from sqlglot import exp
 from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import source_issues
+from .measures import validate_measures
 from .source_contract import model_contract
 from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
 from .store import ModelConflictError
@@ -110,8 +111,8 @@ def model_access(services) -> ProductConnectionAccess | AssistantModelAccess:
 
 
 @dataclass(frozen=True)
-class _FileModelWrite:
-    """Pin the file grant before returning a model with its saved schema."""
+class _ModelWrite:
+    """Recheck the inspected binding and grant under the repository's write lock."""
 
     access: ProductConnectionAccess
     binding: TargetBinding
@@ -120,7 +121,7 @@ class _FileModelWrite:
     def check_write(self, actor, model, locked: LockedConnection | None = None):
         identity = self.binding.identity
         if ((model.connection_owner_id or actor) != identity.owner_id
-                or identity.resource.parts != (model.database,)):
+                or (is_file_id(model.connection_id) and identity.resource.parts != (model.database,))):
             raise TargetChangedError()
         self.access.check_operation(
             actor, model.connection_id, TargetOperation.MODEL_READ,
@@ -128,13 +129,14 @@ class _FileModelWrite:
         )
 
 
-def model_write_access(services, owner, model):
-    approval = assistant_access(services)
-    if approval or not is_file_id(model.connection_id):
-        return approval
+def model_write_access(services, owner, model, *, measured=False):
+    if not measured and not is_file_id(model.connection_id):
+        return assistant_access(services)
     access = model_access(services)
+    if isinstance(access, AssistantModelAccess):
+        return access
     binding, permissions = access.check_permissions(owner, model.connection_id, TargetOperation.MODEL_READ)
-    return _FileModelWrite(access, binding, permissions)
+    return _ModelWrite(access, binding, permissions)
 
 
 def _source_profile(services, owner, model):
@@ -163,15 +165,16 @@ def _check_database(model, database):
         raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
 
 
-def model_catalog(services, owner, model, *, fresh=False, expected=None):
+def model_catalog(services, owner, model, *, fresh=False, expected=None, require_readable=False):
     options = {}
     if services.connections.product == "schemoo":
         binding = model_access(services).check_operation(
             owner, model.connection_id, TargetOperation.MODEL_READ, expected=expected)
         if binding.identity.owner_id != (model.connection_owner_id or owner):
             raise ApiProblem(409, "model_source_changed", "The model's database identity changed. Reload its source.")
-        options["expected"] = binding
-    catalog = services.model_catalogs.get(services, owner, model.connection_id, model.namespace, fresh=fresh, **options)
+        options = {"expected": binding, "require_readable": require_readable}
+    catalog = services.model_catalogs.get(
+        services, owner, model.connection_id, model.namespace, fresh=fresh, **options)
     _check_database(model, catalog.document["database"])
     return catalog
 
@@ -187,6 +190,7 @@ def with_source_contract(catalog, definition, previous=None):
         if definition.sourceContract:
             rules["sourceContract"] = definition.sourceContract.model_dump(
                 mode="json", by_alias=True, exclude_unset=True, exclude_none=True)
+        validate_measures(catalog, rules)
         contract = model_contract(catalog.document, rules, document(previous) if previous else {})
     except ValidationError as error:
         raise ApiProblem(422, "model_source_limit",
@@ -195,7 +199,10 @@ def with_source_contract(catalog, definition, previous=None):
     except ValueError as error:
         message = "Review unavailable sources in the model editor." if catalog.assistant else str(error)
         raise ApiProblem(422, "invalid_model_source", message) from error
-    return definition.model_copy(update={"sourceContract": contract})
+    saved = definition.model_copy(update={"sourceContract": contract})
+    if not saved.measures:
+        saved.model_fields_set.discard("measures")
+    return saved
 
 
 def validate_draft_connections(catalog, definition):
@@ -220,9 +227,12 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     """Bind one full replacement to its source and the caller's original revision."""
     assistant = assistant_access(services)
     current, profile = load_model_with_profile(services, owner, model_id, body.expected_revision)
-    approval = model_write_access(services, owner, current)
     _check_database(current, profile.database)
     definition = body.definition
+    if "measures" not in definition.model_fields_set:
+        definition = definition.model_copy(update={"measures": current.definition.measures})
+    elif assistant:
+        raise ApiProblem(422, "invalid_model_definition", "Assistant actions cannot author named measures.")
     # Offline assistant reads cannot disclose the original catalog projection.
     # Preserve both the baseline and any field restrictions across a rebuild.
     if assistant and current.definition.exposedFields is not None:
@@ -231,9 +241,11 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
             raise ApiProblem(422, "invalid_model_definition",
                              "Use a targeted model patch to change field restrictions.")
         definition = definition.model_copy(update={"exposedFields": restricted})
+    measured = bool(definition.measures)
+    approval = model_write_access(services, owner, current, measured=measured)
     catalog = services.model_catalogs.get(
         services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
-        expected=approval.binding if approval else None)
+        expected=approval.binding if approval else None, require_readable=measured)
     _check_database(current, catalog.document["database"])
     if assistant:
         validate_model_definition(catalog, definition)
@@ -274,8 +286,9 @@ def patch_model_definition(services, owner, model_id, body):
         definition[label] = list(items.values())
     if body.root is not None:
         definition["root"] = body.root
-    approval = model_write_access(services, owner, current)
-    catalog = model_catalog(services, owner, current, fresh=True,
+    measured = bool(current.definition.measures)
+    approval = model_write_access(services, owner, current, measured=measured)
+    catalog = model_catalog(services, owner, current, fresh=True, require_readable=measured,
                             expected=approval.binding if approval else None)
     exposed = definition.get("exposedFields")
     if exposed is None and body.hide:

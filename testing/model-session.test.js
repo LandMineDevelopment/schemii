@@ -16,9 +16,9 @@ const created = {
   ...modelFromCatalog("Notes", "a", "main", inspected),
   id: "current", revision: 3, layoutRevision: 5, exploreRevision: 7, database: "archive",
 };
-async function editor() {
+async function editor(current = created) {
   const session = createModelSession();
-  await session.open(created.id, { created, inspected, description });
+  await session.open(current.id, { created: current, inspected, description });
   session.captureLayout();
   session.track();
   return session;
@@ -52,10 +52,13 @@ test("a superseded source lookup cannot replace the selected model or its permis
 });
 
 test("a layout save keeps the live editor, a later Explore conflict keeps the accepted definition and unsaved draft", async t => {
-  const session = await editor();
+  const measures = [{ id: "notes", label: "Notes", visibility: "visible", aggregate: "count",
+    input: { table: "notes", column: "id", family: "integer" }, factKey: ["id"], additivity: "additive" }];
+  let saved = { ...created, definition: { ...created.definition, measures } };
+  const session = await editor(saved);
+  assert.equal(session.dirty(saved.name), false);
   const { draft } = session;
   const writes = [];
-  let saved = created;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const { expectedRevision, ...body } = JSON.parse(options.body);
     writes.push([path.split("/").at(-1), expectedRevision]);
@@ -76,6 +79,7 @@ test("a layout save keeps the live editor, a later Explore conflict keeps the ac
   await assert.rejects(session.save("Public notes"), { status: 409 });
   assert.deepEqual(writes, [["layout", 5], ["current", 3], ["explore", 7]]);
   assert.equal(session.model.revision, 4);
+  assert.deepEqual(session.model.definition.measures, measures);
   assert.equal(session.model.definition.exposedFields.length, 1);
   assert.equal(session.definitionDirty("Public notes"), false);
   assert.equal(session.conflicted, true);

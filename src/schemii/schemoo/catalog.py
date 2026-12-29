@@ -42,7 +42,7 @@ def source_token(binding: TargetBinding, namespace: str, catalog: dict) -> str:
 
 @dataclass(frozen=True)
 class ModelCatalog:
-    """Only readable columns, with the same projection for the editor and compiler."""
+    """One inspected projection, including only permitted fields and key proofs."""
 
     document: dict
     columns: dict[str, dict[str, SchemaColumn]]
@@ -126,7 +126,8 @@ class ModelCatalogs:
         self._cache = OrderedDict()
         self._lock = RLock()
 
-    def get(self, services, owner, connection_id, namespace, *, fresh=False, expected_profile=None, expected=None):
+    def get(self, services, owner, connection_id, namespace, *, fresh=False, expected_profile=None, expected=None,
+            require_readable=False):
         # A save supplies its already authorized metadata solely to fence a live
         # read. Never consult or populate the editing cache for that snapshot.
         access = services.connections
@@ -139,7 +140,9 @@ class ModelCatalogs:
         if expected_profile is not None and access.get(owner, connection_id) != expected_profile:
             raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
         assistant = getattr(access, "assistant", False)
-        restricted = assistant or binding.identity.owner_id != owner
+        # Private catalog visibility alone does not prove SELECT on a fact,
+        # its key or related fields. Never reuse the editor cache for that proof.
+        restricted = require_readable or assistant or binding.identity.owner_id != owner
         inspect = TargetOperation.INSPECT_READABLE if restricted else TargetOperation.INSPECT_CATALOG
         key = (binding, namespace)
         if not restricted and not fresh and expected_profile is None:

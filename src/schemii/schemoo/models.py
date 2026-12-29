@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, StringConstraints, model_serializer, model_validator
 from schemii.common.api.models import ApiModel
 from schemii.common.connections.models import ConnectionId
 
@@ -233,7 +233,43 @@ class SelectedField(Contract):
     aggregate: Literal["none", "count", "count_distinct", "sum", "avg", "min", "max"] = "none"
 
 
-class ModelDefinition(Contract):
+class MeasureField(Contract):
+    table: Identifier
+    column: Identifier
+
+
+class MeasureInput(MeasureField):
+    family: Literal["integer", "numeric", "float", "text", "date", "time", "timestamp", "boolean", "uuid"]
+
+
+class ModelMeasure(Contract):
+    """One physical fact occurrence, identified by the input alias and ordered key."""
+
+    id: str = Field(min_length=1, max_length=200, pattern=r"^[^\s\x00]+$")
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")]
+    visibility: Literal["visible", "hidden"]
+    input: MeasureInput
+    factKey: list[Identifier] = Field(min_length=1, max_length=32)
+    aggregate: Literal["count", "count_distinct", "sum", "avg", "min", "max"]
+    dimensions: list[MeasureField] = Field(default_factory=list, max_length=64)
+    requiredScopeIds: list[Identifier] = Field(default_factory=list, max_length=20)
+    timeField: MeasureField | None = None
+    additivity: Literal["additive", "non_additive"]
+    units: str = Field(default="", max_length=64, pattern=r"^[^\x00]*$")
+    displayFormat: Literal["auto", "number", "percent"] = "auto"
+
+    @model_validator(mode="after")
+    def distinct_bindings(self):
+        if len(set(self.factKey)) != len(self.factKey):
+            raise ValueError("Each fact key column must occur once.")
+        if len({(f.table, f.column) for f in self.dimensions}) != len(self.dimensions):
+            raise ValueError("Choose distinct measure dimensions.")
+        if len(set(self.requiredScopeIds)) != len(self.requiredScopeIds):
+            raise ValueError("Choose distinct measure filter scopes.")
+        return self
+
+
+class ModelGraph(Contract):
     root: str = Field(default="", max_length=200)
     nodes: list[ModelNode] = Field(default_factory=list, max_length=100)
     edges: list[ModelEdge] = Field(default_factory=list, max_length=200)
@@ -247,6 +283,25 @@ class ModelDefinition(Contract):
             if len({item.id for item in items}) != len(items):
                 raise ValueError(f"Duplicate {label} IDs are not allowed")
         return self
+
+
+class ModelDefinition(ModelGraph):
+    measures: list[ModelMeasure] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def unique_measures(self):
+        if len({measure.id for measure in self.measures}) != len(self.measures):
+            raise ValueError("Duplicate measure IDs are not allowed.")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_definition(self, handler):
+        # Old editors compare their draft with the entire saved document.
+        # Keep an explicit [] on update requests distinct from omission.
+        data = handler(self)
+        if not self.measures and "measures" not in self.model_fields_set:
+            data.pop("measures", None)
+        return data
 
 
 class ModelPosition(Contract):

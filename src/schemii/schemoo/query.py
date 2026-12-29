@@ -58,6 +58,22 @@ def bind(parameters: list[object], value: object) -> exp.Placeholder:
     return exp.Placeholder(this=str(len(parameters)))
 
 
+def uses_list_input(operators: set[str], kind: str, label: str) -> bool:
+    """Check the binding even when a parameter has no value yet."""
+    if kind == "source" and not operators:
+        raise ValueError("Choose from source parameters need a source-column binding.")
+    if "contains" in operators and kind in {"integer", "number", "boolean"}:
+        raise ValueError(f"{label} must supply text for Contains.")
+    if "range_contains_date" in operators and kind not in {"date", "text", "source"}:
+        raise ValueError(f"{label} must supply a date for Contains date.")
+    lists = {"in", "not_in"}
+    if operators & lists and operators - lists:
+        raise ValueError(
+            f"{label} cannot bind to both single-value and IN comparisons; use separate parameters."
+        )
+    return bool(operators & lists)
+
+
 def filter_values(value):
     if not isinstance(value, list) or not 1 <= len(value) <= 500:
         raise ValueError("IN and NOT IN require a list of 1 to 500 values.")

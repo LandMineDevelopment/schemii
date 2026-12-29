@@ -130,6 +130,16 @@ def source_references(catalog, definition, previous=None):
                 condition(item, node["id"], calculated=True)
     for entry in definition.get("exposedFields") or []:
         check(entry["table"], entry["column"], "exposedFields")
+    for measure in definition.get("measures", []):
+        location = measure["id"]
+        source = measure["input"]
+        check(source["table"], source["column"], location)
+        for column in measure["factKey"]:
+            check(source["table"], column, location)
+        for dimension in measure.get("dimensions", []):
+            check(dimension["table"], dimension["column"], location)
+        if time := measure.get("timeField"):
+            check(time["table"], time["column"], location)
     for scope in definition.get("scopes", []):
         for alternative in scope.get("alternatives", []):
             for item in alternative.get("conditions", []):
