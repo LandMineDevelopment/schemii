@@ -219,6 +219,29 @@ class ModelSummaryTest(unittest.TestCase):
                 detail = plan_query(catalog, definition, ExploreState(fields=[ORDER, line, TOTAL]))
                 self.assertCountEqual(self.rows(detail), [(1, 1, 5), (2, 2, 10), (2, 3, 10), (3, 4, 7)])
 
+    def test_matching_null_requires_a_real_related_row(self):
+        self.db.execute("UPDATE lines SET quantity = NULL WHERE id = 4")
+        line = dict(table="line", column="id")
+        for connected, condition in product(
+            (False, True), (dict(QUANTITY, operator="is_null"), dict(QUANTITY, value=7, allowNull=True))
+        ):
+            with self.subTest(connected=connected, condition=condition):
+                rule = dict(
+                    id="matching",
+                    kind="required",
+                    rowBehavior="require_matching",
+                    alternatives=[dict(id="null", conditions=[condition])],
+                )
+                catalog, definition = model(True, connected, [active("keep_unmatched"), rule])
+                # Order 3 has a real NULL quantity. Order 4 has no line.
+                for fields, expected in (
+                    ([ORDER, TOTAL], [(3, None)]),
+                    ([ORDER, line, TOTAL], [(3, 4, None)]),
+                    ([ORDER, dict(line, aggregate="count")], [(3, 1)]),
+                ):
+                    query = plan_query(catalog, definition, ExploreState(fields=fields))
+                    self.assertEqual(self.rows(query), expected)
+
     def test_matching_scopes_share_each_line_but_report_groups_are_independent(self):
         self.db.execute("UPDATE lines SET quantity = 7 WHERE id = 3")
         by_id = dict(table="line", column="id", value=2)

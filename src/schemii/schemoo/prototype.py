@@ -340,7 +340,7 @@ class _PreviewPlan:
     parameter_values: dict
     source_filters: dict[str, list[dict]]
     scope_joins: set[str]
-    scope_outer: set[str]
+    matching_joins: set[str]
     existence: list[tuple[str, list[dict]]]
     outer: set[str]
     aliases: dict[str, str]
@@ -631,6 +631,7 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
         item["table"] for item in (*validated.fields, *validated.row_filters)
     })
     scope_joins = _path_nodes(model, parents, root, scope_participation.preserved_required_nodes) - selected
+    matching = _path_nodes(model, parents, root, {item["table"] for item in scope_participation.matching})
     # A drill uses the original measures for participation, plus any detail
     # columns explicitly selected above.
     if scope_joins and (summary or any(
@@ -640,7 +641,6 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
     )):
         # Retain paths only to prefiltered sources used by a matching rule.
         # An unselected ancestor shared by two paths can still use EXISTS.
-        matching = _path_nodes(model, parents, root, {item["table"] for item in scope_participation.matching})
         shared = scope_participation.preserved_required_nodes & matching
         retained = _path_nodes(model, parents, root, shared) - selected
         for node in scope_joins - retained:
@@ -666,7 +666,7 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
         parameter_values=scope_participation.parameter_values,
         source_filters=scope_participation.source_filters,
         scope_joins=scope_joins,
-        scope_outer=visible,
+        matching_joins=visible & matching,
         existence=existence,
         outer=outer,
         aliases=aliases,
@@ -862,7 +862,9 @@ class _PreviewCompiler:
                 condition = edge.equality(names)
                 if node not in edge.unique:
                     warnings.append(f"Joining {previous} to {node} can repeat {previous} rows and multiply totals.")
-            query.join(self.relation(node, names[node]), on=condition, join_type="LEFT", copy=False)
+            # A required match may accept a real NULL, never an absent row.
+            join_type = "INNER" if node in self.plan.matching_joins else "LEFT"
+            query.join(self.relation(node, names[node]), on=condition, join_type=join_type, copy=False)
         return warnings
 
     def compile_existence_predicates(self) -> list[exp.Expression]:
@@ -883,8 +885,8 @@ class _PreviewCompiler:
                 # Mandatory scope constrains the actual returned detail, not merely
                 # some other matching child of the root. Reuse every shared outer alias,
                 # and introduce only scope-only branches inside EXISTS.
-                names.update({node: self.plan.aliases[node] for node in nodes & self.plan.scope_outer})
-                nodes = nodes - self.plan.scope_outer
+                names.update({node: self.plan.aliases[node] for node in nodes & self.plan.matching_joins})
+                nodes = nodes - self.plan.matching_joins
                 if not nodes:
                     where.extend(self.compile_predicate(item, names) for item in items)
                     continue
