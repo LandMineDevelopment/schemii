@@ -4,6 +4,7 @@ from unittest import TestCase
 
 from schemii.common.backends.design import (
     DesignColumn,
+    DesignFunction,
     DesignTrigger,
     DesignValidationError,
     SchemiiDesignContent,
@@ -263,3 +264,157 @@ class PostgreSQLDependencyEdges(TestCase):
         design.views = [view(1, "refs", "SELECT 'books.by_label'::regclass AS ref")]
         self.refused(design, "refs", "by_label")
         self.blocked(table_design(), design, "refs", "by_label")
+
+    def test_removed_columns_follow_scoped_wildcards_and_row_fields(self):
+        live = two_columns()
+        desired = live.model_copy(deep=True)
+        desired.tables[0].columns.pop(0)
+        for query in (
+            "WITH x AS (SELECT * FROM books.items) SELECT x.{} FROM x",
+            "SELECT q.{} FROM (SELECT i.* FROM books.items i) q",
+            "SELECT (i).{} FROM books.items i",
+            "SELECT q.{} FROM (SELECT (i).* FROM books.items i) q",
+            "SELECT i.{} FROM items i TABLESAMPLE SYSTEM (10)",
+            "WITH x AS (SELECT * FROM items), y AS (SELECT * FROM x) SELECT q.{} FROM y q",
+            "SELECT x.{} FROM (SELECT * FROM items i, other.orders o) x",
+            "SELECT i.id FROM items i WHERE EXISTS (SELECT 1 WHERE i.{} IS NOT NULL)",
+        ):
+            with self.subTest(query=query):
+                desired.views = [view(1, "v", query.format("label"))]
+                self.blocked(desired, live, "views.v", "items.label")
+                desired.views = [view(1, "v", query.format("id"))]
+                self.assertFalse(review(desired, live).blockers)
+        for sql in (
+            "SELECT * FROM (SELECT * FROM items) q",
+            "SELECT o.label FROM (SELECT * FROM items) q, other.orders o",
+            "SELECT q.label FROM (SELECT id AS label FROM items) q",
+            "WITH x AS (SELECT i.* FROM items i) SELECT i.label FROM other.orders i, x",
+        ):
+            with self.subTest(query=sql):
+                desired.views = [view(1, "v", sql)]
+                self.assertFalse(review(desired, live).blockers)
+        desired.views = [
+            view(1, "v", "SELECT q.value FROM (SELECT * FROM items) q(value, id)")
+        ]
+        self.blocked(desired, live, "views.v", "items.label")
+
+    def test_implicit_regtype_defaults_require_their_named_type(self):
+        domain = design_type(1, "CREATE DOMAIN a AS regtype DEFAULT 'books.z'")
+        enum = design_type(2, "CREATE TYPE z AS ENUM ('a')")
+        design = SchemiiDesignContent(types=[domain, enum])
+        sql = export(design, True)
+        self.assertLess(sql.index("CREATE TYPE z"), sql.index("CREATE DOMAIN a"))
+        self.assertLess(
+            sql.index('DROP DOMAIN IF EXISTS "a"'), sql.index('DROP TYPE IF EXISTS "z"')
+        )
+        order = ["types.z", "types.a"]
+        self.assertEqual([s.object_path for s in review(design).steps], order)
+        self.assertEqual(
+            [s.object_path for s in review(EMPTY, design).steps], order[::-1]
+        )
+        missing = SchemiiDesignContent(types=[domain])
+        self.blocked(missing, design, "types.a", "z")
+        note = 'type "books"."z"'
+        self.assertIn(note, export(missing))
+        self.assertIn(note, review(missing).steps[0].sql)
+        column = table_design(
+            "pg_catalog.regtype", column={"defaultExpression": "'books.z'"}
+        )
+        self.assertIn(note, export(column))
+        self.assertIn(note, review(column).steps[0].sql)
+        self.blocked(column, column.model_copy(update={"types": [enum]}), "items", "z")
+
+    def test_implicit_regclass_arguments_bind_only_in_catalog_positions(self):
+        z = view(2, "z", "SELECT 1 AS n", "materialized_view")
+        for call in (
+            "pg_catalog.pg_relation_size('books.z')",
+            "pg_relation_size('books.z', 'main')",
+            "pg_total_relation_size('books.z')",
+            "pg_basetype('books.z')",
+        ):
+            with self.subTest(call=call):
+                a = view(1, "a", f"SELECT {call} AS n")
+                design = SchemiiDesignContent(views=[a, z])
+                sql = export(design, True)
+                self.assertLess(
+                    sql.index('CREATE MATERIALIZED VIEW "z"'),
+                    sql.index('CREATE VIEW "a"'),
+                )
+                self.assertLess(
+                    sql.index('DROP VIEW IF EXISTS "a"'),
+                    sql.index('DROP MATERIALIZED VIEW IF EXISTS "z"'),
+                )
+                order = ["views.z", "views.a"]
+                self.assertEqual([s.object_path for s in review(design).steps], order)
+                self.assertEqual(
+                    [s.object_path for s in review(EMPTY, design).steps], order[::-1]
+                )
+                missing = SchemiiDesignContent(views=[a])
+                self.blocked(missing, design, "views.a", "z")
+                for text in (export(missing), review(missing).steps[0].sql):
+                    self.assertIn('"books"."z"', text)
+                    self.assertNotIn('"main"', text)
+        for call in (
+            "other.pg_relation_size('books.a')",
+            "to_regclass('books.a')",
+            "length('books.a')",
+        ):
+            with self.subTest(call=call):
+                design = SchemiiDesignContent(
+                    views=[view(1, "a", f"SELECT {call} AS n")]
+                )
+                self.assertNotIn("prerequisite", export(design))
+                self.assertFalse(review(design).blockers)
+
+    def test_routine_view_binding_is_refused_in_both_directions(self):
+        def routine(arg, result="integer"):
+            return DesignFunction.model_validate(
+                dict(
+                    id="routine_" + "1" * 32,
+                    definition=f"CREATE FUNCTION inspect_row(r {arg}) RETURNS {result} LANGUAGE sql AS $$ SELECT 1 $$",
+                )
+            )
+
+        design = SchemiiDesignContent(views=[view(1, "z", "SELECT 1 AS n")])
+        for function in (routine("books.z"), routine("int", "books.z")):
+            design.functions = [function]
+            self.refused(design, "functions.inspect_row", "view z")
+            self.blocked(EMPTY, design, "functions.inspect_row", "view z")
+        design.functions = [routine("other.z")]
+        for text in (export(design), review(design).steps[0].sql):
+            self.assertIn('type "other"."z"', text)
+        design.functions = [routine("integer")]
+        design.functions[0].definition = design.functions[0].definition.replace(
+            "SELECT 1", "SELECT count(*)::int FROM books.z"
+        )
+        self.assertFalse(review(design).blockers)
+
+    def test_trigger_when_holds_type_until_detached(self):
+        def trigger(target):
+            return DesignTrigger.model_validate(
+                dict(
+                    id="trigger_" + "1" * 32,
+                    definition="CREATE TRIGGER audit BEFORE UPDATE ON items FOR EACH ROW "
+                    f"WHEN (NEW.label::{target} IS NOT NULL) EXECUTE FUNCTION log_row()",
+                )
+            )
+
+        live = two_columns()
+        live.triggers = [trigger("books.d")]
+        live.types = [design_type(1, "CREATE DOMAIN d AS text")]
+        desired = live.model_copy(update={"types": []})
+        self.blocked(desired, live, "triggers.items.audit", "d")
+        desired.triggers = [trigger("other.d")]
+        plan = review(desired, live)
+        self.assertFalse(plan.blockers)
+        self.assertEqual(
+            [step.operation for step in plan.steps], ["drop", "drop", "create"]
+        )
+        self.assertIn('type "other"."d"', plan.steps[-1].sql)
+        self.assertIn('type "other"."d"', export(desired))
+        rebuilt = desired.model_copy(deep=True)
+        rebuilt.tables[0].columns.reverse()
+        plan = review(rebuilt, desired)
+        self.assertFalse(plan.blockers)
+        self.assertEqual(plan.steps[-1].operation, "restore_after_physical_reorder")
+        self.assertIn('type "other"."d"', plan.steps[-1].sql)

@@ -147,7 +147,9 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
     for routine in content.functions:
         statements.append(
             Statement(
-                routine.kind, f"functions.{routine.name}", statement(routine.definition)
+                routine.kind,
+                f"functions.{routine.name}",
+                dependencies.sql(routine.id, statement(routine.definition)),
             )
         )
     for view in views:
@@ -163,7 +165,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             Statement(
                 "trigger",
                 f"triggers.{trigger.relation_name}.{trigger.name}",
-                statement(trigger.definition),
+                dependencies.sql(trigger.id, statement(trigger.definition)),
             )
         )
     return checked_script(statements, operation="export")

@@ -6,18 +6,20 @@ import json
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
 
+from pglast import ast, parse_sql
 from pglast.parser import ParseError
 
 from schemii.common.backends.design import (
+    DesignFunction,
     DesignTable,
+    DesignTrigger,
     DesignValidationError,
     SchemiiDesignContent,
 )
 
+from .references import SourceReferences, ViewReads
 from .schema_source import (
     SchemaSourceError,
-    SourceReferences,
-    ViewReads,
     expression_column_names,
     physical_relations,
     validate_column_source,
@@ -82,6 +84,11 @@ class Dependencies:
         self.indexes.update(k.name for table in content.tables for k in table.keys)
         self.reads: dict[str, ViewReads] = {}
         self.objects: dict[str, ObjectDependencies] = {}
+        self.parameters: dict[str, tuple] = {}
+        self._declarations: dict[
+            tuple[type, str],
+            tuple[ast.CreateFunctionStmt | ast.CreateTrigStmt, SourceReferences],
+        ] = {}
         self._columns: dict[tuple[str, str | None, bool], SourceReferences] = {}
         self._table_owners: dict[str, list[ObjectDependencies]] = {}
         graph: dict[str, set[str]] = {}
@@ -119,7 +126,13 @@ class Dependencies:
                     if name in self.types or name in self.relations:
                         return
             if kind == "type" and (
-                (len(parts) == 1 and is_catalog_type(name))
+                (
+                    len(parts) == 1
+                    and (
+                        is_catalog_type(name)
+                        or name in {"trigger", "record", "void", "event_trigger"}
+                    )
+                )
                 or (len(parts) > 1 and parts[-2] == "pg_catalog")
             ):
                 return
@@ -194,8 +207,56 @@ class Dependencies:
                 owners.append(self.objects[index.id])
         return available
 
+    def _declaration(self, item: DesignFunction | DesignTrigger) -> ObjectDependencies:
+        """Read a routine signature or trigger condition once per plan. String
+        bodies and trigger arguments are data, never additional SQL to parse.
+        """
+        source = item.definition
+        if isinstance(item, DesignFunction):
+            path = f"functions.{item.name}"
+            expected: type[ast.CreateFunctionStmt | ast.CreateTrigStmt] = (
+                ast.CreateFunctionStmt
+            )
+        else:
+            path = f"triggers.{item.relation_name}.{item.name}"
+            expected = ast.CreateTrigStmt
+        key = (expected, source)
+        if key not in self._declarations:
+            try:
+                parsed = parse_sql(source)
+            except (ParseError, RecursionError):
+                parsed = ()
+            if len(parsed) != 1 or not isinstance(parsed[0].stmt, expected):
+                raise DesignValidationError(
+                    f"Cannot verify PostgreSQL dependencies for {path}. Expected one declaration.",
+                    details={"object": path},
+                )
+            statement = parsed[0].stmt
+            refs = SourceReferences()
+            refs(statement)
+            self._declarations[key] = statement, refs
+        statement, refs = self._declarations[key]
+        if isinstance(statement, ast.CreateFunctionStmt):
+            self.parameters[item.id] = statement.parameters or ()
+        return self.record(item.id, path, refs)
+
     def prepare_sql(self, previous: Dependencies | None = None) -> None:
         """Check phase boundaries and order only physical, non-deferred references."""
+        if previous:
+            self._declarations.update(previous._declarations)
+        for routine in self.content.functions:
+            uses = self._declaration(routine)
+            unavailable = (uses.types | uses.relations) & self.views
+            if unavailable:
+                raise DesignValidationError(
+                    f"Cannot schedule {uses.path}. It depends on view {min(unavailable)}, "
+                    "but routines are created before views and dropped after them.",
+                    details={"object": uses.path, "code": "unsupported_dependency"},
+                )
+        for trigger in self.content.triggers:
+            # Skip simple triggers without relying on stale derived fields.
+            if "when" in trigger.definition.casefold():
+                self._declaration(trigger)
         for item in self.content.types:
             uses = self.objects[item.id]
             composite = (uses.types | uses.relations) & self.relations

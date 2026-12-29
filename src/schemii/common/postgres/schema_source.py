@@ -11,6 +11,8 @@ from pglast.parser import ParseError
 from pglast.stream import RawStream
 from pglast.visitors import Visitor
 
+from .references import SourceReferences, ViewReads
+
 
 class SchemaSourceError(ValueError):
     """A catalog definition cannot be represented by the shared design model."""
@@ -59,134 +61,6 @@ class IndexSource:
     included_columns: tuple[str, ...]
     expression: str | None
     predicate: str | None
-
-
-def is_cte_reference(ancestors, node: ast.RangeVar) -> bool:
-    """Scope CTEs to their SELECT, including only earlier siblings in a nonrecursive WITH."""
-    if node.schemaname:
-        return False
-    enclosing = None
-    while ancestors:
-        parent = ancestors.node
-        if isinstance(parent, ast.CommonTableExpr):
-            enclosing = parent
-        elif isinstance(parent, ast.SelectStmt) and parent.withClause:
-            clause = parent.withClause
-            for cte in clause.ctes:
-                if not clause.recursive and cte is enclosing:
-                    break
-                if cte.ctename == node.relname:
-                    return True
-        ancestors = ancestors.parent
-    return False
-
-
-def _bound_name(kind: str, literal: str | None) -> tuple[str, ...] | None:
-    """Accept parsed names only. Numeric OIDs and computed names are not portable."""
-    if not literal or len(literal) > 512:
-        return None
-    try:
-        tokens = [t.name for t in scan(literal)]
-        if kind == "regtype":
-            while tokens[-2:] == ["ASCII_91", "ASCII_93"]:
-                del tokens[-2:]
-        # Forbid extra clauses, aliases, comments and casts inside the literal.
-        if len(tokens) not in (1, 3, 5) or any(t != "ASCII_46" for t in tokens[1::2]):
-            return None
-        if kind == "regtype":
-            column = parse_sql(f"CREATE TABLE t (c {literal})")[0].stmt.tableElts[0]
-            return tuple(part.sval for part in column.typeName.names)
-        relation = parse_sql(f"SELECT * FROM {literal}")[0].stmt.fromClause[0]
-        if isinstance(relation, ast.RangeVar):
-            parts = relation.catalogname, relation.schemaname, relation.relname
-            return tuple(part for part in parts if part is not None)
-    except (ParseError, RecursionError):
-        pass
-    return None
-
-
-class SourceReferences(Visitor):
-    def __init__(self) -> None:
-        self.types: set[tuple[str, ...]] = set()
-        self.relations: set[tuple[str, ...]] = set()
-        self.unsupported: set[str] = set()
-
-    def _binding(self, names, arg):
-        parts = tuple(part.sval for part in names or ())
-        if not parts or parts[:-1] not in ((), ("pg_catalog",)):
-            return
-        kind = parts[-1]
-        if kind not in {"regclass", "regtype"}:
-            return
-        if isinstance(arg, ast.A_Const) and arg.isnull:
-            return
-        value = arg.val if isinstance(arg, ast.A_Const) else None
-        name = _bound_name(kind, value.sval if isinstance(value, ast.String) else None)
-        if name is None:
-            self.unsupported.add(kind)
-        elif kind == "regclass":
-            self.relations.add(name)
-        else:
-            self.types.add(name)
-
-    def visit_TypeCast(self, ancestors, node):
-        self._binding(
-            node.typeName.names, None if node.typeName.arrayBounds else node.arg
-        )
-
-    def visit_FuncCall(self, ancestors, node):
-        if len(node.args or ()) == 1:
-            self._binding(node.funcname, node.args[0])
-
-    def visit_TypeName(self, ancestors, node):
-        if node.names:
-            self.types.add(tuple(part.sval for part in node.names))
-
-
-class ViewReads(SourceReferences):
-    """Find possible reads, including implicit join keys and whole rows."""
-
-    def __init__(self, namespace: str | None) -> None:
-        super().__init__()
-        self.namespace = namespace
-        self.sources: set[tuple[str, str]] = set()
-        self.columns: dict[str, set[str]] = {}
-        self.whole: set[str] = set()
-
-    def visit_RangeVar(self, ancestors, node):
-        if is_cte_reference(ancestors, node):
-            return
-        parts = (node.catalogname, node.schemaname, node.relname)
-        self.relations.add(tuple(part for part in parts if part is not None))
-        if node.schemaname in (None, self.namespace):
-            alias = node.alias.aliasname if node.alias else node.relname
-            self.sources.add((node.relname, alias))
-            if node.alias and node.alias.colnames:
-                self.whole.add(alias)
-
-    def visit_ColumnRef(self, ancestors, node):
-        *prefix, field = node.fields
-        owner = prefix[-1].sval if prefix else ""
-        if isinstance(field, ast.A_Star):
-            self.whole.add(owner)
-        else:
-            self.columns.setdefault(owner, set()).add(field.sval)
-
-    def visit_JoinExpr(self, ancestors, node):
-        if node.isNatural or node.alias:
-            self.whole.add("")
-        for field in node.usingClause or ():
-            self.columns.setdefault("", set()).add(field.sval)
-
-    def reads(self, alias: str, column: str, *, whole_rows: bool = True) -> bool:
-        # Unqualified reads may resolve to any matching source. A reference
-        # to the source alias itself can consume the whole composite row.
-        bare = self.columns.get("", set())
-        return (
-            (whole_rows and ("" in self.whole or alias in self.whole or alias in bare))
-            or column in bare
-            or column in self.columns.get(alias, set())
-        )
 
 
 def physical_relations(definition: str, namespace: str | None) -> ViewReads:

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from typing import AbstractSet, Mapping, Sequence
 
-from pglast import ast, parse_sql
 from pglast.enums import FunctionParameterMode
-from pglast.parser import ParseError
 from pglast.stream import RawStream
 
 from schemii.common.backends import TargetIdentity
@@ -51,7 +49,7 @@ from .tables import (
 
 
 def _routine_parameters_require_migration(
-    before: DesignFunction, after: DesignFunction
+    old_parameters: tuple, new_parameters: tuple
 ) -> bool:
     """Check declarations omitted from the routine's identity/return metadata.
 
@@ -61,20 +59,6 @@ def _routine_parameters_require_migration(
     with respect to this check.
     """
 
-    def parameters(routine: DesignFunction):
-        try:
-            parsed = parse_sql(routine.definition)
-        except (ParseError, RecursionError):
-            parsed = ()
-        if len(parsed) != 1 or not isinstance(parsed[0].stmt, ast.CreateFunctionStmt):
-            raise DesignValidationError(
-                f"Cannot migrate functions.{routine.name}. Expected one PostgreSQL routine definition.",
-                details={"object": f"functions.{routine.name}"},
-            )
-        return parsed[0].stmt.parameters or ()
-
-    old_parameters = parameters(before)
-    new_parameters = parameters(after)
     if len(old_parameters) != len(new_parameters):
         return True
     input_modes = {
@@ -183,7 +167,10 @@ def _plan_function_changes(plan: Draft) -> None:
                     )
                 )
                 continue
-            if _routine_parameters_require_migration(before, after):
+            if _routine_parameters_require_migration(
+                plan.live_dependencies.parameters[before.id],
+                plan.desired_dependencies.parameters[after.id],
+            ):
                 plan.blocking.append(
                     MigrationWarning(
                         code="routine_parameter_change_unsupported",
@@ -217,6 +204,7 @@ def _plan_function_changes(plan: Draft) -> None:
                     f"functions.{after.name}({after.identity_arguments})",
                     "replace" if before else "create",
                     replace_routine(source) if before else source,
+                    owner=after.id,
                 )
             )
 
@@ -311,6 +299,7 @@ def _plan_trigger_changes(plan: Draft) -> None:
                     f"triggers.{after.relation_name}.{after.name}",
                     "restore_after_physical_reorder" if rebuild else "create",
                     statement(after.definition),
+                    owner=after.id,
                 )
             )
 

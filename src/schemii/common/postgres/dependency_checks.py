@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-from pglast import parse_sql
-from pglast.parser import ParseError
-
 from schemii.common.backends.design import DesignTable, DesignValidationError
 
 from .dependencies import Dependencies
-from .schema_source import SourceReferences
 
 
 def _blocked(path: str, name: str) -> None:
@@ -53,22 +49,6 @@ def _check_columns(
                         _blocked(f"views.{view.name}", f"{name}.{column}")
 
 
-def _routine_types(facts: Dependencies, kept: set[str]) -> None:
-    for routine in facts.content.functions:
-        if routine.id not in kept:
-            continue
-        path = f"functions.{routine.name}"
-        try:
-            refs = SourceReferences()
-            refs(parse_sql(routine.definition))
-        except (ParseError, RecursionError) as error:
-            raise DesignValidationError(
-                f"Cannot verify type dependencies for {path}.",
-                details={"object": path},
-            ) from error
-        facts.record(routine.id, path, refs)
-
-
 def prepare_migration(
     live: Dependencies,
     desired: Dependencies,
@@ -93,7 +73,6 @@ def prepare_migration(
             for table in facts.content.tables:
                 if table.id not in facts.objects:
                     facts.table_sources(table)
-            _routine_types(facts, {routine.id for routine in after.functions})
     live.prepare_sql()
     desired.prepare_sql(live)
     _check_columns(live, desired, live_tables)
@@ -105,10 +84,13 @@ def prepare_migration(
         for key in (fk.source_table_id, fk.target_table_id):
             if key in removed_tables:
                 _blocked(f"relationships.{fk.name}", removed_tables[key])
+    early: set[str] = set()
     old_triggers = {trigger.id: trigger for trigger in before.triggers}
     for trigger in after.triggers:
         # A same-name table with a different ID still loses its old triggers.
         retained = old_triggers.get(trigger.id) == trigger
+        if not retained:
+            early.add(trigger.id)
         if trigger.relation_name in (
             removed_relations if retained else missing_relations
         ):
@@ -119,7 +101,7 @@ def prepare_migration(
 
     # Changed constraints and indexes detach before tables and types. Their
     # new expressions must still be checked against the final prerequisites.
-    early = {check.id for table in after.tables for check in table.checks}
+    early.update(check.id for table in after.tables for check in table.checks)
     early.update(index.id for table in after.tables for index in table.indexes)
     for facts in (live, desired):
         relations = removed_relations if facts is live else missing_relations
