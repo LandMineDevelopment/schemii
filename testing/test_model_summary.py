@@ -219,6 +219,34 @@ class ModelSummaryTest(unittest.TestCase):
                 detail = plan_query(catalog, definition, ExploreState(fields=[ORDER, line, TOTAL]))
                 self.assertCountEqual(self.rows(detail), [(1, 1, 5), (2, 2, 10), (2, 3, 10), (3, 4, 7)])
 
+    def test_matching_scopes_share_each_line_but_report_groups_are_independent(self):
+        self.db.execute("UPDATE lines SET quantity = 7 WHERE id = 3")
+        by_id = dict(table="line", column="id", value=2)
+        by_quantity = dict(QUANTITY, value=7)
+        matches = [
+            dict(
+                id=condition["column"],
+                kind="required",
+                rowBehavior="require_matching",
+                alternatives=[dict(id="yes", conditions=[condition])],
+            )
+            for condition in (by_id, by_quantity)
+        ]
+        for connected, prefilter in product((False, True), repeat=2):
+            with self.subTest(connected=connected, prefilter=prefilter):
+                base = [active("keep_unmatched")] if prefilter else []
+                catalog, definition = model(True, connected, [*base, *matches])
+                for fields, expected in (
+                    ([ORDER, TOTAL], []),
+                    ([dict(ORDER, aggregate="count_distinct")], [(0,)]),
+                ):
+                    plan = plan_query(catalog, definition, ExploreState(fields=fields))
+                    self.assertEqual(self.rows(plan), expected)
+                catalog, definition = model(True, connected, base)
+                groups = [dict(mode="exists", conditions=[c]) for c in (by_id, by_quantity)]
+                query = ExploreState(fields=[ORDER, TOTAL], reportFilters=groups)
+                self.assertEqual(self.rows(plan_query(catalog, definition, query)), [(2, 12)])
+
     def test_shared_line_alias_cannot_repeat_a_projected_summary_unnoticed(self):
         line = dict(table="line", column="id")
 

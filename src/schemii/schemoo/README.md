@@ -335,7 +335,9 @@ and exclude unmatched parents). A filter on the starting source always removes
 nonmatching starting rows. In summary queries, a prefilter on an unselected
 descendant does not turn a matching ancestor into returned detail. For example,
 requiring an order line while prefiltering tags still returns one summary per
-order. Selecting line IDs explicitly repeats the summary for each line. If
+order. Matching model scopes on the same line alias must hold for one line.
+Separate report existence groups may match different lines.
+Selecting line IDs explicitly repeats the summary for each line. If
 scopes must share an unselected alias that can repeat a summary, the planner
 identifies the path and stops.
 

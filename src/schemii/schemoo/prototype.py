@@ -340,6 +340,7 @@ class _PreviewPlan:
     parameter_values: dict
     source_filters: dict[str, list[dict]]
     scope_joins: set[str]
+    scope_outer: set[str]
     existence: list[tuple[str, list[dict]]]
     outer: set[str]
     aliases: dict[str, str]
@@ -351,7 +352,7 @@ class _ScopeParticipation:
     parameter_values: dict
     source_filters: dict[str, list[dict]]
     preserved_required_nodes: set[str]
-    existence: list[tuple[str, list[dict]]]
+    matching: list[dict]
 
 
 @dataclass
@@ -535,7 +536,7 @@ def _resolve_scope_participation(
     parameter_values: dict = {}
     source_filters = {node: [] for node in participating}
     preserved_required_nodes: set[str] = set()
-    existence = list(validated.existence)
+    matching: list[dict] = []
     for selected in validated.selected_scopes:
         if not selected.enabled:
             continue
@@ -588,7 +589,7 @@ def _resolve_scope_participation(
             "require_matching" if scope["kind"] == "required" else "keep_unmatched"
         )
         if row_behavior == "require_matching" and resolved:
-            existence.append(("required", resolved))
+            matching.extend(resolved)
         else:
             for item in resolved:
                 source_filters[item["table"]].append(item)
@@ -599,7 +600,7 @@ def _resolve_scope_participation(
         parameter_values=parameter_values,
         source_filters=source_filters,
         preserved_required_nodes=preserved_required_nodes,
-        existence=existence,
+        matching=matching,
     )
 
 
@@ -639,10 +640,7 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
     )):
         # Retain paths only to prefiltered sources used by a matching rule.
         # An unselected ancestor shared by two paths can still use EXISTS.
-        matching = _path_nodes(model, parents, root, {
-            item["table"] for mode, items in scope_participation.existence if mode == "required"
-            for item in items
-        })
+        matching = _path_nodes(model, parents, root, {item["table"] for item in scope_participation.matching})
         shared = scope_participation.preserved_required_nodes & matching
         retained = _path_nodes(model, parents, root, shared) - selected
         for node in scope_joins - retained:
@@ -650,6 +648,18 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
                 predicate(item, None, [], model.dialect)  # Validate without adding unused binds.
         scope_joins = retained
     outer = selected | scope_joins
+    # One witness per hidden branch keeps matching model conditions on
+    # the same row without cross-joining unrelated branches. Explicit
+    # report EXISTS groups remain independent, even on the same alias.
+    visible = outer if validated.scope_outer_nodes is None else outer.intersection(validated.scope_outer_nodes)
+    branches: dict[str, list[dict]] = {}
+    for item in scope_participation.matching:
+        node = item["table"]
+        while node not in visible and (parent := parents[node]) and parent[0] not in visible:
+            node = parent[0]
+        branches.setdefault(node, []).append(item)
+    existence = list(validated.existence)
+    existence.extend(("required", conditions) for conditions in branches.values())
     aliases = {node: f"t{index}" for index, node in enumerate(node for node in parents if node in outer)}
     for node in outer:
         if node in model.derived and model.derived[node]["kind"] == "row":
@@ -663,7 +673,8 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
         parameter_values=scope_participation.parameter_values,
         source_filters=scope_participation.source_filters,
         scope_joins=scope_joins,
-        existence=scope_participation.existence,
+        scope_outer=visible,
+        existence=existence,
         outer=outer,
         aliases=aliases,
     )
@@ -879,13 +890,8 @@ class _PreviewCompiler:
                 # Mandatory scope constrains the actual returned detail, not merely
                 # some other matching child of the root. Reuse every shared outer alias,
                 # and introduce only scope-only branches inside EXISTS.
-                scope_outer = (
-                    self.plan.outer
-                    if self.validated.scope_outer_nodes is None
-                    else self.plan.outer & set(self.validated.scope_outer_nodes)
-                )
-                names.update({node: self.plan.aliases[node] for node in nodes & scope_outer})
-                nodes = nodes - scope_outer
+                names.update({node: self.plan.aliases[node] for node in nodes & self.plan.scope_outer})
+                nodes = nodes - self.plan.scope_outer
                 if not nodes:
                     where.extend(self.compile_predicate(item, names) for item in items)
                     continue
