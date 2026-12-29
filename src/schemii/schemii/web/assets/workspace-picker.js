@@ -460,8 +460,8 @@ export function createWorkspacePicker({
     openDialog(dialog);
     refreshSources();
     renderWorkspaces();
-    if (create) byId("new-workspace-title").focus();
-    else if (state.workspaces.length && matchMedia("(min-width: 781px) and (pointer: fine)").matches) filter.focus();
+    if (!create && !search.hidden && matchMedia("(min-width: 781px) and (pointer: fine)").matches) filter.focus();
+    else byId("new-workspace-title").focus();
   }
 
   dialog.addEventListener("close", () => {

@@ -108,6 +108,7 @@ for (const source of ["local", "server"]) {
 
 test("New workspace immediately offers each authorized source and keeps local creation usable through discovery failures", t => {
   const { get, controller, state, inspected } = picker(t, {});
+  assert.equal(document.activeElement, get("new-workspace-title"));
   const file = { id: "file_one", mode: "read_only", generation: "9", backend: "sample", database: "notes",
     name: "Mercury", revision: 2, namespace: "library", available: true, canInspect: true };
   state.connections.push(file, { ...file, id: "file_two", canInspect: false, available: false });

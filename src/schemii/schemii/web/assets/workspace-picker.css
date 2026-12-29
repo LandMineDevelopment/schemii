@@ -157,7 +157,6 @@
   .workspace-library, #workspace-form { padding: 16px; }
   #workspaces-list { min-height: 0; max-height: min(265px, 32dvh); }
   #workspace-form { border: 0; border-bottom: 1px solid var(--line); overflow: visible; }
-  #workspace-sources { max-height: min(320px, 38dvh); }
 }
 @media (max-width: 600px) {
   #workspaces-dialog { --compact-size: 40px; --control-size: 42px; }
