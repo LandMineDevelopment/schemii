@@ -136,6 +136,11 @@ class SourceReferences(Visitor):
     def visit_TypeCast(self, ancestors, node):
         self._coerce(node.typeName, node.arg)
 
+    def visit_CreateTrigStmt(self, ancestors, node):
+        # EXECUTE FUNCTION stores its target as names, without a FuncCall.
+        if len(node.funcname) == 1:
+            self.bare_calls.add(node.funcname[0].sval)
+
     def visit_FuncCall(self, ancestors, node):
         if len(node.funcname) == 1:
             self.bare_calls.add(node.funcname[0].sval)

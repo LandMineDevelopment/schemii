@@ -323,6 +323,10 @@ def exercise(db, request, connections, actor, profile, timings):
             CREATE FUNCTION ddl_refusal.pg_backend_pid() RETURNS int
                 LANGUAGE sql AS $$SELECT -1$$;
             CREATE VIEW ddl_refusal.pid AS SELECT pg_catalog.pg_backend_pid() AS system_pid;
+            CREATE FUNCTION ddl_refusal.suppress_redundant_updates_trigger() RETURNS trigger
+                LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$;
+            CREATE TRIGGER skip_same BEFORE UPDATE ON ddl_refusal.roles
+                FOR EACH ROW EXECUTE FUNCTION pg_catalog.suppress_redundant_updates_trigger();
         """)
         with review("ddl_refusal") as (dialect, _, collision):
             snapshot = dialect.dump_schema(collision)
@@ -331,6 +335,7 @@ def exercise(db, request, connections, actor, profile, timings):
             reasons = {i["objectName"]: i["reason"] for i in error.exception.details["issues"]}
             assert "pg_catalog.regrole" in reasons["tables.roles.columns.who"]
             assert "pg_catalog.pg_backend_pid" in reasons["views.pid"]
+            assert "pg_catalog.suppress_redundant_updates_trigger" in reasons["triggers.roles.skip_same"]
             assert dialect.dump_schema(collision) == snapshot
 
     def desired_from(baseline, destination):
