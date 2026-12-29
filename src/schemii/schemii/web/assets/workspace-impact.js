@@ -1,7 +1,40 @@
 import { element, errorPanel, replace } from "#common/dom.js";
 import { createIconButton } from "#common/ui.js";
+import { relationshipDraftFromExisting } from "./design-constraints.js";
 import { deleteDesignObject } from "./design-objects.js";
-import { allViews } from "./catalog.js";
+import { selectedCatalogTable, selectedCatalogView } from "./workspace-state.js";
+
+// Impact labels belong to the revision that was checked. Only stable IDs can
+// identify a dependent after a rename or a replacement with the same name.
+function resolveImpactTarget({ design, catalog }, { kind, objectId, tableId }) {
+  const content = design?.content;
+  if (!content || !objectId) return null;
+  const matches = item => item.id === objectId;
+  if (kind === "view") {
+    const view = selectedCatalogView(catalog, objectId);
+    return view && content.views.some(matches) ? { view } : null;
+  }
+  if (kind === "routine" || kind === "type") {
+    const object = (kind === "routine" ? content.functions : content.types)?.find(matches);
+    return object ? { object } : null;
+  }
+  const table = content.tables.find(item => item.id === tableId);
+  if (tableId && (!table || !selectedCatalogTable(catalog, table.id))) return null;
+  if (kind === "trigger") {
+    const trigger = content.triggers?.find(matches);
+    if (!trigger) return null;
+    const owner = table ?? content.views.find(view => view.name === trigger.relationName);
+    return owner?.name === trigger.relationName ? { table, trigger } : null;
+  }
+  if (!table) return null;
+  if (kind === "relationship") {
+    const relationshipDraft = relationshipDraftFromExisting(content, objectId);
+    return relationshipDraft.sourceTableId === table.id ? { table, relationshipDraft } : null;
+  }
+  if (kind === "table") return matches(table) ? { table } : null;
+  const members = { column: table.columns, key: table.keys, check: table.checks, index: table.indexes };
+  return members[kind]?.some(matches) ? { table } : null;
+}
 
 export function renderDependencyTreeBranch(node) {
   const childrenNodes = node.children || [];
@@ -77,25 +110,47 @@ export function createDesignImpactController({
   const bindings = new AbortController();
   const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: bindings.signal });
 
-  function navigateToImpactNode(node) {
+  function navigationError(message) {
+    const status = elements.dependencyImpactStatus;
+    replace(status, element("div", { className: "error-panel", attrs: { role: "alert" } }, [
+      element("strong", { text: "Couldn’t open this dependency" }),
+      element("p", { text: message }),
+    ]));
+    status.scrollIntoView({ block: "nearest" });
+  }
+
+  function navigateToImpactNode(node, workspaceId) {
+    if (state.catalogLoading || state.designSubmitting || state.historySubmitting || local.dependencyImpactLoading) {
+      return navigationError("Wait for the design to finish updating, then try again.");
+    }
+    let target;
+    try {
+      if (state.activeWorkspace?.id === workspaceId) target = resolveImpactTarget(state, node);
+    } catch (error) {
+      return navigationError(`${error.message} Close this dialog and check dependencies again.`);
+    }
+    if (!target) {
+      return navigationError(`The ${node.kind} “${node.name}” was removed or moved. Close this dialog and check dependencies again.`);
+    }
+    const { table, view, relationshipDraft } = target;
+    if (table && tableEditor.hasDraft && state.selectedTableId !== table.id) {
+      return navigationError("Save or discard your table edits before switching tables.");
+    }
     elements.dependencyImpactDialog.close();
-    if (["table", "column", "key", "check", "index", "relationship", "trigger"].includes(node.kind) && node.tableName) {
+    if (table) {
       setLayer("tables", { historyMode: "push" });
-      canvas.select(node.tableName, { notify: true });
-      if (node.kind === "trigger") designEditors.openDesignTriggerEditor(node.objectId, node.tableName);
-      else editConstraint(node);
-      return;
-    }
-    if (node.kind === "view") {
-      const view = allViews(state.catalog).find(item => item.designId === node.objectId);
-      if (view) {
-        setLayer("views", { historyMode: null });
-        selectView(view);
+      canvas.select(table.id, { notify: true, focus: true });
+      if (["key", "check", "index", "relationship"].includes(node.kind)) {
+        editConstraint({ kind: node.kind, tableId: table.id, objectId: node.objectId, relationshipDraft });
       }
-      return;
     }
-    if (node.kind === "routine") designEditors.openDesignRoutineEditor(node.objectId);
-    if (node.kind === "type") designEditors.openDesignTypeEditor(node.objectId);
+    if (view) {
+      setLayer("views", { historyMode: null });
+      selectView(view);
+    }
+    if (node.kind === "trigger") designEditors.openDesignTriggerEditor(target.trigger.id, target.trigger.relationName);
+    if (node.kind === "routine") designEditors.openDesignRoutineEditor(target.object.id);
+    if (node.kind === "type") designEditors.openDesignTypeEditor(target.object.id);
   }
 
   function deletionLabel(node) {
@@ -131,6 +186,7 @@ export function createDesignImpactController({
   }
 
   function designDependencyTreeNode(node) {
+    const workspaceId = state.activeWorkspace.id;
     return {
       id: node.objectId,
       kind: node.kind,
@@ -138,7 +194,7 @@ export function createDesignImpactController({
       context: node.context,
       consequence: node.consequence,
       children: node.children.map(designDependencyTreeNode),
-      onSelect: () => navigateToImpactNode(node),
+      onSelect: () => navigateToImpactNode(node, workspaceId),
       onDelete: () => requestDesignObjectDeletion(node.objectId, { dependencyLeaf: node }),
       onBlockedDelete: () => replace(
         elements.dependencyImpactStatus,
@@ -279,6 +335,7 @@ export function createDesignImpactController({
   }
 
   listen(elements.dependencyImpactDialog, "close", () => {
+    if (elements.dependencyImpactDialog.open) return;
     local.dependencyImpactRootId = null;
     local.pendingDesignDeletion = null;
     local.dependencyHistoryGroupId = null;

@@ -3,6 +3,10 @@ import {
   relationshipWithoutTargetKey, validatedName, validateExpression,
 } from "./design.js";
 
+function constraintName(existing, value, kind) {
+  return existing && existing.name === value ? existing.name : validatedName(value, `${kind} name`);
+}
+
 export function suggestDesignKeyName(content, { tableId, kind, columnIds, keyId = null }) {
   const table = content.tables.find(item => item.id === tableId);
   if (!table) return "";
@@ -28,7 +32,7 @@ export function saveDesignKey(content, values, randomUUID = () => crypto.randomU
   const existing = values.keyId ? table.keys.find(key => key.id === values.keyId) : null;
   if (values.keyId && !existing) throw new Error("The selected key is no longer in this design.");
   if (!["primary", "unique"].includes(values.kind)) throw new Error("Choose a primary or unique key.");
-  const name = validatedName(values.name, "key name");
+  const name = constraintName(existing, values.name, "key");
   const columnIds = Array.isArray(values.columnIds) ? [...values.columnIds] : [];
   const ownedColumnIds = new Set(table.columns.map(column => column.id));
   if (!columnIds.length || columnIds.some(columnId => !ownedColumnIds.has(columnId))) {
@@ -110,7 +114,7 @@ export function saveDesignCheck(content, values, randomUUID = () => crypto.rando
   if (!table) throw new Error("The selected table is no longer in this design.");
   const existing = values.checkId ? table.checks.find(check => check.id === values.checkId) : null;
   if (values.checkId && !existing) throw new Error("The selected check is no longer in this design.");
-  const name = validatedName(values.name, "check name");
+  const name = constraintName(existing, values.name, "check");
   const expression = String(values.expression || "").trim();
   if (!expression) throw new Error("Enter the condition this check must enforce.");
   if (/^CHECK\s*\(/i.test(expression)) throw new Error("Enter only the condition; Schemii adds CHECK (…) during export.");
@@ -165,14 +169,25 @@ export function suggestDesignIndexName(content, {
   return base;
 }
 
+// Textareas normalize line endings. Keep the original SQL and the server's
+// ordered dependencies until the user actually changes that field.
+export function indexExpressionDraft(value, columns, original, dependencies) {
+  if (original != null && (value === original || value === original.replace(/\r\n?/g, "\n"))) {
+    return { text: original, columnIds: [...(dependencies ?? expressionColumnIds(original, columns))] };
+  }
+  const text = optionalExpression(value);
+  return { text, columnIds: expressionColumnIds(text || "", columns) };
+}
+
 export function saveDesignIndex(content, values, randomUUID = () => crypto.randomUUID()) {
   const table = content.tables.find(item => item.id === values.tableId);
   if (!table) throw new Error("The selected table is no longer in this design.");
   const existing = values.indexId ? table.indexes.find(index => index.id === values.indexId) : null;
   if (values.indexId && !existing) throw new Error("The selected index is no longer in this design.");
-  const name = validatedName(values.name, "index name");
-  const method = validatedName(values.method || "btree", "index method");
-  const columnIds = Array.isArray(values.columnIds) ? [...values.columnIds] : [];
+  const name = constraintName(existing, values.name, "index");
+  const method = existing && existing.method === values.method
+    ? existing.method : validatedName(values.method || "btree", "index method");
+  const columnIds = [...(values.columnIds ?? existing?.columnIds ?? [])];
   const includeColumnIds = Array.isArray(values.includeColumnIds)
     ? [...values.includeColumnIds]
     : [...(existing?.includeColumnIds || [])];
@@ -186,24 +201,29 @@ export function saveDesignIndex(content, values, randomUUID = () => crypto.rando
     || includeColumnIds.some(columnId => columnIds.includes(columnId))) {
     throw new Error("Included index columns must be unique columns from this table and cannot be key columns.");
   }
-  const expression = optionalExpression(values.expression);
-  const predicate = optionalExpression(values.predicate);
+  const { text: expression, columnIds: expressionSourceColumnIds } = indexExpressionDraft(
+    values.expression, table.columns, existing?.expression, existing?.expressionSourceColumnIds,
+  );
+  const { text: predicate, columnIds: predicateColumnIds } = indexExpressionDraft(
+    values.predicate, table.columns, existing?.predicate, existing?.predicateColumnIds,
+  );
   if (!columnIds.length && !expression) throw new Error("Select a column or enter an index expression.");
-  if (expression) validateExpression(expression, `expression for index “${name}”`);
-  if (predicate) validateExpression(predicate, `predicate for index “${name}”`);
+  if (expression && expression !== existing?.expression) validateExpression(expression, `expression for index “${name}”`);
+  if (predicate && predicate !== existing?.predicate) validateExpression(predicate, `predicate for index “${name}”`);
   if (table.indexes.some(index => index.id !== values.indexId && index.name === name)) {
     throw new Error("An index with this name already exists on the table.");
   }
-  const duplicateShape = table.indexes.some(index => (
-    index.id !== values.indexId
-    && index.method === method
+  const sameDefinition = index => (
+    index.method === method
     && index.unique === Boolean(values.unique)
     && index.columnIds.join("\u0000") === columnIds.join("\u0000")
     && (index.includeColumnIds || []).join("\u0000") === includeColumnIds.join("\u0000")
     && (index.expression || "") === (expression || "")
     && (index.predicate || "") === (predicate || "")
-  ));
-  if (duplicateShape) throw new Error("This table already has the same index definition.");
+  );
+  if ((!existing || !sameDefinition(existing)) && table.indexes.some(sameDefinition)) {
+    throw new Error("This table already has the same index definition.");
+  }
   const index = {
     id: existing?.id || id("index", randomUUID),
     name,
@@ -211,9 +231,9 @@ export function saveDesignIndex(content, values, randomUUID = () => crypto.rando
     columnIds,
     includeColumnIds,
     expression,
-    expressionSourceColumnIds: expressionColumnIds(expression || "", table.columns),
+    expressionSourceColumnIds,
     predicate,
-    predicateColumnIds: expressionColumnIds(predicate || "", table.columns),
+    predicateColumnIds,
     unique: Boolean(values.unique),
   };
   const revised = structuredClone(content);
@@ -250,8 +270,9 @@ export function deleteDesignIndex(content, tableId, indexId) {
   return { content: revised, index };
 }
 
-function designRelationshipFromValues(content, values, relationshipId, randomUUID) {
-  const relationshipName = validatedName(values.name, "relationship name");
+function designRelationshipFromValues(content, values, existing, randomUUID) {
+  const relationshipId = existing?.id;
+  const relationshipName = constraintName(existing, values.name, "relationship");
   const source = content.tables.find(table => table.id === values.sourceTableId);
   const target = content.tables.find(table => table.id === values.targetTableId);
   if (!source || !target) throw new Error("Choose source and target tables from this design.");
@@ -288,10 +309,9 @@ export function createDesignRelationship(content, values, randomUUID = () => cry
 }
 
 export function updateDesignRelationship(content, relationshipId, values, randomUUID = () => crypto.randomUUID()) {
-  if (!content.relationships.some(relationship => relationship.id === relationshipId)) {
-    throw new Error("The selected relationship is no longer in this design.");
-  }
-  return designRelationshipFromValues(content, values, relationshipId, randomUUID);
+  const existing = content.relationships.find(item => item.id === relationshipId);
+  if (!existing) throw new Error("The selected relationship is no longer in this design.");
+  return designRelationshipFromValues(content, values, existing, randomUUID);
 }
 
 export function relationshipDraftFromExisting(content, relationshipId) {
@@ -305,6 +325,13 @@ export function relationshipDraftFromExisting(content, relationshipId) {
     key.columnIds.join("\u0000") === relationship.targetColumnIds.join("\u0000")
   ));
   if (!targetKey) throw new Error("The relationship target no longer matches a primary or unique key.");
+  const sourceIds = new Set(source.columns.map(column => column.id));
+  const targetIds = new Set(target.columns.map(column => column.id));
+  if (relationship.sourceColumnIds.length !== targetKey.columnIds.length
+      || relationship.sourceColumnIds.some(id => !sourceIds.has(id))
+      || targetKey.columnIds.some(id => !targetIds.has(id))) {
+    throw new Error("A mapped relationship column is no longer in this design.");
+  }
   return {
     sourceTableId: source.id,
     sourceColumnId: null,
