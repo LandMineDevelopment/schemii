@@ -6,7 +6,7 @@ import { createWorkspaceState, createWorkspaceStateCommitter } from "../src/sche
 
 const [a, b] = ["a", "b"].map(letter => ({ id: "ws_" + letter.repeat(32) }));
 const url = ({ id }) => "https://workspace.invalid/?workspace=" + id;
-const snapshot = revision => ({ design: { revision }, layout: {}, history: {} });
+const snapshot = (revision, workspaceId = a.id) => ({ design: { revision, workspaceId }, layout: {}, history: {} });
 
 function workspace(t) {
   const page = new AbortController();
@@ -35,7 +35,7 @@ function workspace(t) {
     browser, signal: page.signal, state,
     api: {
       session: noop, readiness: noop,
-      getDesignSnapshot(id) { calls.push(id); return snapshot(calls.length); },
+      getDesignSnapshot(id) { calls.push(id); return snapshot(calls.length, id); },
     },
     commitWorkspaceState: createWorkspaceStateCommitter({ state, projectDesign: () => ({ tables: [] }) }),
     display: { setLayerState: layer, activateLayer: layer, renderStatus: noop, updateHeader: noop, selectTable: noop },
@@ -65,7 +65,7 @@ test("a newer layer wins during startup and an older workspace cannot overwrite 
   await settle();
   assert.equal(state.activeWorkspace, b);
   await session.openWorkspace(a);
-  slow.resolve(snapshot(2));
+  slow.resolve(snapshot(2, b.id));
   assert.equal(await opening, false);
   assert.equal(state.activeWorkspace, a);
   assert.equal(state.design.revision, 3);
@@ -103,10 +103,21 @@ test("an unavailable target and its retry stay on the traversed URL", async t =>
   assert.equal(state.activeWorkspace, b);
   assert.equal(state.catalogError.message, "offline");
   assert.deepEqual(moves, []);
-  hooks.api.getDesignSnapshot = id => { assert.equal(id, b.id); return snapshot(2); };
+  hooks.api.getDesignSnapshot = id => { assert.equal(id, b.id); return snapshot(2, id); };
   await session.refreshCatalog();
   assert.equal(state.catalogError, null);
   assert.equal(hooks.browser.location.href, url(b));
+});
+
+test("reload cannot replace an edited workspace with a different workspace's snapshot", async t => {
+  const { session, hooks, state } = workspace(t);
+  await session.bootstrap();
+  hooks.tableEditor.hasDraft = true;
+  hooks.api.getDesignSnapshot = () => snapshot(2, b.id);
+  await session.refreshCatalog();
+  assert.match(state.catalogError.message, /another workspace/);
+  assert.equal(state.design.revision, 1);
+  assert.equal(hooks.tableEditor.hasDraft, true);
 });
 
 test("assistant links are consumed once and teardown retires pending reads and history listeners", async t => {

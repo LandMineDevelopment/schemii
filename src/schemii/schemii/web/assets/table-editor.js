@@ -14,11 +14,8 @@ import {
 } from "/assets/common/postgres-types.js";
 
 export function createTableEditor({
-  elements, signal,
-  getContext,
-  setSubmitting,
-  onDraftChange,
-  onSettled,
+  elements, signal, getContext,
+  setSubmitting, onDraftChange, onSettled,
   saveTable,
   onSaved,
   conflictPanel,
@@ -540,6 +537,8 @@ export function createTableEditor({
     elements.inspectorTableName.focus();
   }
 
+  function releaseDraft() { dirty = false; }
+
   async function save(afterSave) {
     const { design, editable, designSubmitting } = getContext();
     if (!editable || !design || !dirty || designSubmitting || elements.saveInspectorTableButton.disabled) return;
@@ -561,7 +560,7 @@ export function createTableEditor({
     try {
       // Keep the draft through the layout wait, write and snapshot read.
       // Release it only when the confirmed row is about to be mounted.
-      const saved = await saveTable(table, () => { dirty = false; });
+      const saved = await saveTable(table, releaseDraft);
       if (saved) afterSave?.(table, saved);
       else if (editingId === tableId) syncRevision();
       return saved;
@@ -626,6 +625,7 @@ export function createTableEditor({
 
   return {
     get hasDraft() { return dirty; },
+    releaseDraft,
     save,
     appendColumn: appendDesignColumn,
     clearColumns: clearDesignColumns,

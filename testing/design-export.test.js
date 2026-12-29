@@ -68,6 +68,7 @@ async function editor(t, width) {
       writes.push(body);
       if (server.refuse || body.expectedDesignRevision !== server.saved.revision) return conflict();
       const saved = design(server.saved.revision + 1, body.content.tables[0].name);
+      saved.content.tables[0].columns = server.saved.content.tables[0].columns;
       server.saved = server.competing ? design(saved.revision + 1, "competing") : saved;
       return route.fulfill({ json: saved });
     }
@@ -172,6 +173,7 @@ test("invalid edits, conflicting saves and failed reloads keep the draft without
   await expect(name).toHaveValue("invoices");
   server.offline = false;
   await status.getByText("Reload design").click();
+  await page.locator("#confirm-action").click();
   await expect(status).toContainText("Saved in design revision 8");
   await name.fill("receipts");
   server.competing = true;
@@ -179,14 +181,50 @@ test("invalid edits, conflicting saves and failed reloads keep the draft without
   await expect(status).toContainText("Revision 9 was saved, but the design changed");
   await expect(name).toHaveValue("receipts");
   await capture("conflict");
+  server.saved.content.tables[0].columns.push({
+    id: "column_" + "3".repeat(32), name: "amount", dataType: "integer", nullable: true,
+  });
   await status.getByText("Reload design").click();
-  await expect(page.locator("#download-catalog-label")).toHaveText("JSON · saved revision 10 only");
+  const dialog = page.locator("#confirm-dialog");
+  await expect(dialog).toContainText("revision 10");
+  await capture("draft-reload");
+  await dialog.press("Escape");
   await expect(name).toHaveValue("receipts");
+  await expect(page.locator("#download-catalog-label")).toHaveText("JSON · saved revision 8 only");
   assert.deepEqual(writes.map(body => body.expectedDesignRevision), [7, 7, 8]);
   assert.deepEqual([exports, downloads], [[], []]);
+  await status.getByText("Reload design").click();
+  await dialog.getByRole("button", { name: "Discard draft and reload" }).click();
+  await expect(name).toHaveValue("competing");
+  await expect(page.locator("#inspector-design-columns .design-column-row")).toHaveCount(3);
+  await name.fill("receipts");
   server.competing = false;
-  await download("Save then export JSON", design(11, "receipts"), "schemii_json");
+  const recovered = design(11, "receipts");
+  recovered.content.tables[0].columns = server.saved.content.tables[0].columns;
+  await download("Save then export JSON", recovered, "schemii_json");
   assert.equal(writes[3].expectedDesignRevision, 10);
+  assert.equal(writes[3].content.tables[0].columns[2].name, "amount");
+});
+
+test("a concurrent table deletion requires explicit draft discard on reload", async t => {
+  const { page, name, status, choose, server, exports, writes, downloads, capture } = await editor(t, 390);
+  await name.fill("receipts");
+  server.saved = design(8, "orders");
+  server.saved.content.tables = [];
+  await choose("Save then export JSON");
+  const reload = status.getByText("Reload design");
+  await reload.click();
+  const dialog = page.locator("#confirm-dialog");
+  await expect(dialog).toContainText("revision 8");
+  await capture("draft-deleted");
+  await dialog.locator("footer [data-confirm-cancel]").click();
+  await expect(name).toHaveValue("receipts");
+  await expect(page.locator("#download-catalog-label")).toHaveText("JSON · saved revision 7 only");
+  await reload.click();
+  await page.locator("#confirm-action").click();
+  await expect(page.locator("#inspector-table-form")).toBeHidden();
+  assert.deepEqual(writes.map(body => body.expectedDesignRevision), [7]);
+  assert.deepEqual([exports, downloads], [[], []]);
 });
 
 test("failed layout flush blocks the write and leaves the editor ready for recovery", async t => {
