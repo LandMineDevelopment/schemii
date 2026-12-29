@@ -63,7 +63,7 @@ CREATE UNIQUE INDEX unique_id ON ddl_refusal.unsafe(id) NULLS NOT DISTINCT;
 SET LOCAL search_path TO public;
 CREATE DOMAIN ddl_source.token AS text DEFAULT public.marker();
 SET LOCAL search_path TO ddl_source, pg_temp;
-CREATE TABLE pg_class(relname name);
+CREATE TABLE pg_class(relname text);
 CREATE VIEW local_names AS SELECT relname FROM ddl_source.pg_class;
 CREATE TYPE "z  Case" AS ENUM ('draft', 'ready');
 CREATE DOMAIN a_phase AS "z  Case";
@@ -294,6 +294,8 @@ def exercise(db, request, connections, actor, profile, timings):
         original = decoys()
         with review("ddl_source") as (dialect, session, source):
             template, warnings, complete = catalog_design(source)
+            for warning in warnings:
+                print(warning.code, warning.object_path, file=sys.stderr, flush=True)
             assert complete and not warnings
             assert len(template.triggers) == 2
             negative_cases(dialect, session, source, template)
