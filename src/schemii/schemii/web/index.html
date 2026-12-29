@@ -823,9 +823,9 @@ CASE WHEN quantity &gt; 0 THEN subtotal / quantity END</code></pre></section>
 
     <dialog class="ui-dialog migration-dialog" id="migration-dialog" aria-labelledby="migration-title">
       <div class="ui-dialog__shell">
-        <header class="ui-dialog__head"><div><small>Server-authoritative PostgreSQL change</small><h2 id="migration-title">Review migration</h2><p id="migration-copy">Compare the saved design with its PostgreSQL baseline and current target before authorizing any SQL.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close migration review"></button></header>
+        <header class="ui-dialog__head"><div><small>PostgreSQL</small><h2 id="migration-title">Review migration</h2><p id="migration-copy">Compare the saved design and baseline with the live schema.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close migration review"></button></header>
         <div class="migration-review-body" id="migration-review-body" aria-live="polite"></div>
-        <div class="form-status migration-status" id="migration-status" aria-live="polite"></div>
+        <div class="form-status migration-status" id="migration-status" aria-live="polite" tabindex="-1"></div>
         <footer class="ui-dialog__actions"><button class="ui-button compact" type="button" data-close-dialog>Close</button><button class="ui-button compact" id="refresh-migration-button" type="button">Refresh review</button><button class="ui-button compact" id="resolve-migration-button" type="button" hidden>Resolve conflicts</button><button class="ui-button compact primary" id="apply-migration-button" type="button" disabled>Apply migration</button></footer>
         <div class="migration-rebuild-help-layer" id="migration-rebuild-help" hidden>
           <article class="migration-rebuild-help-card" data-rebuild-help-kind="populated" role="dialog" aria-modal="true" aria-labelledby="migration-populated-rebuild-help-title">

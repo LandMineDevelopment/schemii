@@ -1,8 +1,11 @@
 import { element, errorPanel, replace } from "#common/dom.js";
 import {
   badge, migrationConfirmation, migrationDestination, migrationReceipt, renderExecution,
-  renderOverview, reviewSection, sentence, updateOverview,
+  renderExternalChanges, renderMessages, renderNoSteps, renderOverview, reviewSection, sentence, updateOverview,
 } from "./migration-status.js";
+import {
+  assertAdoptionCurrent, renderAdoption, renderConfirmations, reviewAdoption, saveAdoption,
+} from "./migration-adoption.js";
 import { createIconButton } from "#common/ui.js";
 
 const RUNNING_EXECUTION_STATUSES = new Set(["reserved", "applying"]);
@@ -174,32 +177,8 @@ function displayValue(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function renderMessages(title, messages, tone = "") {
-  if (!messages?.length) return null;
-  const items = messages.map(message => {
-    const item = element("article", { className: "migration-message" });
-    item.append(
-      element("strong", { text: message.message }),
-      element("code", { text: message.objectPath || "schema" }),
-    );
-    return item;
-  });
-  return reviewSection(title, String(messages.length), items, tone);
-}
-
 function renderSteps(plan) {
-  if (!plan.steps.length) {
-    const copy = plan.complete
-      ? plan.columnOrderRebuilds?.length
-        ? "No physical reorder is selected. The saved app order remains available without changing PostgreSQL."
-        : "The saved design already matches the current PostgreSQL target."
-      : plan.conflicts.length
-        ? "Resolve every conflict above before the server can derive executable PostgreSQL changes."
-        : "Address the blocking differences above before the server can derive executable PostgreSQL changes.";
-    return reviewSection("Planned changes", "0", [
-      element("p", { className: "migration-section-copy", text: copy }),
-    ]);
-  }
+  if (!plan.steps.length) return renderNoSteps(plan);
   // Clone the repeated structure. All plan text, including the complete
   // ordered SQL, is installed as text before the review becomes actionable.
   const template = element("details", {}, [
@@ -231,19 +210,6 @@ function renderSteps(plan) {
     return details;
   });
   return reviewSection("Ordered PostgreSQL changes", String(steps.length), steps, "migration-sql");
-}
-
-function renderExternalChanges(plan) {
-  if (!plan.externalChanges.length) return null;
-  const changes = plan.externalChanges.map(change => {
-    const item = element("article", { className: "migration-external-change" });
-    item.append(
-      element("span", {}, [badge(sentence(change.operation), "external"), element("code", { text: change.objectPath })]),
-      element("p", { text: change.summary }),
-    );
-    return item;
-  });
-  return reviewSection("External changes preserved", String(changes.length), changes, "external");
 }
 
 function renderColumnOrderRebuilds(plan, state, refresh) {
@@ -406,6 +372,8 @@ export function createMigrationReviewController({
     plan: null,
     execution: null,
     receipt: null,
+    adoptionResult: null,
+    reloadDesign: false,
     error: null,
     loading: false,
     needsExecutionLookup: true,
@@ -419,7 +387,7 @@ export function createMigrationReviewController({
     conversionSources: null,
     version: 0,
     controller: null,
-    pollTimer: null,
+    timer: null,
     handledExecutionId: null,
     minimumExecutionRevision: null,
     rebuildHelp: elements.rebuildHelp,
@@ -462,6 +430,7 @@ export function createMigrationReviewController({
     closeRebuildHelp();
   });
   elements.dialog.addEventListener("cancel", event => {
+    if (state.submitting && state.plan?.adoption) event.preventDefault();
     if (state.rebuildHelp.hidden) return;
     event.preventDefault();
     closeRebuildHelp({ restoreFocus: false });
@@ -476,8 +445,8 @@ export function createMigrationReviewController({
     state.version += 1;
     state.controller?.abort();
     state.controller = null;
-    clearTimeout(state.pollTimer);
-    state.pollTimer = null;
+    clearTimeout(state.timer);
+    state.timer = null;
   }
 
   function current(version, workspaceId) {
@@ -499,6 +468,9 @@ export function createMigrationReviewController({
     const action = executionRecovery(state.execution);
     const busy = state.loading || state.submitting;
     const locked = busy || Boolean(action);
+    for (const close of elements.dialog.querySelectorAll("[data-close-dialog]")) {
+      close.disabled = state.submitting && Boolean(plan?.adoption);
+    }
     elements.refresh.disabled = locked;
     elements.refresh.hidden = Boolean(state.error);
     elements.body.inert = !state.rebuildHelp.hidden;
@@ -520,45 +492,13 @@ export function createMigrationReviewController({
           : state.execution.commitOutcome === "committed" ? "Syncing workspace…" : "Applying…";
       return;
     }
+    if (plan?.adoption) {
+      elements.apply.disabled = locked || !state.confirmExternalChanges;
+      elements.apply.textContent = state.submitting ? "Adopting…" : "Adopt live changes";
+      return;
+    }
     elements.apply.disabled = !canApply();
     elements.apply.textContent = "Apply migration";
-  }
-
-  function renderConfirmations(plan) {
-    const rows = [];
-    if (plan.destructive) {
-      const input = element("input", { type: "checkbox" });
-      input.checked = state.allowDestructive;
-      input.disabled = state.loading || state.submitting;
-      input.addEventListener("change", () => {
-        state.allowDestructive = input.checked;
-        state.confirmExternalChanges = false;
-        void refresh();
-      });
-      rows.push(element("label", { className: "migration-confirmation danger" }, [
-        input,
-        element("span", {}, [
-          element("strong", { text: "Include destructive changes" }),
-          element("small", { text: "Review operations that may permanently remove stored data or database objects." }),
-        ]),
-      ]));
-    }
-    if (plan.requiresExternalChangeAcknowledgement) {
-      const input = element("input", { type: "checkbox" });
-      input.checked = state.confirmExternalChanges;
-      input.addEventListener("change", () => {
-        state.confirmExternalChanges = input.checked;
-        updateActions();
-      });
-      rows.push(element("label", { className: "migration-confirmation" }, [
-        input,
-        element("span", {}, [
-          element("strong", { text: "Acknowledge compatible external changes" }),
-          element("small", { text: "These PostgreSQL changes do not collide with the design and will be preserved." }),
-        ]),
-      ]));
-    }
-    return rows.length ? reviewSection("Required confirmations", null, rows, "confirmations") : null;
   }
 
   let renderedPlan = null;
@@ -566,7 +506,9 @@ export function createMigrationReviewController({
 
   function render() {
     const plan = state.plan;
-    setStatus(state.error ? errorPanel(state.error, { retryLabel: "Try again", onRetry: refresh }) : null);
+    const retryLabel = state.reloadDesign ? "Reload design and review" : "Try again";
+    setStatus(state.error ? errorPanel(state.error, { retryLabel, onRetry: refresh }) : null);
+    if (state.adoptionResult) elements.status.prepend(element("p", { text: state.adoptionResult }));
     // Polling and pending refreshes change status, not the immutable review.
     // Keep its disclosures and scroll position until a new plan arrives.
     if (!plan || renderedPlan !== plan) {
@@ -586,9 +528,9 @@ export function createMigrationReviewController({
           renderExternalChanges(plan),
           renderConflicts(plan, state, updateActions),
           renderColumnOrderRebuilds(plan, state, refresh),
-          renderSteps(plan),
-          renderMessages("Review notes", plan.warnings),
-          renderConfirmations(plan),
+          plan.adoption ? renderAdoption(plan.adoption) : renderSteps(plan),
+          renderMessages("Review notes", plan.warnings?.filter(note => plan.steps.length || note.code !== "compatible_external_changes")),
+          renderConfirmations(plan, state, refresh, updateActions),
         ]) {
           if (section) content.append(section);
         }
@@ -602,6 +544,8 @@ export function createMigrationReviewController({
     if (executionSection) elements.body.prepend(executionSection);
     if (state.loading && plan) setStatus(element("span", { text: "Refreshing review…" }));
     updateActions();
+    if (state.error && state.reloadDesign) elements.status.querySelector("button").focus();
+    else if (elements.dialog.open && !state.loading && document.activeElement === document.body) elements.refresh.focus();
   }
 
   async function acceptExecution(version, workspaceId, execution) {
@@ -644,8 +588,8 @@ export function createMigrationReviewController({
   }
 
   function schedulePoll(version, workspaceId, executionId) {
-    clearTimeout(state.pollTimer);
-    state.pollTimer = setTimeout(() => readExecution(version, workspaceId, executionId), 700);
+    clearTimeout(state.timer);
+    state.timer = setTimeout(() => readExecution(version, workspaceId, executionId), 700);
   }
 
   async function readExecution(version, workspaceId, executionId) {
@@ -669,6 +613,7 @@ export function createMigrationReviewController({
 
   function handleReviewError(error) {
     state.error = error;
+    if (!state.plan && error?.code === "design_changed") state.reloadDesign = true;
     if (error?.code === "migration_execution_active") state.needsExecutionLookup = true;
     if (error?.code !== "column_conversion_changed" && error?.code !== "migration_execution_active") return;
 
@@ -691,6 +636,7 @@ export function createMigrationReviewController({
     invalidate();
     const version = state.version;
     state.error = null;
+    if (state.plan) state.adoptionResult = null;
     // Retry is a read, even if a preceding reconciliation failed. Only an
     // explicit recovery action may submit the newly observed revision.
     if (state.execution && state.handledExecutionId !== state.execution.id) {
@@ -703,6 +649,14 @@ export function createMigrationReviewController({
     state.resolutions.clear();
     render();
     try {
+      if (state.reloadDesign) {
+        await reloadWorkspace();
+        if (!current(version, workspaceId)) return;
+        // The workspace session reports snapshot failures through its state.
+        const { catalogError } = context();
+        if (catalogError) throw catalogError;
+        state.reloadDesign = false;
+      }
       if (state.needsExecutionLookup) {
         const executions = await api.listMigrationExecutions(workspaceId, {
           limit: 25,
@@ -732,7 +686,13 @@ export function createMigrationReviewController({
           : [...state.rebuildTableIds],
       }, { signal: beginRequest() });
       if (!current(version, workspaceId)) return;
-      state.plan = { ...plan, destination: migrationDestination(value) };
+      const adoption = reviewAdoption(plan, context());
+      state.plan = { ...plan, adoption, destination: migrationDestination(value) };
+      if (adoption) {
+        state.timer = setTimeout(() => {
+          if (current(version, workspaceId)) adoptionError(new Error("This review expired. Review the latest live changes."));
+        }, Date.parse(plan.expiresAt) - Date.now());
+      }
       state.columnTypeConversions = retainedConversionChoices(plan.columnTypeConversions, state.columnTypeConversions);
       state.conversionDrafts = retainedConversionDrafts(
         state.conversionSources, plan.columnTypeConversions, state.conversionDrafts,
@@ -761,7 +721,8 @@ export function createMigrationReviewController({
     const value = context();
     if (!value) return false;
     clearAppliedMigrationReview(state);
-    state.receipt = null;
+    state.receipt = state.adoptionResult = null;
+    state.reloadDesign = false;
     state.execution = null;
     state.needsExecutionLookup = true;
     state.submitting = false;
@@ -771,6 +732,42 @@ export function createMigrationReviewController({
     if (!elements.dialog.open) elements.dialog.showModal();
     await refresh();
     return true;
+  }
+
+  function adoptionError(error) {
+    closeRebuildHelp({ restoreFocus: false });
+    clearAppliedMigrationReview(state);
+    state.submitting = false;
+    state.reloadDesign = true;
+    handleReviewError(error);
+    render();
+  }
+
+  async function adopt() {
+    const plan = state.plan;
+    if (!plan?.adoption || !state.confirmExternalChanges || state.loading || state.submitting
+        || executionRecovery(state.execution) || !elements.dialog.open) return;
+    invalidate();
+    const version = state.version;
+    try {
+      assertAdoptionCurrent(plan, context());
+      state.submitting = true;
+      setStatus(element("span", { text: "Saving live changes in Schemii…" }));
+      elements.status.focus();
+      updateActions();
+      const result = await saveAdoption(api, plan, beginRequest());
+      if (!current(version, plan.workspaceId)) return;
+      clearAppliedMigrationReview(state);
+      state.adoptionResult = result;
+      state.submitting = false;
+      state.reloadDesign = true;
+      await refresh();
+    } catch (error) {
+      if (current(version, plan.workspaceId)) adoptionError(error);
+    } finally {
+      // Browser history can switch workspaces even while the dialog is modal.
+      if (version === state.version && context()?.workspace.id !== plan.workspaceId) elements.dialog.close();
+    }
   }
 
   async function resolve() {
@@ -897,6 +894,7 @@ export function createMigrationReviewController({
   elements.resolve.addEventListener("click", resolve);
   elements.apply.addEventListener("click", () => {
     if (migrationExecutionNeedsReconciliation(state.execution)) void reconcile();
+    else if (state.plan?.adoption) void adopt();
     else requestApply();
   });
 

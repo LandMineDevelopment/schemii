@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { designToCatalog } from "../src/schemii/schemii/web/assets/design-projection.js";
 import { createDesignTable } from "../src/schemii/schemii/web/assets/design.js";
 import { migrationCanApply } from "../src/schemii/schemii/web/assets/migration-review.js";
+import { reviewAdoption } from "../src/schemii/schemii/web/assets/migration-adoption.js";
 import {
   comparisonStatus, migrationConfirmation, migrationDestination, migrationReceipt,
 } from "../src/schemii/schemii/web/assets/migration-status.js";
@@ -74,4 +75,28 @@ test("only the matching committed receipt keeps a read-only change and destinati
   });
   assert.equal(migrationReceipt(plan, { ...execution, commitOutcome: "rolled_back" }), null);
   assert.equal(migrationReceipt({ ...plan, id: "other" }, execution), null);
+});
+
+test("only a fresh, compatible review of this destination can offer workspace adoption", () => {
+  const target = { connectionId: "books", database: "library", namespace: "inventory" };
+  const context = { workspace: { ...target, id: "catalog", revision: 1 }, design: { revision: 3 } };
+  const adoption = { ...target, designChanges: [], baselineChanges: [{ objectPath: "item.price", before: null, after: 0 }] };
+  const plan = { id: "review", workspaceId: "catalog", workspaceRevision: 1, designRevision: 3, adoption,
+    complete: true, applyCapable: false, status: "reviewable", driftStatus: "compatible", reviewDigest: "reviewed",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(), steps: [], conflicts: [], blockingDifferences: [] };
+  assert.equal(reviewAdoption(plan, context), adoption);
+  assert.equal(migrationCanApply({ plan, confirmExternalChanges: true }), false);
+  assert.equal(comparisonStatus(plan, true)[0], "Saving");
+  for (const patch of [
+    { status: "blocked" }, { status: "claimed" }, { complete: false }, { steps: [{}] }, { conflicts: [{}] },
+    { blockingDifferences: [{}] }, { driftStatus: "conflicting" }, { reviewDigest: "" }, { adoption: undefined },
+    { adoption: null }, { adoption: { ...adoption, baselineChanges: [] } }, { driftStatus: "none" },
+    { adoption: { ...adoption, baselineChanges: [{ objectPath: "item.price", after: 0 }] } },
+  ]) assert.equal(reviewAdoption({ ...plan, ...patch }, context), null);
+  for (const patch of [{ expiresAt: "invalid" }, { expiresAt: new Date(0).toISOString() },
+    { designRevision: 4 }, { designFingerprint: "changed" }, { workspaceRevision: 2 }, { workspaceId: "other" },
+    ...Object.keys(target).map(key => ({ adoption: { ...adoption, [key]: "other" } })),
+  ]) assert.throws(() => reviewAdoption({ ...plan, ...patch }, context), /expired|changed/);
+  // A legacy review can report compatible drift without a save contract.
+  assert.equal(comparisonStatus({ ...plan, adoption: null })[0], "Live changes");
 });

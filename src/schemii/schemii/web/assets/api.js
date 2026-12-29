@@ -216,6 +216,7 @@ export const api = Object.freeze({
   createMigrationPlan: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/workspaces/${encodeURIComponent(id)}/migration-plans`, { ...options, method: "POST", body }),
   getMigrationPlan: (id, options) => requestJson(`${API_ROOT}/schemii/migration-plans/${encodeURIComponent(id)}`, options),
   resolveMigrationDrift: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/migration-plans/${encodeURIComponent(id)}/drift-resolutions`, { ...options, method: "POST", body }),
+  adoptMigrationChanges: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/migration-plans/${encodeURIComponent(id)}/adoptions`, { ...options, method: "POST", body }),
   createMigrationExecution: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/migration-plans/${encodeURIComponent(id)}/executions`, { ...options, method: "POST", body }),
   getMigrationExecution: (id, options) => requestJson(`${API_ROOT}/schemii/migration-executions/${encodeURIComponent(id)}`, options),
   reconcileMigrationExecution: (id, body, options = {}) => requestJson(`${API_ROOT}/schemii/migration-executions/${encodeURIComponent(id)}/reconciliation`, { ...options, method: "POST", body }),

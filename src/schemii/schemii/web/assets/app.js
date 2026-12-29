@@ -128,7 +128,9 @@ const migrationReview = createMigrationReviewController({
     resolve: byId("resolve-migration-button"),
     apply: byId("apply-migration-button"),
   },
-  getContext: () => ({ workspace: state.activeWorkspace, design: state.design, connections: state.connections }),
+  getContext: () => ({
+    workspace: state.activeWorkspace, design: state.design, connections: state.connections, catalogError: state.catalogError,
+  }),
   reloadWorkspace: loadActiveDesign,
   confirm: askConfirmation,
   notify: showToast,
