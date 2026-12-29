@@ -1,7 +1,8 @@
 import { timeAnalysisErrors } from './time-analysis.js';
 import { availableFields } from './report-state.js';
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
-import { aggregateChoices, isNumericColumn } from '#model/model-columns.js';
+import { aggregateChoices, isNumericColumn, resolveField } from '#model/model-columns.js';
+import { comparisonError } from './kpi-comparison.js';
 
 export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
 export { fieldKey };
@@ -115,6 +116,15 @@ export function tileErrors(tile, model, catalog) {
   }
   if (tile.kind === 'detail' && !tile.detailFields?.length) errors.push('Choose at least one detail column.');
   if (tile.kind === 'kpi' && !isKpiMeasure(tile)) errors.push(kpiGuidance);
+  if (tile.comparison) {
+    const issue = comparisonError(tile.comparison);
+    if (issue) errors.push(issue);
+    const field = measure || tile.measures?.[0];
+    if (['min', 'max'].includes(field?.aggregate)
+        && !isNumericColumn(measure?.input || resolveField(model.definition, catalog, field).column)) {
+      errors.push('Choose a numeric measure or turn off the KPI comparison.');
+    }
+  }
   if (!['detail', 'kpi'].includes(tile.kind) && !count) errors.push('Choose at least one measure.');
   if (chart && !tile.dimensions.length) errors.push(measure && !measure.dimensions?.length
     ? 'This measure has no compatible dimensions. Choose a KPI or an aggregation report.'

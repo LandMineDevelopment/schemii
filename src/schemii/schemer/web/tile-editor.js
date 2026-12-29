@@ -10,6 +10,7 @@ import { renderTimeAnalysis } from './time-analysis-editor.js';
 import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, dimensionLimit, isKpiMeasure, savedMeasure } from './dashboard-state.js';
 import { measurePicker } from './tile-measures.js';
 import { fieldProblems } from './repair-state.js';
+import { comparisonEditor } from './kpi-comparison.js';
 
 function icon(name, label, onClick, disabled = false) {
   const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = onClick; button.disabled = disabled; return button;
@@ -34,15 +35,24 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   }
   renderType();
   async function changeType(value) {
-    if (value === 'detail' && current.measure) {
+    const removeMeasure = value === 'detail' && current.measure;
+    const removeComparison = value !== 'kpi' && current.comparison;
+    if (removeMeasure || removeComparison) {
+      // A modal's close event runs after focus returns. Finish restoring the
+      // picker before a quick save can lock the previous set of controls.
+      save.disabled = true;
       const accepted = await confirmAction({
-        title: 'Switch to a detail report?', message: 'This removes the saved measure and grouping from this tile.',
-        details: 'The saved measure stays in the model. Drill columns become detail columns.',
-        confirmLabel: 'Switch to detail', busyLabel: 'Switching…', destructive: false, onConfirm() {},
+        title: removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
+        message: removeMeasure ? 'This removes the saved measure and grouping from this tile.' : 'Only KPIs can show a comparison.',
+        details: [removeMeasure && 'The saved measure stays in the model. Drill columns become detail columns.',
+          removeComparison && 'Switching views removes the ' + current.comparison.kind + ' and its favorable direction.'].filter(Boolean).join(' '),
+        confirmLabel: removeMeasure ? 'Switch to detail' : 'Switch view', busyLabel: 'Switching…', destructive: false, onConfirm() {},
       });
+      save.disabled = false;
       if (!dialog.open) return;
       if (!accepted) { renderType(); focusPicker(type); return; }
-      current.measure = null;
+      if (removeMeasure) current.measure = null;
+      if (removeComparison) current.comparison = null;
       focusPicker(type);
     }
     current.kind = value;
@@ -177,6 +187,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
         if (picker) body.append(picker);
         if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, allowed, limit));
         if (!current.measure) body.append(fieldList('Measures', 'measures', true));
+        if (current.kind === 'kpi') body.append(comparisonEditor(current, refreshValidation));
         if (!stale) body.append(element('p', { className: 'hint', text: current.detailFields.length
           ? `Tile and drill-through use ${count} of 64 distinct source fields.`
           : 'No drill. Add optional drill-through columns to show contributing records.' }));

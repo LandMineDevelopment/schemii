@@ -101,6 +101,19 @@ await offlineReport(response, async page => {
     });
   }, tiles.find(tile => tile.id === 'total'));
   assert.deepEqual(states, [null, '20', null]);
+  const comparisonStates = await page.evaluate(async tile => {
+    const { renderVisualization } = await import('/schemer-assets/visualizations.js');
+    const host = document.createElement('div');
+    tile.comparison = { kind: 'baseline', value: '-10', favorable: 'lower' };
+    const result = { columns: [{ name: 'Value' }], rows: [[-12]], plan: { scalar: true }, complete: true };
+    return [{ loading: true }, {}, { stale: true }, { failure: {} }, { hasMore: true }, { visualTruncated: true },
+      { complete: false }, { rows: [[]] }, { rows: [[null]] }, { rows: [[true]] },
+      { plan: { scalar: true, measure: { id: 'old' } } }].map(state => {
+      renderVisualization(host, tile, { ...result, ...state });
+      return host.querySelector('.kpi-difference')?.textContent ?? null;
+    });
+  }, tiles.find(tile => tile.id === 'total'));
+  assert.deepEqual(comparisonStates, [null, 'Difference -2 (-20%)', ...Array(9).fill(null)]);
   await expect(card('status').locator('.bar-measure-caption')).toHaveText(count);
   await expect(card('monthly').locator('.chart-legend')).toContainText(count + ' · Current');
   const firstGroup = card('grouped').locator('.bar-group').first();
@@ -214,7 +227,8 @@ await offlineReport(response, async page => {
   for (const [id, rows, , completion] of cases) {
     const measure = id === 'legacy' ? { table: 'summary', column: 'amount', aggregate: 'none' }
       : { ...field('spend'), aggregate: 'sum' };
-    tiles.push({ id, title: id, kind: 'kpi', dimensions: [], measures: [measure], detailFields: [] });
+    const comparison = { kind: 'target', value: id === 'zero' ? '0' : '80', favorable: 'lower' };
+    tiles.push({ id, title: id, kind: 'kpi', dimensions: [], measures: [measure], detailFields: [], comparison });
     if (id !== 'unknown') plans[id] = { scalar: true };
     data[id] = [['SUM(Orders.spend)'], rows, completion];
   }
@@ -225,8 +239,15 @@ await offlineReport(response, async page => {
     else {
       await expect(card(id).locator('.empty-state')).toHaveText(expected);
       await expect(card(id).locator('.kpi-value')).toHaveCount(0);
+      await expect(card(id).locator('.kpi-comparison')).toHaveCount(0);
     }
   }
+  await expect(card('spend').locator('.kpi-difference')).toHaveText('Difference +20 (+25%)');
+  await expect(card('spend').locator('.kpi-outcome')).toHaveText('Unfavorable · Lower is better');
+  await expect(card('zero').locator('.kpi-difference')).toHaveText('Difference 0 · No percentage at zero');
+  await expect(card('zero').locator('.kpi-outcome')).toHaveText('At target · Lower is better');
+  await expect(card('missing').locator('.kpi-comparison')).toContainText('Variance unavailable');
+  await expect(card('missing').locator('[data-outcome]')).toHaveCount(0);
   if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/kpis.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await open('groups');
@@ -248,12 +269,17 @@ await offlineReport(response, async page => {
     data[kind] = scalar ? [['output_1'], [[20.5]]] : [['output_1', 'output_2'], [['paid', 12.5], [null, 8]]];
   }
   Object.assign(permissions, { edit: true, export: true, drill: true });
+  const baseline = { kind: 'baseline', value: '20', favorable: 'higher' };
   plans.kpi.measure = { ...measure, outputIndex: 0 };
   data.kpi[1][0][0] = '00123';
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
   await expect(card('kpi').locator('.kpi-value span')).toHaveText(label);
   await expect(card('kpi').locator('.kpi-value strong')).toHaveText('00123');
+  tiles[0].comparison = baseline;
+  data.kpi[1][0][0] = 20.5;
+  await page.reload();
+  await expect(card('kpi').locator('.kpi-difference')).toHaveText('Difference +0.5 (+2.5%)');
   await open('aggregate');
   const download = page.waitForEvent('download');
   await button('Cached CSV').click();
@@ -262,12 +288,17 @@ await offlineReport(response, async page => {
 
   permissions.edit = false;
   delete plans.kpi.measure;
+  delete tiles[0].comparison;
   data.kpi[1][0][0] = '1e4';
   for (const tile of tiles) { delete tile.measure; tile.detailFields = []; }
   const sourceReads = [];
   page.on('request', request => { if (request.url().includes('/api/v1/schemoo/') || request.url().endsWith('/plan')) sourceReads.push(request.url()); });
   await page.reload();
   await expect(card('kpi').locator('strong')).toHaveText('1e4');
+  tiles[0].comparison = baseline;
+  data.kpi[1][0][0] = 20.5;
+  await page.reload();
+  await expect(card('kpi').locator('.kpi-difference')).toHaveText('Difference +0.5 (+2.5%)');
   await expect(card('bar').locator('.bar-measure-caption')).toHaveText(label);
   await expect(card('line').locator('.chart-legend')).toHaveText(label);
   await expect(card('donut').locator('.donut-entry')).toHaveCount(2);
@@ -296,6 +327,10 @@ await offlineReport(response, async page => {
   await close();
   await open('kpi');
   await expect(viewer.locator('.kpi-value span')).toHaveText(label);
+  await expect(viewer.locator('.kpi-reference')).toHaveText('Baseline 20');
+  await expect(viewer.locator('.kpi-difference')).toHaveText('Difference +0.5 (+2.5%)');
+  await expect(viewer.locator('.kpi-outcome')).toHaveText('Favorable · Higher is better');
+  assert.ok(await viewer.locator('.kpi-summary').evaluate(el => el.scrollWidth <= el.clientWidth));
   await expect(viewer.locator('[aria-label*="SQL"]')).toHaveCount(0);
   await expect(button('Cached CSV')).toHaveCount(0);
   if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/viewer-phone.png' });
@@ -432,6 +467,7 @@ await offlineReport(response, async page => {
   Object.assign(permissions, { edit: false, drill: true, export: false });
   delete tile.measure;
   Object.assign(tile, { kind: 'kpi', dimensions: [], detailFields: [] });
+  tile.comparison = { kind: 'target', value: '0.8', favorable: 'higher' };
   data.weighted = [['output'], [[1]]];
   plans.weighted = { scalar: true, outputLabels: ['Share'], drillAvailable: true, drillComponents: [
     { componentIndex: 0, label: 'Orders', role: 'Numerator and denominator', grain: 'total' },
@@ -439,6 +475,7 @@ await offlineReport(response, async page => {
   staleDrill = true;
   await page.reload();
   await open('weighted');
+  await expect(viewer.locator('.kpi-difference')).toHaveText('Difference +0.2 (+25%)');
   await viewer.locator('.kpi-value').press('Enter');
   await expect(options.first()).toHaveAccessibleName('Orders All filtered rows Numerator and denominator');
   await options.first().press('Enter');

@@ -134,6 +134,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
         if (report.dashboard !== origin) throw new Error('The dashboard changed. Review the tile before deleting it.');
         const patch = { tiles: origin.tiles.filter(t => t.id !== tile.id) };
         if (tile.measure) patch.removedMeasureTileIds = [tile.id];
+        if (tile.comparison) patch.removedComparisonTileIds = [tile.id];
         if (await update(patch) === report.dashboard) renderTiles();
       },
     });

@@ -27,7 +27,8 @@ const original = { id: 'a', name: 'Quarterly orders', revision: 7, modelId: 'm',
   tiles: [{ id: 'report', title: 'By status', kind: 'bar', dimensions: [field('region', 'stores')], measures: [],
     measure: pin, detailFields: [field('salesperson')], selections: { discontinued: old },
     reportFilters: [{ mode: 'rows', conditions: [{ ...field('state'), operator: 'eq', value: 'open' }] }] },
-  kpi, { ...kpi, id: 'inline', title: 'Orders processed' },
+  { ...kpi, comparison: { kind: 'target', favorable: 'higher', value: '13.50' } },
+  { ...kpi, id: 'inline', title: 'Orders processed' },
   { id: 'legacy', title: 'Old orders', kind: 'kpi', dimensions: [], detailFields: [], reportFilters: [],
     measures: [{ ...field('retired_column'), aggregate: 'sum' }] }] };
 
@@ -59,7 +60,7 @@ test('review, cancel and atomically replace fields, pins and filter overrides', 
       const body = route.request().postDataJSON();
       puts.push(body);
       if (rejection) return route.fulfill({ status: rejection, json: { error: { message: 'Check the updated filters.' } } });
-      const { removedMeasureTileIds, expectedRevision, ...saved } = body;
+      const { removedMeasureTileIds, removedComparisonTileIds, expectedRevision, ...saved } = body;
       dashboard = { ...dashboard, ...saved, revision: expectedRevision + 1 };
       return ok(dashboard);
     }
@@ -162,6 +163,7 @@ test('review, cancel and atomically replace fields, pins and filter overrides', 
     assert.deepEqual(saved.selections, { all: { alternativeId: 'active', values: { floor: '6' } },
       extra: { alternativeId: 'active', active: true, values: { floor: '11' } } });
     assert.deepEqual(saved.removedMeasureTileIds, ['k']);
+    assert.deepEqual(saved.removedComparisonTileIds, ['k']);
     const [report, inline, legacy] = saved.tiles;
     assert.deepEqual(saved.tiles.map(tile => tile.id), ['report', 'inline', 'legacy']);
     assert.equal(legacy.measures[0].column, 'amount');

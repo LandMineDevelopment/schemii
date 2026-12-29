@@ -132,7 +132,10 @@ export function repairPatch(draft) {
   const patch = { optionalFilters: draft.optionalFilters, selections: draft.selections, tiles: [] };
   for (const { tile, removed, original } of draft.rows) {
     if (!removed) patch.tiles.push(tile);
-    else if (original.measure) (patch.removedMeasureTileIds ||= []).push(tile.id);
+    else {
+      if (original.measure) (patch.removedMeasureTileIds ||= []).push(original.id);
+      if (original.comparison) (patch.removedComparisonTileIds ||= []).push(original.id);
+    }
   }
   return patch;
 }
