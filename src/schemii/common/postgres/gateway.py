@@ -49,6 +49,7 @@ from .models import (
     build_postgres_catalog,
 )
 from .queries import (
+    CATALOG_NAMESPACE_QUERY,
     COLUMNS_QUERY,
     CONNECTION_TEST_QUERY,
     CONSTRAINTS_QUERY,
@@ -56,7 +57,6 @@ from .queries import (
     INDEXES_QUERY,
     METADATA_QUERY,
     NAMESPACES_QUERY,
-    NAMESPACE_EXISTS_QUERY,
     READABLE_COLUMNS_QUERY,
     TABLES_QUERY,
     TRIGGERS_QUERY,
@@ -76,6 +76,20 @@ _REVIEW_TABLE_BATCH_SIZE = 64
 def quote_identifier(identifier: str) -> str:
     """Quote one PostgreSQL name part, preserving embedded dots and quotes."""
     return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
+
+
+def ddl_search_path(namespace: str) -> str:
+    # Keep pg_catalog implicitly first, but put temp relations behind the target.
+    return f"{quote_identifier(namespace)}, pg_temp"
+
+
+def literal_namespace(namespace: str) -> bool:
+    return (
+        isinstance(namespace, str)
+        and namespace not in {"", "$user", "pg_temp"}
+        and "\x00" not in namespace
+        and len(namespace.encode()) <= 63
+    )
 
 
 class ColumnConversionBatch(AbstractContextManager):
@@ -578,11 +592,7 @@ class PsycopgPostgresGateway:
         )
 
     @classmethod
-    def _set_console_namespace(
-        cls,
-        database_connection: Any,
-        namespace: str,
-    ) -> None:
+    def _set_console_namespace(cls, database_connection: Any, namespace: str) -> None:
         cls._execute_statement(
             database_connection,
             f"SET LOCAL search_path TO {quote_identifier(namespace)}, pg_catalog",
@@ -601,8 +611,8 @@ class PsycopgPostgresGateway:
         namespace_row = self._one(
             self._execute_rows(
                 database_connection,
-                NAMESPACE_EXISTS_QUERY,
-                (namespace,),
+                CATALOG_NAMESPACE_QUERY,
+                (ddl_search_path(namespace), namespace),
             )
         )
         if namespace_row.get("namespace_exists") is not True:
@@ -655,6 +665,7 @@ class PsycopgPostgresGateway:
         return self._build_catalog(
             namespace=namespace,
             metadata=metadata,
+            catalog_overlaps=tuple(namespace_row["catalog_overlaps"]),
             type_rows=groups[0],
             table_rows=groups[1],
             column_rows=groups[2],
@@ -734,12 +745,7 @@ class PsycopgPostgresGateway:
 
     @staticmethod
     def _validated_namespace(namespace: str) -> str:
-        if (
-            not isinstance(namespace, str)
-            or not namespace
-            or "\x00" in namespace
-            or len(namespace.encode("utf-8")) > 63
-        ):
+        if not literal_namespace(namespace):
             raise InvalidNamespaceError()
         return namespace
 
@@ -867,6 +873,7 @@ class PsycopgPostgresGateway:
         *,
         namespace: str,
         metadata: Mapping[str, Any],
+        catalog_overlaps: tuple[str, ...],
         type_rows: list[dict[str, Any]],
         table_rows: list[dict[str, Any]],
         column_rows: list[dict[str, Any]],
@@ -1026,7 +1033,6 @@ class PsycopgPostgresGateway:
             | set(not_null_constraints)
             | set(exclusion_constraints)
             | set(indexes)
-            | set(triggers)
             | {relationship.source_table for relationship in relationships}
         )
         if not referenced_tables.issubset(table_names):
@@ -1039,12 +1045,7 @@ class PsycopgPostgresGateway:
                 kind=self._table_kind(row["relation_kind"]),
                 is_partition=row["is_partition"],
                 partition_key=row.get("partition_key"),
-                columns=tuple(
-                    relation_columns.pop(
-                        (row["relation_kind"], row["table_name"]),
-                        (),
-                    )
-                ),
+                columns=tuple(relation_columns.pop((row["relation_kind"], row["table_name"]), ())),
                 primary_key=primary_keys.get(row["table_name"]),
                 unique_constraints=tuple(unique_constraints.get(row["table_name"], ())),
                 checks=tuple(checks.get(row["table_name"], ())),
@@ -1055,7 +1056,7 @@ class PsycopgPostgresGateway:
                     exclusion_constraints.get(row["table_name"], ())
                 ),
                 indexes=tuple(indexes.get(row["table_name"], ())),
-                triggers=tuple(triggers.get(row["table_name"], ())),
+                triggers=tuple(triggers.pop(row["table_name"], ())),
             )
             for row in sorted(table_rows, key=lambda item: (item["table_name"], item["relation_kind"]))
         )
@@ -1073,6 +1074,7 @@ class PsycopgPostgresGateway:
                         namespace=namespace,
                         name=row["view_name"],
                         columns=columns,
+                        triggers=tuple(triggers.pop(row["view_name"], ())),
                         query_definition=row["query_definition"],
                     )
                 )
@@ -1088,7 +1090,7 @@ class PsycopgPostgresGateway:
                 )
             else:
                 raise CatalogValidationError()
-        if relation_columns:
+        if relation_columns or triggers:
             raise CatalogValidationError()
 
         functions = tuple(
@@ -1118,14 +1120,10 @@ class PsycopgPostgresGateway:
             server_version=metadata["server_version"],
             server_version_num=metadata["server_version_num"],
             server_timezone=metadata["server_timezone"],
+            catalog_overlaps=catalog_overlaps,
             types=types,
             tables=tables,
-            relationships=tuple(
-                sorted(
-                    relationships,
-                    key=lambda item: (item.source_table, item.name),
-                )
-            ),
+            relationships=tuple(sorted(relationships, key=lambda r: (r.source_table, r.name))),
             functions=functions,
             views=tuple(views),
             materialized_views=tuple(materialized_views),

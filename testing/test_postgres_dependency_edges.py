@@ -81,11 +81,11 @@ class PostgreSQLDependencyEdges(TestCase):
         for _ in range(2):
             sql = export(design, True)
             self.assertLess(
-                sql.index('CREATE TABLE "z_items"'), sql.index('CREATE TABLE "items"')
+                sql.index('CREATE TABLE "books"."z_items"'), sql.index('CREATE TABLE "books"."items"')
             )
             self.assertLess(
-                sql.index('DROP TABLE IF EXISTS "items"'),
-                sql.index('DROP TABLE IF EXISTS "z_items"'),
+                sql.index('DROP TABLE IF EXISTS "books"."items"'),
+                sql.index('DROP TABLE IF EXISTS "books"."z_items"'),
             )
             order = ["tables.z_items", "tables.items"]
             for plan, expected in [
@@ -222,11 +222,11 @@ class PostgreSQLDependencyEdges(TestCase):
                 )
                 sql = export(design, True)
                 self.assertLess(
-                    sql.index(f'CREATE VIEW "{name}"'), sql.index('CREATE VIEW "a"')
+                    sql.index(f'CREATE VIEW "books"."{name}"'), sql.index('CREATE VIEW "books"."a"')
                 )
                 self.assertLess(
-                    sql.index('DROP VIEW IF EXISTS "a"'),
-                    sql.index(f'DROP VIEW IF EXISTS "{name}"'),
+                    sql.index('DROP VIEW IF EXISTS "books"."a"'),
+                    sql.index(f'DROP VIEW IF EXISTS "books"."{name}"'),
                 )
                 self.assertEqual(
                     [s.object_path for s in review(design).steps],
@@ -311,9 +311,9 @@ class PostgreSQLDependencyEdges(TestCase):
         enum = design_type(2, "CREATE TYPE z AS ENUM ('a')")
         design = SchemiiDesignContent(types=[domain, enum])
         sql = export(design, True)
-        self.assertLess(sql.index("CREATE TYPE z"), sql.index("CREATE DOMAIN a"))
+        self.assertLess(sql.index('CREATE TYPE "books".z'), sql.index('CREATE DOMAIN "books".a'))
         self.assertLess(
-            sql.index('DROP DOMAIN IF EXISTS "a"'), sql.index('DROP TYPE IF EXISTS "z"')
+            sql.index('DROP DOMAIN IF EXISTS "books"."a"'), sql.index('DROP TYPE IF EXISTS "books"."z"')
         )
         order = ["types.z", "types.a"]
         self.assertEqual([s.object_path for s in review(design).steps], order)
@@ -345,12 +345,12 @@ class PostgreSQLDependencyEdges(TestCase):
                 design = SchemiiDesignContent(views=[a, z])
                 sql = export(design, True)
                 self.assertLess(
-                    sql.index('CREATE MATERIALIZED VIEW "z"'),
-                    sql.index('CREATE VIEW "a"'),
+                    sql.index('CREATE MATERIALIZED VIEW "books"."z"'),
+                    sql.index('CREATE VIEW "books"."a"'),
                 )
                 self.assertLess(
-                    sql.index('DROP VIEW IF EXISTS "a"'),
-                    sql.index('DROP MATERIALIZED VIEW IF EXISTS "z"'),
+                    sql.index('DROP VIEW IF EXISTS "books"."a"'),
+                    sql.index('DROP MATERIALIZED VIEW IF EXISTS "books"."z"'),
                 )
                 order = ["views.z", "views.a"]
                 self.assertEqual([s.object_path for s in review(design).steps], order)
@@ -439,7 +439,7 @@ class PostgreSQLDependencyEdges(TestCase):
                 )
                 sql = export(design, True)
                 self.assertLess(
-                    sql.index('CREATE VIEW "z"'), sql.index('CREATE VIEW "a"')
+                    sql.index('CREATE VIEW "books"."z"'), sql.index('CREATE VIEW "books"."a"')
                 )
                 for plan, expected in [
                     (review(design), ["views.z", "views.a"]),

@@ -206,6 +206,15 @@ class PostgresView(_PostgresModel):
     name: PostgresIdentifier
     columns: tuple[PostgresColumn, ...]
     query_definition: CatalogText
+    triggers: tuple[PostgresTrigger, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _serialize_view(self, handler: SerializerFunctionWrapHandler):
+        # Empty trigger lists must preserve historical catalog and relation hashes.
+        document = handler(self)
+        if not self.triggers:
+            document.pop("triggers", None)
+        return document
 
 
 class PostgresMaterializedView(_PostgresModel):
@@ -354,6 +363,7 @@ class _PostgresCatalogContent(_PostgresModel):
     functions: tuple[PostgresFunction, ...]
     views: tuple[PostgresView, ...]
     materialized_views: tuple[PostgresMaterializedView, ...]
+    catalog_overlaps: tuple[PostgresIdentifier, ...] = ()
 
 
 def _catalog_digest(catalog: Any) -> str:
@@ -368,6 +378,8 @@ def _catalog_digest(catalog: Any) -> str:
     else:
         exclude.update(fingerprint_version=True, safety=True)
     payload = catalog.model_dump(mode="json", exclude=exclude)
+    if not payload.get("catalog_overlaps"):
+        payload.pop("catalog_overlaps", None)
     canonical = json.dumps(
         payload,
         ensure_ascii=False,
@@ -390,11 +402,10 @@ class PostgresCatalog(_PostgresCatalogContent):
     @model_serializer(mode="wrap")
     def _serialize_catalog(self, handler: SerializerFunctionWrapHandler):
         document = handler(self)
-        if "fingerprint_version" not in self.model_fields_set:
-            document.pop("fingerprint_version", None)
-            document.pop("fingerprintVersion", None)
-        if "safety" not in self.model_fields_set:
-            document.pop("safety", None)
+        for field in ("catalog_overlaps", "fingerprint_version", "safety"):
+            if field not in self.model_fields_set or (field == "catalog_overlaps" and not self.catalog_overlaps):
+                document.pop(field, None)
+                document.pop(to_camel(field), None)
         return document
 
     @field_validator("fingerprint_version", mode="before")
@@ -454,6 +465,7 @@ def build_postgres_catalog(
     server_version: str,
     server_version_num: int,
     server_timezone: str,
+    catalog_overlaps: tuple[PostgresIdentifier, ...] = (),
     types: tuple[PostgresType, ...] = (),
     tables: tuple[PostgresTable, ...],
     relationships: tuple[PostgresForeignKeyRelationship, ...],
@@ -470,6 +482,7 @@ def build_postgres_catalog(
         server_version=server_version,
         server_version_num=server_version_num,
         server_timezone=server_timezone,
+        catalog_overlaps=catalog_overlaps,
         types=types,
         tables=tables,
         relationships=relationships,

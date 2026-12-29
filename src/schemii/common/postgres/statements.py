@@ -50,6 +50,15 @@ _HELPERS = {
 
 
 def _matches(node: dict[str, Any], kind: str, operation: str) -> bool:
+    if kind == "transaction":
+        return node.get("TransactionStmt", {}).get("kind") == f"TRANS_STMT_{operation.upper()}"
+    if kind == "search_path":
+        setting = node.get("VariableSetStmt", {})
+        return (
+            setting.get("kind") == "VAR_SET_VALUE"
+            and setting.get("name") == "search_path"
+            and setting.get("is_local") is True
+        )
     if operation in _HELPERS:
         return _HELPERS[operation] in node
     if operation == "stage_rows_for_physical_reorder":

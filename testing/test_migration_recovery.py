@@ -126,8 +126,11 @@ class MigrationResponses(TestCase):
 
         sql = export("bookstore")
         self.assertIn('-- Destination schema "bookstore"', sql)
-        self.assertIn('-- Required search_path = "bookstore", pg_catalog', sql)
+        self.assertIn('BEGIN;\n\nSET LOCAL search_path TO "bookstore", pg_temp;', sql)
+        self.assertIn('CREATE VIEW "bookstore"."names"', sql)
+        self.assertTrue(sql.endswith("COMMIT;\n"))
         self.assertIn(definition, sql)
         self.assertNotIn("search_path", export(None))
         quoted = export('weird"schema\nsecond line')
         self.assertIn('-- Destination schema "weird""schema\n-- second line"', quoted)
+        self.assertIn('CREATE VIEW "weird""schema\nsecond line"."names"', quoted)

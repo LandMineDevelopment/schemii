@@ -37,6 +37,7 @@ from ..gateway import (
     IDLE_TRANSACTION_TIMEOUT_MS,
     ColumnConversionBatch,
     PsycopgPostgresGateway,
+    ddl_search_path,
     quote_identifier,
 )
 from .compiler import compile_migration_steps
@@ -346,12 +347,16 @@ class PostgresDDL:
                 acquired = gateway._one(
                     gateway._execute_rows(
                         database_connection,
-                        "SELECT pg_try_advisory_xact_lock(hashtext(current_database()), hashtext(%s)) AS acquired",
+                        "SELECT pg_catalog.pg_try_advisory_xact_lock("
+                        "pg_catalog.hashtext(pg_catalog.current_database()), pg_catalog.hashtext(%s)) AS acquired",
                         (namespace,),
                     )
                 )
                 if acquired.get("acquired") is not True:
                     raise MigrationExecutionError(0)
+            gateway._execute_statement(
+                database_connection, f"SET LOCAL search_path TO {ddl_search_path(namespace)}"
+            )
             for name, limit in (
                 ("statement_timeout", gateway._migration_statement_timeout_ms),
                 ("lock_timeout", gateway._lock_timeout_ms),

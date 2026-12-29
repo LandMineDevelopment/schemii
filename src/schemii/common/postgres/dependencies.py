@@ -17,7 +17,9 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 
+from .gateway import literal_namespace
 from .references import QueryReads, SourceReferences, object_inputs
+from .rendering import LocalNames
 from .schema_source import (
     SchemaSourceError,
     expression_column_names,
@@ -68,6 +70,7 @@ class ObjectDependencies:
     relations: set[str] = field(default_factory=set)
     external: set[str] = field(default_factory=set)
     unsupported: str | None = None
+    ambiguous: str | None = None
 
 
 class Dependencies:
@@ -80,10 +83,18 @@ class Dependencies:
         *,
         previous: Dependencies | None = None,
     ):
+        if namespace is not None and not literal_namespace(namespace):
+            raise DesignValidationError(
+                "Cannot generate SQL. Choose a literal PostgreSQL destination schema "
+                "of at most 63 bytes, without a search_path alias.",
+                details={"object": "namespace"},
+            )
         self.content = content
         self.namespace = namespace
         self._previous = previous
-        self.types = {item.name for item in content.types}
+        self.names = LocalNames(namespace, content)
+        self.types = {t.name for t in content.types}
+        self.bare_references: dict[str, set[str]] = {}
         # A newly authored expression may still call a type being dropped.
         self._cast_types = self.types | previous.types if previous else self.types
         self.views = {view.name for view in content.views}
@@ -94,6 +105,10 @@ class Dependencies:
         self.reads: dict[str, QueryReads] = {}
         self.objects: dict[str, ObjectDependencies] = {}
         self.parameters: dict[str, tuple] = {}
+        self.local_trigger_calls: set[str] = set()
+        self._trigger_functions = {
+            f.name for f in content.functions if not f.identity_arguments
+        }
         self._declarations: dict[
             tuple[type, str],
             tuple[ast.CreateFunctionStmt | ast.CreateTrigStmt, SourceReferences],
@@ -129,18 +144,24 @@ class Dependencies:
         self, owner: str, path: str, refs: SourceReferences
     ) -> ObjectDependencies:
         uses = self.objects.setdefault(owner, ObjectDependencies(path))
+        bare = refs.bare_calls & self.names.calls
+        bare.update(p[0] for p in refs.types if len(p) == 1 and p[0] in self.names.types)
+        if bare:
+            self.bare_references.setdefault(path, set()).update(bare)
 
         def resolve(kind: str, parts: tuple[str, ...]) -> None:
             name = parts[-1]
             if len(parts) == 1 or parts[-2] == self.namespace:
-                if kind == "relation":
-                    uses.relations.add(name)
-                    if name in self.relations:
-                        return
-                else:
-                    uses.types.add(name)
-                    if name in self.types or name in self.relations:
-                        return
+                (uses.relations if kind == "relation" else uses.types).add(name)
+                if name in self.relations or (kind == "type" and name in self.types):
+                    # pg_catalog precedes the destination. Offline generation
+                    # cannot tell which pg_* names exist on the target version.
+                    if len(parts) == 1 and (
+                        name.startswith("pg_")
+                        or (kind == "type" and is_catalog_type(name))
+                    ):
+                        uses.ambiguous = min(uses.ambiguous or name, name)
+                    return
             if kind == "type" and (
                 (
                     len(parts) == 1
@@ -172,6 +193,10 @@ class Dependencies:
             if binding is None:
                 uses.unsupported = min(uses.unsupported or kind, kind)
             else:
+                # An OID input is a string literal, not an identifier location.
+                # Require its explicit schema instead of editing literal data.
+                if kind == "regtype" and len(binding) == 1 and binding[0] in self.names.types:
+                    uses.ambiguous = binding[0]
                 resolve("relation" if kind == "regclass" else "type", binding)
         if isinstance(refs, QueryReads):
             self.reads[owner] = refs
@@ -270,9 +295,55 @@ class Dependencies:
             refs(statement)
             self._declarations[key] = statement, refs
         statement, refs = self._declarations[key]
-        if isinstance(statement, ast.CreateFunctionStmt):
+        if isinstance(statement, ast.CreateFunctionStmt) and isinstance(
+            item, DesignFunction
+        ):
+            matches = (
+                len(statement.funcname) == 1
+                and statement.funcname[0].sval == item.name
+                and statement.is_procedure == (item.kind == "procedure")
+            )
             self.parameters[item.id] = statement.parameters or ()
+        elif isinstance(statement, ast.CreateTrigStmt) and isinstance(
+            item, DesignTrigger
+        ):
+            matches = (
+                statement.trigname == item.name
+                and not statement.relation.catalogname
+                and not statement.relation.schemaname
+                and statement.relation.relname == item.relation_name
+            )
+            if (
+                len(statement.funcname) == 1
+                and statement.funcname[0].sval in self._trigger_functions
+            ):
+                self.local_trigger_calls.add(item.id)
+        else:
+            matches = False
+        if not matches:
+            raise DesignValidationError(
+                f"Cannot generate SQL for {path}. The declared identity changed.",
+                details={"object": path},
+            )
         return self.record(item.id, path, refs)
+
+    def ambiguous_imports(self, overlaps: tuple[str, ...]) -> list[tuple[str, str]]:
+        """Catalog-first deparsing can hide an explicit pg_catalog qualifier."""
+        if not overlaps:
+            return []
+        for routine in self.content.functions:
+            self._declaration(routine)
+        for trigger in self.content.triggers:
+            self._declaration(trigger)
+        for view in self.content.views:
+            refs = physical_relations(view.definition, self.namespace)
+            self.record(view.id, f"views.{view.name}", refs)
+        collisions = set(overlaps)
+        return [
+            (path, name)
+            for path, names in self.bare_references.items()
+            for name in sorted(names & collisions)
+        ]
 
     def prepare_sql(self) -> None:
         """Check phase boundaries and order only physical, non-deferred references."""
@@ -289,9 +360,7 @@ class Dependencies:
                     details={"object": uses.path, "code": "unsupported_dependency"},
                 )
         for trigger in self.content.triggers:
-            # Skip simple triggers without relying on stale derived fields.
-            if "when" in trigger.definition.casefold():
-                self._declaration(trigger)
+            self._declaration(trigger)
         for item in self.content.types:
             uses = self.objects[item.id]
             composite = (uses.types | uses.relations) & self.relations
@@ -346,6 +415,12 @@ class Dependencies:
             graph[view.name] = self.views & (uses.types | uses.relations)
         self.view_order = _order(graph, "views")
         for owner in self.objects.values():
+            if owner.ambiguous:
+                raise DesignValidationError(
+                    f"Cannot generate SQL for {owner.path}. Qualify {owner.ambiguous} "
+                    "with its schema to distinguish it from a pg_catalog object.",
+                    details={"object": owner.path, "code": "ambiguous_binding"},
+                )
             index_refs = owner.relations & self.indexes
             if index_refs:
                 raise DesignValidationError(
@@ -362,6 +437,7 @@ class Dependencies:
 
     def sql(self, owner: str, statement: str) -> str:
         uses = self.objects.get(owner)
+        statement = self.names.bind(statement, uses.path if uses else owner)
         if not uses or not uses.external:
             return statement
         header = "".join(

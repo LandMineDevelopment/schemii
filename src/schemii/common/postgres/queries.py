@@ -14,13 +14,23 @@ CONNECTION_TEST_QUERY = """
            pg_catalog.current_setting('server_version') AS server_version
 """
 
-NAMESPACE_EXISTS_QUERY = """
+# Deparse under the same transaction-local visibility as DDL. Set the path
+# with the existing namespace check, before reading any object definitions.
+CATALOG_NAMESPACE_QUERY = """
     /* schemii_namespace_exists */
-    SELECT EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_namespace AS n
-        WHERE n.nspname = %s
-    ) AS namespace_exists
+    SELECT pg_catalog.set_config('search_path', %s, true) AS catalog_path,
+           target.oid IS NOT NULL AS namespace_exists,
+           ARRAY(
+               (SELECT typname FROM pg_catalog.pg_type WHERE typnamespace = target.oid
+                UNION ALL
+                SELECT proname FROM pg_catalog.pg_proc WHERE pronamespace = target.oid)
+               INTERSECT
+               (SELECT typname FROM pg_catalog.pg_type WHERE typnamespace = 'pg_catalog'::regnamespace
+                UNION ALL
+                SELECT proname FROM pg_catalog.pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace)
+               ORDER BY 1
+           )::text[] AS catalog_overlaps
+    FROM (SELECT (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = %s) AS oid) AS target
 """
 
 NAMESPACES_QUERY = r"""
@@ -81,8 +91,10 @@ TYPES_QUERY = """
                            ELSE ''
                        END,
                        CASE
+                           WHEN t.typdefaultbin IS NOT NULL
+                           THEN ' DEFAULT ' || pg_catalog.pg_get_expr(t.typdefaultbin, 0)
                            WHEN t.typdefault IS NOT NULL
-                           THEN ' DEFAULT ' || t.typdefault
+                           THEN ' DEFAULT ' || pg_catalog.quote_literal(t.typdefault)
                            ELSE ''
                        END,
                        CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END,
@@ -310,7 +322,7 @@ TRIGGERS_QUERY = """
         ) AS raw_definition
     ) AS trigger_definition
     WHERE n.nspname = %s
-      AND c.relkind IN ('r', 'p')
+      AND c.relkind IN ('r', 'p', 'v')
       AND NOT t.tgisinternal
     ORDER BY c.relname, t.tgname
     LIMIT %s

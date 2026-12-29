@@ -71,5 +71,9 @@ class Designs:
             )
         if format != "sql":
             raise DesignValidationError("Unknown design export format")
-        dependencies = validate_content(document, namespace)
-        return creation_sql(dependencies, include_drops)
+        try:
+            dependencies = validate_content(document, namespace)
+            return creation_sql(dependencies, include_drops)
+        except DesignValidationError as error:
+            error.details.setdefault("operation", "sql_export")
+            raise

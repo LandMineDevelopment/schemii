@@ -18,14 +18,14 @@ from schemii.common.backends.design import (
 from schemii.common.backends.schema import SchemaModel
 
 from ..codec import restore
-from ..models import PostgresMaterializedView, PostgresView
+from ..models import PostgresMaterializedView, PostgresTable, PostgresView
 from ..query_analysis import parse_query_definition
 from ..schema_source import (
     SchemaSourceError,
     target_independent_routine,
     target_independent_trigger,
 )
-from .tables import _issue, _semantic_id, import_tables
+from .tables import _issue, _semantic_id, import_tables, refuse_lossy_import
 from .validation import validate_content
 
 
@@ -170,10 +170,12 @@ def import_design(schema: SchemaModel, saved: str | None = None) -> DesignImport
             _issue(issues, "view", source_view.name, str(error))
 
     triggers: list[DesignTrigger] = []
-    for source_table in catalog.tables:
-        for source_trigger in source_table.triggers:
-            object_name = f"{source_table.name}.{source_trigger.name}"
-            if source_table.name not in table_by_name:
+    targets = table_by_name.keys() | {view.name for view in views}
+    relations: tuple[PostgresTable | PostgresView, ...] = (*catalog.tables, *catalog.views)
+    for relation in relations:
+        for source_trigger in relation.triggers:
+            object_name = f"{relation.name}.{source_trigger.name}"
+            if relation.name not in targets:
                 _issue(
                     issues,
                     "trigger",
@@ -192,7 +194,7 @@ def import_design(schema: SchemaModel, saved: str | None = None) -> DesignImport
                             "id": _semantic_id(
                                 catalog,
                                 "trigger",
-                                source_table.name,
+                                relation.name,
                                 source_trigger.name,
                             ),
                             "definition": definition,
@@ -218,5 +220,12 @@ def import_design(schema: SchemaModel, saved: str | None = None) -> DesignImport
         views=views,
         triggers=triggers,
     )
-    validate_content(content)
+    dependencies = validate_content(content)
+    refuse_lossy_import(
+        catalog,
+        [
+            ImportIssue("binding", path, f"Cannot distinguish {name} from pg_catalog.{name} after deparsing")
+            for path, name in dependencies.ambiguous_imports(catalog.catalog_overlaps)
+        ],
+    )
     return DesignImport(content, tuple(issues))

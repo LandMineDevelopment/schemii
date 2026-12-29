@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from pglast import scan
+from pglast import parse_sql, scan
+from pglast.parser import ParseError
+from pglast.visitors import Visitor
 
 from schemii.common.backends.design import (
     DesignCheckConstraint,
     DesignColumn,
+    DesignFunction,
     DesignIndex,
     DesignKeyConstraint,
     DesignRelationship,
     DesignTable,
+    DesignTrigger,
+    DesignType,
+    DesignValidationError,
     DesignView,
     SchemiiDesignContent,
 )
@@ -24,18 +30,78 @@ def qualified(namespace: str | None, name: str) -> str:
     return f"{quote_identifier(namespace)}.{quote_identifier(name)}"
 
 
-def statement(source: str) -> str:
-    return source.strip().rstrip(";") + ";"
+class LocalNames(Visitor):
+    """Bind parsed references without rewriting literals, comments or quoted bodies."""
+
+    def __init__(self, namespace: str | None, content: SchemiiDesignContent):
+        self.prefix = quote_identifier(namespace) + "." if namespace else ""
+        declared = {t.name for t in content.types}
+        self.calls = declared | {f.name for f in content.functions}
+        self.types = declared | {t.name for t in content.tables} | {v.name for v in content.views}
+        self.positions: set[int] = set()
+
+    def visit_TypeName(self, ancestors, node):
+        if node.names and len(node.names) == 1 and node.names[0].sval in self.types:
+            self.positions.add(node.location)
+
+    def visit_FuncCall(self, ancestors, node):
+        if len(node.funcname) == 1 and node.funcname[0].sval in self.calls:
+            self.positions.add(node.location)
+
+    def bind(self, statement: str, path: str) -> str:
+        if not self.prefix or not (self.calls or self.types):
+            return statement
+        self.positions.clear()
+        try:
+            self(parse_sql(statement))
+            if any(p is None or p < 0 for p in self.positions):
+                raise ValueError
+        except (ParseError, RecursionError, ValueError) as error:
+            raise DesignValidationError(
+                f"Cannot bind PostgreSQL names for {path}.", details={"object": path}
+            ) from error
+        parts: list[str] = []
+        previous = 0
+        for pos in sorted(self.positions):
+            parts.extend((statement[previous:pos], self.prefix))
+            previous = pos
+        parts.append(statement[previous:])
+        return "".join(parts)
 
 
-def replace_routine(source: str) -> str:
-    """Insert OR REPLACE in a parsed routine header without rewriting its body."""
-    for token in scan(source):
-        if token.name in {"SQL_COMMENT", "C_COMMENT", "CREATE"}:
-            continue
-        if token.name in {"FUNCTION", "PROCEDURE"}:
-            return source[: token.start] + "OR REPLACE " + source[token.start :]
-        break  # Already CREATE OR REPLACE.
+def declaration(
+    namespace: str | None,
+    item: DesignType | DesignFunction | DesignTrigger,
+    *,
+    replace: bool = False,
+    local_call: bool = False,
+) -> str:
+    """Qualify only parsed declaration targets. Preserve bodies, comments and reads."""
+    source = item.definition.strip().rstrip(";") + ";"
+    if namespace is None:
+        return source
+    tokens = [t for t in scan(source) if t.name not in {"SQL_COMMENT", "C_COMMENT"}]
+    prefix = quote_identifier(namespace) + "."
+    if isinstance(item, DesignTrigger):
+        # ON is reserved. EXECUTE FUNCTION/PROCEDURE introduces the call.
+        if local_call:
+            call = max(
+                i
+                for i, t in enumerate(tokens)
+                if t.name == "EXECUTE"
+                and tokens[i + 1].name in {"FUNCTION", "PROCEDURE"}
+            )
+            start = tokens[call + 2].start
+            source = source[:start] + prefix + source[start:]
+        keyword = next(i for i, t in enumerate(tokens) if t.name == "ON")
+    else:
+        # CREATE [OR REPLACE] FUNCTION/PROCEDURE, CREATE TYPE/DOMAIN.
+        keyword = 3 if tokens[1].name == "OR" else 1
+    start = tokens[keyword + 1].start
+    source = source[:start] + prefix + source[start:]
+    if replace and keyword == 1:
+        start = tokens[keyword].start
+        source = source[:start] + "OR REPLACE " + source[start:]
     return source
 
 

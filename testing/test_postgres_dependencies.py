@@ -115,7 +115,7 @@ class PostgreSQLDependencies(TestCase):
         z = design_type(2, "CREATE DOMAIN z AS text")
         design = SchemiiDesignContent(types=[a, z])
         sql = export(design)
-        self.assertLess(sql.index("DOMAIN z"), sql.index("DOMAIN a"))
+        self.assertLess(sql.index('DOMAIN "books".z'), sql.index('DOMAIN "books".a'))
         paths = ["types.z", "types.a"]
         self.assertEqual([s.object_path for s in review(design).steps], paths)
         self.assertEqual(
@@ -157,7 +157,7 @@ class PostgreSQLDependencies(TestCase):
                 self.assertEqual(sql, expected)
                 self.assertNotIn("prerequisite", sql)
                 self.assertIn("('second', 'first')", sql)
-                self.assertEqual(len(parse_sql(sql)), 12)
+                self.assertEqual(len(parse_sql(sql)), 15)
                 self.assertEqual(DIALECT.export_design(design, "json"), saved)
                 for plan, order in (
                     (review(design), paths),
@@ -175,14 +175,14 @@ class PostgreSQLDependencies(TestCase):
             if line.startswith(("CREATE ", "DROP "))
         ]
         self.assertEqual(
-            [line.split(" CASCADE")[0] for line in lines[:6]],
+            [line.removesuffix(";") for line in lines[:6]],
             [
-                'DROP VIEW IF EXISTS "a"',
-                'DROP MATERIALIZED VIEW IF EXISTS "middle"',
-                'DROP VIEW IF EXISTS "Z"',
-                'DROP DOMAIN IF EXISTS "a_domain"',
-                'DROP DOMAIN IF EXISTS "Middle"',
-                'DROP TYPE IF EXISTS "z_enum"',
+                'DROP VIEW IF EXISTS "books"."a"',
+                'DROP MATERIALIZED VIEW IF EXISTS "books"."middle"',
+                'DROP VIEW IF EXISTS "books"."Z"',
+                'DROP DOMAIN IF EXISTS "books"."a_domain"',
+                'DROP DOMAIN IF EXISTS "books"."Middle"',
+                'DROP TYPE IF EXISTS "books"."z_enum"',
             ],
         )
         for line, name in zip(
@@ -206,8 +206,8 @@ class PostgreSQLDependencies(TestCase):
         )
         sql = export(design)
         self.assertNotIn("prerequisite", sql)
-        self.assertLess(sql.index('VIEW "x"'), sql.index('VIEW "a"'))
-        self.assertLess(sql.index('VIEW "x"'), sql.index('VIEW "X"'))
+        self.assertLess(sql.index('VIEW "books"."x"'), sql.index('VIEW "books"."a"'))
+        self.assertLess(sql.index('VIEW "books"."x"'), sql.index('VIEW "books"."X"'))
         plan = review(design)
         self.assertFalse(plan.blockers)
         self.assertEqual(
@@ -272,8 +272,8 @@ class PostgreSQLDependencies(TestCase):
         plan = review(design)
         self.assertFalse(plan.blockers)
         self.assertEqual(len(plan.steps), 2)
-        for sql in (export(design), "\n".join(step.sql for step in plan.steps)):
-            self.assertEqual(len(parse_sql(sql)), 2)
+        for sql, count in ((export(design), 5), ("\n".join(step.sql for step in plan.steps), 2)):
+            self.assertEqual(len(parse_sql(sql)), count)
             self.assertIn(source, sql)
             notes = [
                 line
