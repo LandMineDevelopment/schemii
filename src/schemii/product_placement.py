@@ -178,6 +178,9 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
         and not task.startswith("tile.")
     ):
         raise PermissionError
+    if task == "dashboard.impact":
+        plan, versions = _model(sources, cursor, actor, session, key, "schemer")
+        return Action(plan, f"/api/v1/schemer/dashboards/models/{key}/impact", versions)
     if task in _MODEL_EDITS:
         method, suffix = _MODEL_EDITS[task]
         plan, versions = _model(sources, cursor, actor, session, key, "schemoo")

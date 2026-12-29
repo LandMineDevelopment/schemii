@@ -292,6 +292,7 @@ def exercise(state, admin, user, timings, fixture, reader, writer, defer):
     with case("saved-model"):
         sources = discover(reader, writer, product="schemoo")
         model, catalog = analytics.check_model(api, user, fixture, reader["id"], sources)
+        analytics.check_number_scope(api, user, catalog)
     with case("assistant-catalog"):
         tool = partial(analytics.tool_catalog, state.services, actor, namespace, reader["id"])
         if Op.AI_READ in reads:

@@ -44,6 +44,20 @@ SEED = (
 )
 
 
+def dashboard_request(model, chart_id):
+    fields = model["explore"]["fields"]
+    book, src, dst = fields
+    tiles = [
+        dict(id="detail", kind="detail", title="Links", detailFields=fields),
+        dict(id=chart_id, kind="bar", title="Sources", dimensions=[book], detailFields=fields,
+             measures=[dict(src, aggregate="count_distinct")]),
+        dict(id="group", kind="aggregate", title="Links by book", dimensions=[book],
+             measures=[dict(src, aggregate="count"), dict(dst, aggregate="count_distinct")]),
+        dict(id="total", kind="kpi", title="Destinations", measures=[dict(dst, aggregate="count")]),
+    ]
+    return dict(name="Pages", modelId=model["id"], modelRevision=model["revision"], tiles=tiles)
+
+
 def number_scope_request(base, keys):
     request = dict(base, name="Required book number")
     definition = request["definition"]
