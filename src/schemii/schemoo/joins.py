@@ -158,6 +158,11 @@ def multiplying_relationships(model, graph, contributor: str) -> list[dict]:
 
 def refuse_repetition(operation, label, relationship):
     path = " → ".join(item["label"] for item in relationship["path"])
+    if operation is None:
+        raise ValueError(
+            f"Cannot show {label} at the selected level of detail. The filter path {path} "
+            f"({relationship['id']}) can repeat summary rows. Select the detail explicitly or revise the filters."
+        )
     raise ValueError(
         f"Cannot calculate {operation.upper()} of {label}. The path {path} "
         f"({relationship['id']}) can repeat input rows. Use a separate summary at the intended grain."

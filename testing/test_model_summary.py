@@ -199,6 +199,52 @@ class ModelSummaryTest(unittest.TestCase):
                     ).render()
                     self.assertCountEqual(self.rows(drill), [(1, 5), (2, 5), (2, 5), (3, 7), (4, None)])
 
+    def test_tag_prefilter_keeps_unselected_line_match_as_membership(self):
+        line = dict(table="line", column="id")
+        matching = dict(
+            id="has-line",
+            kind="required",
+            rowBehavior="require_matching",
+            alternatives=[dict(id="any", conditions=[dict(line, operator="not_null")])],
+        )
+        for connected in (False, True):
+            with self.subTest(connected=connected):
+                catalog, definition = model(True, connected, [active("keep_unmatched"), matching])
+                plan = plan_query(catalog, definition, ExploreState(fields=[ORDER, TOTAL]))
+                self.assertCountEqual(self.rows(plan), [(1, 5), (2, 10), (3, 7)])
+                self.assertEqual(plan.document["outerNodes"], ["order", "summary"])
+                self.assertEqual(plan.document["activeScopes"], ["keep_unmatched", "has-line"])
+
+                # Selecting the line makes both occurrences of order 2 intentional.
+                detail = plan_query(catalog, definition, ExploreState(fields=[ORDER, line, TOTAL]))
+                self.assertCountEqual(self.rows(detail), [(1, 1, 5), (2, 2, 10), (2, 3, 10), (3, 4, 7)])
+
+    def test_shared_line_alias_cannot_repeat_a_projected_summary_unnoticed(self):
+        line = dict(table="line", column="id")
+
+        def rule(name, behavior, operator, value):
+            condition = dict(line, operator=operator, value=value)
+            return dict(
+                id=name,
+                kind="required",
+                rowBehavior=behavior,
+                alternatives=[dict(id="on", conditions=[condition])],
+            )
+
+        scopes = [
+            rule("positive", "keep_unmatched", "gt", 0),
+            rule("early", "require_matching", "lt", 4),
+            rule("late", "require_matching", "gt", 1),
+        ]
+        catalog, definition = model(True, True, scopes)
+        with self.assertRaisesRegex(ApiProblem, "Summary.Units.*Orders → Lines.*line-fk") as caught:
+            plan_query(catalog, definition, ExploreState(fields=[ORDER, TOTAL]))
+        self.assertEqual(caught.exception.code, "invalid_model_query")
+        detail = plan_query(catalog, definition, ExploreState(fields=[ORDER, line, TOTAL]))
+        self.assertCountEqual(self.rows(detail), [(2, 2, 10), (2, 3, 10)])
+        grouped = ExploreState(fields=[TOTAL, dict(ORDER, aggregate="count_distinct")])
+        self.assertEqual(self.rows(plan_query(catalog, definition, grouped)), [(10, 1)])
+
     def test_shared_matching_alias_refuses_unproved_grain_with_path(self):
         # Matching scopes reuse an outer alias. Dropping it can change which
         # related record must satisfy the combination of predicates.

@@ -332,9 +332,12 @@ The separate
 `rowBehavior` setting chooses `keep_unmatched` (prefilter sources before LEFT
 JOIN, retaining unmatched parents) or `require_matching` (restrict returned rows
 and exclude unmatched parents). A filter on the starting source always removes
-nonmatching starting rows. Required scopes that keep unmatched parents include
-the filtered source even if its fields are unselected, so their joins can change
-result grain. The compiler applies the same aggregate safeguards to these joins.
+nonmatching starting rows. In summary queries, a prefilter on an unselected
+descendant does not turn a matching ancestor into returned detail. For example,
+requiring an order line while prefiltering tags still returns one summary per
+order. Selecting line IDs explicitly repeats the summary for each line. If
+scopes must share an unselected alias that can repeat a summary, the planner
+identifies the path and stops.
 
 Existing models with absent/null `rowBehavior` retain their prior behavior:
 required scopes require matches; conditional scopes keep unmatched parents.

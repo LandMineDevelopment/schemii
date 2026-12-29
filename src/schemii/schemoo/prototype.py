@@ -637,16 +637,18 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
         or model.derived.get(field["table"], {}).get("kind") == "aggregate"
         for field in validated.participation_fields
     )):
-        # A LEFT branch used only to prefilter its own rows cannot qualify a
-        # fact. Keep shared aliases when a matching rule tests those same rows.
+        # Retain paths only to prefiltered sources used by a matching rule.
+        # An unselected ancestor shared by two paths can still use EXISTS.
         matching = _path_nodes(model, parents, root, {
             item["table"] for mode, items in scope_participation.existence if mode == "required"
             for item in items
         })
-        for node in scope_joins - matching:
+        shared = scope_participation.preserved_required_nodes & matching
+        retained = _path_nodes(model, parents, root, shared) - selected
+        for node in scope_joins - retained:
             for item in scope_participation.source_filters[node]:
                 predicate(item, None, [], model.dialect)  # Validate without adding unused binds.
-        scope_joins &= matching
+        scope_joins = retained
     outer = selected | scope_joins
     aliases = {node: f"t{index}" for index, node in enumerate(node for node in parents if node in outer)}
     for node in outer:
@@ -743,12 +745,19 @@ class _PreviewCompiler:
             self.compile_predicate(item, None) for item in clauses
         )).subquery(alias)
 
+    def measure_relationships(self, node, operation, label):
+        relationships = multiplying_relationships(self.model, self.outer_graph, node)
+        for relationship in relationships:
+            if relationship["toNode"] in self.plan.scope_joins:
+                refuse_repetition(operation, label, relationship)
+        return relationships
+
     def compile_outputs(self) -> _OutputCompilation:
         expressions: list[exp.Expression] = []
         grouping: list[exp.Expression] = []
         labels: set[str] = set()
         summary = self.plan.summary
-        aggregated = summary is not None
+        aggregated = summary is not None or any(f.get("aggregate", "none") != "none" for f in self.validated.fields)
         operations = {}
         if summary:
             validate_summary_grain(self.model, self.outer_graph, self.plan.parents, summary)
@@ -791,17 +800,16 @@ class _PreviewCompiler:
             elif summary:
                 label = name
             if aggregate == "none":
+                if not aggregated and self.plan.scope_joins and definition and definition["kind"] == "aggregate":
+                    self.measure_relationships(node, None, label)
                 if expression not in grouping:
                     grouping.append(expression)
             elif isinstance(aggregate, str) and aggregate in {"count", "count_distinct", "sum", "avg", "min", "max"}:
                 relationships = (
-                    multiplying_relationships(self.model, self.outer_graph, node)
+                    self.measure_relationships(node, aggregate, label)
                     if aggregate in {"count", "sum", "avg"} else []
                 )
                 if relationships:
-                    for relationship in relationships:
-                        if relationship["toNode"] in self.plan.scope_joins:
-                            refuse_repetition(aggregate, label, relationship)
                     message = (
                         f"{aggregate.upper()} of {label} may be affected by repeated rows from joins. "
                         "The selected aggregation runs as configured. Consider a separate aggregate source "
@@ -815,7 +823,6 @@ class _PreviewCompiler:
                         "relationships": relationships,
                     })
                     warnings.append(message)
-                aggregated = True
                 label = f"{aggregate}({label})"
                 expression = aggregate_field(expression, aggregate)
             elif aggregate != "derived" or not summary:
