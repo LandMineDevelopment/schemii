@@ -231,20 +231,7 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
 
 
 def check_number_scope(api, user, catalog):
-    request = dict(model_request(catalog), name="Required book number")
-    definition = request["definition"]
-    # Both pages match book 7. The link's summary should still total 7 on each page.
-    definition["edges"][0] = dict(id="book", kind="logical", source="link", target="src",
-                                  sourceColumn="book", targetColumn="book")
-    total = dict(id="total", label="Total", operation="sum", column="book")
-    summary = dict(kind="aggregate", source="link", groupBy=KEYS["links"], outputs=[total])
-    definition["nodes"].append(dict(id="summary", table="links", label="Summary", derivation=summary))
-    request["explore"]["fields"] = [dict(table="src", column="book"), dict(table="summary", column="total")]
-    alternative = dict(id="by-book", inputs=[dict(id="book", type="number", label="Book")],
-                       conditions=[dict(table=t, column="book", parameterId="book") for t in ("link", "src")])
-    definition["scopes"] = [dict(id="books", kind="required", rowBehavior="keep_unmatched", alternatives=[alternative])]
-    definition["measures"] = [dict(id="pages", label="Page total", visibility="visible", aggregate="sum",
-        input=dict(table="src", column="book", family="integer"), factKey=KEYS["pages"], additivity="additive")]
+    request = inputs.number_scope_request(model_request(catalog), KEYS)
     model = api(user, "POST", "/schemoo/models", request, 201)
     path = "/schemoo/models/" + model["id"]
 
@@ -252,7 +239,17 @@ def check_number_scope(api, user, catalog):
         explore = dict(outputs or model["explore"], root=root, selections=dict(books=dict(values=dict(book=value))))
         return dict(expectedRevision=model["revision"], explore=explore)
 
-    named = query("7", "src", measure=dict(id="pages", modelRevision=model["revision"]))
+    previews = path + "/previews"
+    pin = dict(id="pages", modelRevision=model["revision"])
+    initial = query("8", "src", measure=pin)
+    saved = api(user, "POST", previews, dict(name="Pages", explore=initial["explore"]), 201)
+    named = query("7", "src", measure=pin)
+    update = dict(name=saved["name"], expectedRevision=saved["revision"], explore=named["explore"])
+    updated = api(user, "PUT", previews + "/" + saved["id"], update)
+    reopened, = api(user, "GET", previews)["previews"]
+    assert reopened == updated and reopened["revision"] == saved["revision"] + 1
+    assert reopened["explore"]["measure"] == pin
+    named["explore"] = reopened["explore"]
     assert check_rows(api, user, path, named, [[14]])["measure"]["id"] == "pages"
     large = 9007199254740993
     for root in ("link", "src"):

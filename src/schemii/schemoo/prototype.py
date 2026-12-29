@@ -577,6 +577,7 @@ def _resolve_scope_participation(
                 raise ValueError("A condition references an undefined parameter.")
             resolved.append({
                 **condition,
+                "_scope_id": scope_id,
                 "value": values[parameter_id] if parameter_id is not None else condition.get("value"),
             })
         parameter_values[scope_id] = values
@@ -666,6 +667,7 @@ class _PreviewCompiler:
     def __init__(self, plan: _PreviewPlan, *, parameters, bounded=True, named_measure=None):
         self.plan = plan
         self.named_measure = named_measure
+        self.effective_scopes: set[str] = set()
         self.parameters = [] if parameters is None else parameters
         self.validated = plan.validated
         self.model = self.validated.prepared.model
@@ -681,6 +683,9 @@ class _PreviewCompiler:
             self.outer_graph[previous].append((node, key))
 
     def compile_predicate(self, item: dict, aliases: dict | None):
+        # Validated prefilters on pruned branches never reach SQL generation.
+        if "_scope_id" in item:
+            self.effective_scopes.add(item["_scope_id"])
         if item.get("operator") == "range_contains_date":
             self.model.validate(item)
         return predicate(item, aliases, self.parameters, self.model.dialect)
@@ -935,7 +940,7 @@ class _PreviewCompiler:
             parameter_values.update(plan["parameterValues"])
         metadata = {}
         if self.named_measure:
-            metadata["measure"] = measure_metadata(self.named_measure, self.validated.selected_scopes, active_scopes, len(fields) - 1)
+            metadata["measure"] = measure_metadata(self.named_measure, self.validated.selected_scopes, self.effective_scopes, len(fields) - 1)
         return GeneratedQuery(query, self.model.dialect, self.parameters, {
             **metadata,
             "outerNodes": [node for node in self.plan.parents if node in self.plan.outer],

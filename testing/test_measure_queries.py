@@ -23,6 +23,13 @@ class MeasureQueryTest(fixtures.ModelFixture):
         super().connect(engine, parts)
         self.request.app.state.auth.enabled = False
         self.services.console = Mock()
+        # HTTP requests start with the root registry. Only a scoped connection
+        # exposes the authoring operations used to verify a saved measure.
+        root = SimpleNamespace(**vars(self.services))
+        root.connections = SimpleNamespace(
+            for_product=lambda product: self.access if product == "schemoo" else None
+        )
+        self.request.app.state.services = root
         self.reserve = self.services.console.reserve_read_target
         self.reserve.return_value = SimpleNamespace(
             id="receipt", model_dump=lambda **_: {}
@@ -156,6 +163,30 @@ class MeasureQueryTest(fixtures.ModelFixture):
         for bad in (dict(alternativeId="gone"), dict(alternativeId="since")):
             with self.assertRaises(ApiProblem):
                 self.plan(model, selections={"completed": bad})
+
+    def test_only_emitted_scope_predicates_are_effective(self):
+        tag = dict(table="tag", column="id", operator="not_null")
+        for kind in ("required", "conditional"):
+            self.rules["scopes"].append(
+                dict(
+                    id=kind,
+                    kind=kind,
+                    rowBehavior="keep_unmatched",
+                    **fixtures.alternatives(tag),
+                )
+            )
+        model = self.create()
+        for membership in (False, True):
+            filters = [dict(mode="exists", conditions=[tag])] if membership else []
+            plan = self.plan(model, reportFilters=filters)
+            self.assertEqual(
+                plan["activeScopes"], ["completed", "required", "conditional"]
+            )
+            self.assertEqual('"tags"' in plan["sql"], membership)
+            self.assertEqual(
+                [s["id"] for s in plan["measure"]["effectiveScopes"]],
+                plan["activeScopes"] if membership else ["completed"],
+            )
 
     def test_only_compatible_dimensions_and_final_nonmultiplying_paths(self):
         model = self.create()

@@ -241,7 +241,7 @@ def list_previews(model_id: str, request: Request, principal: Principal = Depend
 @router.post("/models/{model_id}/previews", response_model=SavedPreview, status_code=201)
 def create_preview(model_id: str, body: PreviewCreate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = request.app.state.services
+        services = _services(request)
         approval = _preview_access(services, principal.user_id, model_id, body.explore)
         return services.models.create_preview(principal.user_id, model_id, body, approval=approval)
 
@@ -250,7 +250,7 @@ def create_preview(model_id: str, body: PreviewCreate, request: Request, princip
 def update_preview(model_id: str, preview_id: str, body: PreviewUpdate, request: Request,
                    principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = request.app.state.services
+        services = _services(request)
         approval = _preview_access(services, principal.user_id, model_id, body.explore)
         return services.models.update_preview(principal.user_id, model_id, preview_id, body, approval=approval)
 

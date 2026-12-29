@@ -78,7 +78,9 @@ def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> 
     return {**measure, "modelRevision": revision}
 
 
-def measure_metadata(measure: dict, selected_scopes, active_scopes, index: int) -> dict:
+def measure_metadata(
+    measure: dict, selected_scopes, effective_scopes: set[str], index: int
+) -> dict:
     """Report actual participation without copying predicates, keys or input values."""
     return {
         **{
@@ -105,6 +107,6 @@ def measure_metadata(measure: dict, selected_scopes, active_scopes, index: int) 
                 "requiredByMeasure": scope.scope["id"] in measure["requiredScopeIds"],
             }
             for scope in selected_scopes
-            if scope.scope["id"] in active_scopes
+            if scope.scope["id"] in effective_scopes
         ],
     }
