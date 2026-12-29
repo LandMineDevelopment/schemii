@@ -1,7 +1,7 @@
 """Named measure authoring through the existing saved model boundaries."""
 
+from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -9,100 +9,75 @@ from unittest.mock import Mock
 from pydantic import ValidationError
 
 from schemii.common.api.errors import ApiProblem
-from schemii.common.backends import TargetIdentity, TargetOperation, TargetResource
-from schemii.common.backends.adapter import AnalyticsDialect
+from schemii.common.backends import (
+    TargetIdentity,
+    TargetOperation,
+    TargetResource,
+    schema,
+)
 from schemii.common.backends.registry import dialect
-from schemii.common.backends.schema import (
-    ReadableSchema,
-    SchemaColumn,
-    SchemaKey,
-    SchemaModel,
-    SchemaObject,
-)
-from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.operations import TargetBinding, TargetPermissions
 from schemii.common.metadata.models import Principal
-from schemii.schemoo import ai_tools, models, routes
-from schemii.schemoo.catalog import project_catalog, source_issues, source_token
-from schemii.schemoo.service import (
-    document,
-    patch_model_definition,
-    plan_query,
-    replace_model_definition,
-    with_source_contract,
-)
-from schemii.schemoo.store import (
-    InMemoryModelRepository,
-    ModelConflictError,
-    ModelNotFoundError,
-)
+from schemii.schemoo import ai_tools, models, routes, service, store
+from schemii.schemoo.catalog import ModelCatalogs, source_issues, source_token
+from schemii.schemoo.service import document
 
 
-def relation(name, **fields):
-    return SchemaObject(
+def relation(name, integers, **fields):
+    fields = {**dict.fromkeys(integers.split(), "integer"), **fields}
+    return schema.SchemaObject(
         namespace="main",
         kind="table",
         name=name,
         columns=tuple(
-            SchemaColumn(
+            schema.SchemaColumn(
                 name=c, data_type=t, family=t, nullable=c == "nullable", ordinal=i
             )
             for i, (c, t) in enumerate(fields.items(), 1)
         ),
-        primary_key=SchemaKey(columns=("id",), validated=True),
+        primary_key=schema.SchemaKey(columns=("id",), validated=True),
         unique_constraints=(
-            SchemaKey(columns=("tenant", "line"), validated=True),
-            SchemaKey(columns=("nullable",), validated=True),
+            schema.SchemaKey(columns=("tenant", "line"), validated=True),
+            schema.SchemaKey(columns=("nullable",), validated=True),
         )
         if name == "lines"
         else (),
     )
 
 
-def catalog(binding, denied=()):
-    live = SchemaModel(
-        engine=binding.identity.resource.backend,
+def readable(engine="postgresql", denied=None):
+    live = schema.SchemaModel(
+        engine=engine,
         namespace="main",
         database="db",
         fingerprint="current",
         objects=(
             relation(
                 "lines",
-                id="integer",
-                tenant="integer",
-                line="integer",
-                quantity="integer",
-                order_id="integer",
-                nullable="integer",
+                "id tenant line quantity order_id nullable",
                 note="text",
                 flag="boolean",
                 payload="json",
+                during="date_range",
             ),
-            relation("orders", id="integer", region="text", day="date", status="text"),
-            relation("tags", id="integer", line_id="integer"),
+            relation("orders", "id", region="text", day="date", status="text"),
+            relation("tags", "id line_id"),
         ),
     )
-    visible = ReadableSchema(
-        live,
-        frozenset(
-            (t.name, c.name)
-            for t in live.tables
-            for c in t.columns
-            if (t.name, c.name) not in denied
-        ),
-    ).visible()
-    adapter = dialect(live.engine)
-    assert isinstance(adapter, AnalyticsDialect)
-    return project_catalog(
-        live, visible, binding=binding, database="db", namespace="main", dialect=adapter
-    )
+    columns = frozenset((t.name, c.name) for t in live.tables for c in t.columns)
+    if denied:
+        columns = columns - {("lines", denied)}
+    return schema.ReadableSchema(live, columns)
 
 
 def field(table, column):
     return dict(table=table, column=column)
 
 
-def alternatives(*conditions):
-    return dict(alternatives=[dict(id="only", conditions=list(conditions))])
+def alternatives(*conditions, inputs=()):
+    return dict(
+        alternatives=[dict(id="only", conditions=list(conditions), inputs=list(inputs))]
+    )
 
 
 def action(operation, **args):
@@ -122,30 +97,41 @@ def edge(target, source_column, target_column="id"):
 
 
 class ModelMeasureTest(unittest.TestCase):
-    def setUp(self):
+    def connect(self, engine, parts=("db",)):
         self.connection = "pg_" + "a" * 32
-        identity = TargetIdentity(
-            TargetResource("postgresql", ("db",)),
-            "author",
-            self.connection,
-            2,
-            "reader",
-        )
+        resource = TargetResource(engine, parts)
+        identity = TargetIdentity(resource, "author", self.connection, 2, "reader")
         self.binding = TargetBinding("author", "schemoo", identity)
-        self.catalog = catalog(self.binding)
-        self.access = Mock(product="schemoo", requires_account=False)
+        self.access = Mock(product="schemoo", requires_account=False, assistant=False)
         self.access.for_product.return_value = self.access
         self.access.get.return_value = SimpleNamespace(
             owner_id="author", revision=2, database="db"
         )
         self.access.check_operation.return_value = self.binding
-        self.access.check_permissions.return_value = (self.binding, None)
+        self.rights = TargetPermissions(grant_revision=4)
+        self.access.check_permissions.return_value = (self.binding, self.rights)
         self.access.saved_binding.return_value = self.binding
-        self.repository = InMemoryModelRepository()
+        self.repository = store.InMemoryModelRepository()
         self.services = SimpleNamespace(
-            connections=self.access, models=self.repository, model_catalogs=Mock()
+            connections=self.access,
+            models=self.repository,
+            model_catalogs=ModelCatalogs(),
         )
-        self.services.model_catalogs.get.return_value = self.catalog
+        self.session = Mock()
+        source = readable(engine)
+        self.session.inspect_readable.return_value = source
+        self.session.inspect_catalog.return_value = source.schema
+        adapter = Mock(database="db", dialect=dialect(engine))
+        adapter.session.return_value = nullcontext(self.session)
+        self.access.use_operation.return_value = nullcontext(
+            SimpleNamespace(adapter=adapter)
+        )
+        self.catalog = self.services.model_catalogs.get(
+            self.services, "author", self.connection, "main"
+        )
+
+    def setUp(self):
+        self.connect("postgresql", ("host", 5432, "db"))
         self.request = Mock()
         self.request.app.state.services = self.services
         self.principal = Principal(user_id="author", authentication_source="session")
@@ -170,16 +156,12 @@ class ModelMeasureTest(unittest.TestCase):
             requirement="optional",
             **alternatives(self.condition),
         )
+        aliases = dict(order="orders", sale="lines", tag="tags", other="lines")
         self.rules: dict = dict(
             root="order",
             nodes=[
                 dict(id=alias, table=table, label=alias.title())
-                for alias, table in (
-                    ("order", "orders"),
-                    ("sale", "lines"),
-                    ("tag", "tags"),
-                    ("other", "lines"),
-                )
+                for alias, table in aliases.items()
             ],
             edges=[edge("order", "order_id"), edge("tag", "id", "line_id")],
             exposedFields=[
@@ -213,7 +195,9 @@ class ModelMeasureTest(unittest.TestCase):
         update = models.ModelUpdate(
             name=model.name, definition=definition, expected_revision=model.revision
         )
-        return replace_model_definition(self.services, "author", model.id, update)
+        return service.replace_model_definition(
+            self.services, "author", model.id, update
+        )
 
     def test_create_reopen_rename_layout_stale_omission_and_clear(self):
         created = self.create()
@@ -224,8 +208,8 @@ class ModelMeasureTest(unittest.TestCase):
             expected=self.binding,
             locked=None,
         )
-        self.assertTrue(self.services.model_catalogs.get.call_args.kwargs["fresh"])
-        with self.assertRaises(ModelNotFoundError):
+        self.session.inspect_readable.assert_called_once()
+        with self.assertRaises(store.ModelNotFoundError):
             self.repository.get("stranger", created.id)
         reopened = models.SchemooModel.model_validate_json(
             created.model_dump_json(by_alias=True)
@@ -234,21 +218,18 @@ class ModelMeasureTest(unittest.TestCase):
         self.assertEqual((reopened.owner_id, reopened.revision), ("author", 1))
         self.measure.update(label="Items", visibility="hidden")
         renamed = self.save(reopened, self.rules)
+        checked = self.access.check_operation.call_args.kwargs
+        self.assertEqual(checked["expected"], self.binding)
+        self.assertEqual(checked["expected_permissions"], self.rights)
         self.assertEqual(
             (renamed.revision, renamed.definition.measures[0].id), (2, "sold")
         )
-        with self.assertRaises(ModelConflictError):
+        with self.assertRaises(store.ModelConflictError):
             self.save(reopened, dict(self.rules, measures=[]))
-        moved = self.repository.update_layout(
-            "author",
-            created.id,
-            models.LayoutUpdate(
-                expected_revision=1,
-                layout=models.ModelLayout(
-                    positions=[models.ModelPosition(id="sale", x=1, y=2)]
-                ),
-            ),
-        )
+        point = models.ModelPosition(id="sale", x=1, y=2)
+        layout = models.ModelLayout(positions=[point])
+        move = models.LayoutUpdate(expected_revision=1, layout=layout)
+        moved = self.repository.update_layout("author", created.id, move)
         self.assertEqual((moved.revision, moved.layout_revision), (2, 2))
         self.rules.pop("measures")
         kept = self.save(moved, self.rules)
@@ -263,10 +244,10 @@ class ModelMeasureTest(unittest.TestCase):
         self.rules.pop("measures")
         old = self.create()
         self.assertNotIn("measures", document(old)["definition"])
-        before = plan_query(self.catalog, old.definition, old.explore)
+        before = service.plan_query(self.catalog, old.definition, old.explore)
         self.rules["measures"] = [self.measure]
         updated = self.save(old, self.rules)
-        after = plan_query(self.catalog, updated.definition, updated.explore)
+        after = service.plan_query(self.catalog, updated.definition, updated.explore)
         self.assertEqual(before.document, after.document)
         self.rules["scopes"].append(dict(id="draft", kind="conditional"))
         self.rules["root"] = ""
@@ -276,32 +257,46 @@ class ModelMeasureTest(unittest.TestCase):
             self.create()
 
     def test_projected_catalog_dialects_use_the_same_fact_proof(self):
-        definition = models.ModelDefinition.model_validate(self.rules)
         for engine in ("sqlite", "duckdb"):
             with self.subTest(engine=engine):
-                identity = replace(
-                    self.binding.identity, resource=TargetResource(engine, ("db",))
-                )
-                projected = catalog(replace(self.binding, identity=identity))
-                saved = with_source_contract(projected, definition)
+                self.connect(engine)
+                saved = self.create().definition
                 self.assertEqual(saved.measures[0].factKey, ["tenant", "line"])
 
     def test_denied_and_incomplete_catalog_cannot_create(self):
         self.access.check_operation.side_effect = ApiProblem(403, "denied", "Denied")
         with self.assertRaisesRegex(ApiProblem, "Denied"):
             self.create()
-        self.services.model_catalogs.get.assert_not_called()
+        self.session.inspect_readable.assert_not_called()
         self.access.check_operation.side_effect = None
         self.rules["sourceContract"] = dict(
             tables=[dict(name="lines", uniqueKeys=[["tenant", "line"]])]
         )
         for name in ("quantity", "tenant"):
-            self.services.model_catalogs.get.return_value = catalog(
-                self.binding, {("lines", name)}
-            )
+            self.session.inspect_readable.return_value = readable(denied=name)
             with self.subTest(name=name), self.assertRaises(ApiProblem):
                 self.create()
         self.assertEqual(self.repository.list("author"), [])
+
+    def test_private_writes_recheck_readability_on_the_pinned_profile(self):
+        saved = self.create()
+        self.session.inspect_readable.return_value = readable(denied="tenant")
+        self.rules.pop("measures")
+        ordinary = self.create()
+        self.assertEqual(
+            self.access.use_operation.call_args.args[2], TargetOperation.INSPECT_CATALOG
+        )
+        patch = models.ModelPatch(expected_revision=1, name="Changed")
+        with self.assertRaises(ApiProblem):
+            self.save(ordinary, dict(self.rules, measures=[self.measure]))
+        with self.assertRaises(ApiProblem):
+            service.patch_model_definition(self.services, "author", saved.id, patch)
+        with self.assertRaises(ApiProblem):
+            self.save(saved, self.rules)
+        call = self.access.use_operation.call_args
+        self.assertEqual(call.args[2], TargetOperation.INSPECT_READABLE)
+        self.assertEqual(call.kwargs["expected"], self.binding)
+        self.assertEqual(self.repository.get("author", saved.id), saved)
 
     def test_contract_rejects_duplicate_or_incomplete_measures(self):
         no_visibility = deepcopy(self.measure)
@@ -382,7 +377,7 @@ class ModelMeasureTest(unittest.TestCase):
         ):
             patch = models.ModelPatch.model_validate(dict(expectedRevision=1, **edit))
             with self.subTest(edit=edit), self.assertRaises(ApiProblem):
-                patch_model_definition(self.services, "author", saved.id, patch)
+                service.patch_model_definition(self.services, "author", saved.id, patch)
         for change in (
             dict(kind="conditional"),
             dict(rowBehavior="keep_unmatched"),
@@ -394,13 +389,29 @@ class ModelMeasureTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ApiProblem):
                 self.save(saved, dict(self.rules, scopes=[dict(self.scope, **change)]))
         self.assertEqual(self.repository.get("author", saved.id), saved)
-        updated = patch_model_definition(
+        updated = service.patch_model_definition(
             self.services,
             "author",
             saved.id,
             models.ModelPatch(expected_revision=1, name="Renamed"),
         )
         self.assertEqual(updated.definition.measures, saved.definition.measures)
+
+    def test_measure_scope_operands_and_parameter_shape(self):
+        bound = dict(table="order", column="status", parameterId="choice")
+        during = dict(table="sale", column="during", operator="range_contains_date")
+        choice = [dict(id="choice")]
+        for change in (
+            alternatives(dict(self.condition, operator="contains", value=5)),
+            alternatives(dict(during, value="2025-02-29")),
+            alternatives(bound, dict(bound, operator="in"), inputs=choice),
+        ):
+            self.scope.update(change)
+            with self.subTest(change=change), self.assertRaises(ApiProblem):
+                self.create()
+        valid = dict(during, value="2024-02-29")
+        self.scope.update(alternatives(bound, valid, inputs=choice))
+        self.create()
 
     def test_hidden_key_projection_drift_and_duplicate(self):
         saved = self.create()
@@ -436,17 +447,12 @@ class ModelMeasureTest(unittest.TestCase):
         with self.assertRaises(ApiProblem) as conflict:
             routes.duplicate_model(saved.id, stale, self.request, self.principal)
         self.assertEqual(conflict.exception.status_code, 409)
-        self.services.model_catalogs.get.return_value = replace(
-            self.catalog, document=live
-        )
+        self.session.inspect_readable.return_value = readable(denied="quantity")
         with self.assertRaises(ApiProblem):
             routes.duplicate_model(saved.id, copy, self.request, self.principal)
 
     def test_assistant_context_actions_and_replay_preserve_private_measures(self):
         saved = self.create()
-        self.services.model_catalogs.get.return_value = replace(
-            self.catalog, assistant=True
-        )
         for context in (
             ai_tools.selected_context(self.services, "author", saved.id),
             ai_tools.execute_action(

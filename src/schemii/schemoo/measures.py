@@ -1,9 +1,11 @@
 """Validate the grain and bindings of named measures against one readable catalog."""
 
+from datetime import datetime, timezone
+
 from .catalog import ModelCatalog
 from .joins import unique_keys
-from .prototype import PreparedPreview, validate_definition
-from .query import filter_values, validate_scalar
+from .prototype import PreparedPreview, resolve_parameter, validate_definition
+from .query import predicate
 
 
 _NUMERIC = {"integer", "numeric", "float"}
@@ -67,6 +69,7 @@ def _scope_nodes(
         },
     )
     result: dict[str, set[str]] = {}
+    today = datetime.now(timezone.utc).date().isoformat()
     for scope in scopes:
         if scope["kind"] != "required" or scope.get("rowBehavior") == "keep_unmatched":
             raise ValueError(
@@ -74,19 +77,21 @@ def _scope_nodes(
             )
         nodes: set[str] = set()
         for alternative in scope["alternatives"]:
-            if not alternative["conditions"]:
+            conditions = alternative["conditions"]
+            if not conditions:
                 raise ValueError("Every measure filter alternative needs a condition.")
-            for item in alternative["conditions"]:
+            values = {
+                p["id"]: resolve_parameter(p, conditions, {}, today)
+                for p in alternative["inputs"]
+            }
+            for item in conditions:
                 nodes.add(item["table"])
-                if (
-                    item.get("parameterId") is not None
-                    or item.get("compareColumn") is not None
-                ):
-                    continue
-                if item["operator"] in {"in", "not_in"}:
-                    filter_values(item.get("value"))
-                elif item["operator"] not in {"is_null", "not_null"}:
-                    validate_scalar(item.get("value"))
+                if (key := item.get("parameterId")) is not None:
+                    if values[key] is None:
+                        continue  # A runtime selection is still allowed.
+                    item = {**item, "value": values[key]}
+                # Use the planner's operand checks without rendering or running SQL.
+                predicate(item, None, [], catalog.dialect)
         result[scope["id"]] = nodes
     return result
 

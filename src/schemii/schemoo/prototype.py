@@ -102,19 +102,19 @@ def _parameter_value(value, kind, label, today):
 def resolve_parameter(parameter, conditions, supplied, today):
     """Parse one model input without a query. None means a runtime value is still needed."""
     key = parameter["id"]
-    value = supplied.get(key)
-    if value is None or value == "" or value == []:
-        value = parameter.get("defaultValue")
-    if value is None or value == [] or isinstance(value, str) and not value.strip():
-        return None
     kind, label = parameter.get("type", "text"), parameter.get("label", key)
     operators = [item.get("operator") for item in conditions
                  if item.get("parameterId") == key and item.get("operator") not in ("is_null", "not_null")]
     if kind == "source" and not operators:
         raise ValueError("Choose from source parameters need a source-column binding.")
-    if any(op in ("in", "not_in") for op in operators):
-        if any(op not in ("in", "not_in") for op in operators):
-            raise ValueError(f"{label} cannot bind to both single-value and IN comparisons; use separate parameters.")
+    multiple = any(op in ("in", "not_in") for op in operators)
+    if multiple and any(op not in ("in", "not_in") for op in operators):
+        raise ValueError(f"{label} cannot bind to both single-value and IN comparisons; use separate parameters.")
+    if (value := supplied.get(key)) in (None, "", []):
+        value = parameter.get("defaultValue")
+    if value in (None, []) or isinstance(value, str) and not value.strip():
+        return None
+    if multiple:
         return [_parameter_value(member, kind, label, today) for member in filter_values(value)]
     if isinstance(value, list):
         raise ValueError(f"{label} accepts one value; use IN to select multiple values.")

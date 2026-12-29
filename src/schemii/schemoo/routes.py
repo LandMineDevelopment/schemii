@@ -121,7 +121,8 @@ def create_model_from_source(services, owner, body: CreateRequest):
                 or not body.source_token.startswith(source_token_prefix(binding, body.namespace))):
             raise TargetChangedError()
     catalog = services.model_catalogs.get(
-        services, owner, body.connection_id, body.namespace, fresh=True, expected=binding)
+        services, owner, body.connection_id, body.namespace, fresh=True, expected=binding,
+        require_readable=bool(body.definition.measures))
     if ((body.database and body.database != catalog.document["database"])
             or (body.source_token is not None and body.source_token != source_token(binding, body.namespace, catalog.document))
             or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog.document["fingerprint"])):
@@ -161,10 +162,11 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
         connection = services.connections.get(principal.user_id, source.connection_id)
         if connection.database != source.database:
             raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
-        approval = model_write_access(services, principal.user_id, source)
-        if source.definition.measures:
-            catalog = model_catalog(services, principal.user_id, source, fresh=True,
-                                    expected=approval.binding if approval else None)
+        measured = bool(source.definition.measures)
+        approval = model_write_access(services, principal.user_id, source, measured=measured)
+        if measured:
+            catalog = model_catalog(services, principal.user_id, source, fresh=True, require_readable=True,
+                                    expected=approval.binding)
             with_source_contract(catalog, source.definition, source.definition)
         return services.models.duplicate(principal.user_id, model_id, body,
                                          require_account=services.connections.requires_account,
