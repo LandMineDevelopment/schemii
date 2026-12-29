@@ -693,7 +693,7 @@ export function createMigrationReviewController({
       state.plan = { ...plan, adoption, destination: migrationDestination(value) };
       if (adoption) {
         state.timer = setTimeout(() => {
-          if (current(version, workspaceId)) adoptionError(new Error("This review expired. Review the latest live changes."));
+          if (current(version, workspaceId)) finishAdoption({ error: new Error("This review expired. Review the latest live changes.") });
         }, Date.parse(plan.expiresAt) - Date.now());
       }
       state.columnTypeConversions = retainedConversionChoices(plan.columnTypeConversions, state.columnTypeConversions);
@@ -737,11 +737,13 @@ export function createMigrationReviewController({
     return true;
   }
 
-  function adoptionError(error) {
+  function finishAdoption({ result = null, error }) {
     closeRebuildHelp({ restoreFocus: false });
     clearAppliedMigrationReview(state);
     state.submitting = false;
     state.reloadDesign = true;
+    state.adoptionResult = result;
+    if (result) return refresh();
     handleReviewError(error);
     render();
   }
@@ -759,14 +761,9 @@ export function createMigrationReviewController({
       elements.status.focus();
       updateActions();
       const result = await saveAdoption(api, plan, beginRequest());
-      if (!current(version, plan.workspaceId)) return;
-      clearAppliedMigrationReview(state);
-      state.adoptionResult = result;
-      state.submitting = false;
-      state.reloadDesign = true;
-      await refresh();
+      if (current(version, plan.workspaceId)) await finishAdoption({ result });
     } catch (error) {
-      if (current(version, plan.workspaceId)) adoptionError(error);
+      if (current(version, plan.workspaceId)) finishAdoption({ error });
     } finally {
       // Browser history can switch workspaces even while the dialog is modal.
       if (version === state.version && context()?.workspace.id !== plan.workspaceId) elements.dialog.close();
