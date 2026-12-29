@@ -9,6 +9,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.metadata.models import Principal, get_current_principal
 
 from .models import (
+    MigrationAdoptionRequest,
     MigrationDriftResolution,
     MigrationDriftResolutionRequest,
     MigrationExecution,
@@ -88,6 +89,24 @@ def resolve_migration_drift(
 ) -> MigrationDriftResolution:
     """Pull or acknowledge every server-derived external-change conflict."""
 
+    try:
+        return _service(request).resolve_drift(principal.user_id, plan_id, body)
+    except MigrationServiceError as error:
+        raise _problem(error) from error
+
+
+@router.post(
+    "/migration-plans/{plan_id}/adoptions",
+    response_model=MigrationDriftResolution,
+    status_code=status.HTTP_201_CREATED,
+)
+def adopt_live_changes(
+    plan_id: str,
+    body: MigrationAdoptionRequest,
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+) -> MigrationDriftResolution:
+    """Synchronize the acknowledged live-only review without executing DDL."""
     try:
         return _service(request).resolve_drift(principal.user_id, plan_id, body)
     except MigrationServiceError as error:

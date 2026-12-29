@@ -348,9 +348,12 @@ class ProductConnectionAccess:
         deadline: float | None = None, cancel: ReadCancellation | None = None,
         check_access: Callable[[], None] | None = None, also: tuple[TargetOperation, ...] = (),
         require_schema: bool = False, custody: Assignment | None = None,
+        recheck_pin: Callable[[], LockedConnection | None] | None = None,
     ) -> AbstractContextManager[AuthorizedTarget]:
         """Bind the initiating actor, operation, approvals, profile and session."""
         if expected_password is not None and (expected is None or also or is_file_id(connection_id)):
+            raise TargetChangedError()
+        if recheck_pin is not None and (operation is not TargetOperation.MIGRATION_REVIEW or is_file_id(connection_id)):
             raise TargetChangedError()
 
         def decide(
@@ -360,6 +363,9 @@ class ProductConnectionAccess:
                 actor_id, connection_id, (operation, *also, *additional), expected=expected,
                 expected_revision=expected_revision, expected_permissions=permissions or expected_permissions,
                 write_session=write_session, check_access=check_access, require_schema=require_schema,
+                # Admission always resolves fresh metadata. During publication a
+                # review can reuse its writer cursor for each provider recheck.
+                locked=recheck_pin() if permissions is not None and recheck_pin is not None else None,
                 placement=placement,
             )
 

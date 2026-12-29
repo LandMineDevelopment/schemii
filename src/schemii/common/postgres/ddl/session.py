@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.ddl import (
@@ -40,6 +40,8 @@ from ..gateway import (
     ddl_search_path,
     quote_identifier,
 )
+from .adoption import locked_catalog
+from .catalog_snapshot import namespace_oid
 from .compiler import compile_migration_steps
 from .conversions import compile_conversion, conversion_candidates
 from ..transactions import current_transaction, physical_identity, transaction_status
@@ -64,6 +66,7 @@ class PostgresDDL:
         snapshot = gateway._catalog_snapshot(self._target, self._namespace)
         with snapshot as (lease, native):
             identity = physical_identity(gateway, lease, self._target.database)
+            identity["namespace_oid"] = namespace_oid(gateway, lease, self._namespace)
         schema = normalize(native, identity=binding.identity)
         self._scope.recheck()
         self._review = schema.fingerprint, identity
@@ -275,9 +278,14 @@ class PostgresDDL:
             order_differences=order_differences,
         )
         self._scope.recheck()
+        identity = review[1].copy()
+        if steps:
+            # Execution and transaction recovery share the database identity.
+            # Only metadata-only reviews also bind the namespace incarnation.
+            identity.pop("namespace_oid", None)
         return DDLPlan(
             binding=binding,
-            target_identity=review[1].copy(),
+            target_identity=identity,
             namespace=self._namespace,
             catalog_fingerprint=request.catalog.fingerprint,
             live=request.live,
@@ -294,6 +302,9 @@ class PostgresDDL:
             ),
         )
 
+    def lock_adoption(self, plan: DDLPlan) -> ContextManager[Callable[[], SchemaModel]]:
+        return locked_catalog(self._gateway, self._target, self._namespace, plan)
+
     def apply_ddl(
         self,
         plan: DDLPlan,
@@ -306,7 +317,7 @@ class PostgresDDL:
         if type(plan) is not DDLPlan or plan.namespace != self._namespace:
             raise TargetChangedError()
         binding.require_current(plan.binding)
-        if plan.blockers or any(
+        if not plan.steps or plan.blockers or any(
             item.validation_error or not item.strategy for item in plan.conversions
         ):
             raise CatalogValidationError()

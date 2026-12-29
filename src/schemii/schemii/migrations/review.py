@@ -61,6 +61,15 @@ def review_digest(
         "warnings": documents("warnings"),
         "blockingDifferences": documents("blocking_differences"),
     }
+    # Leave the signed document of existing DDL approvals and recovery receipts
+    # intact. Only an explicit adoption review authorizes this checkpoint.
+    if adoption := fields.get("adoption"):
+        document["adoption"] = {
+            "preview": adoption.model_dump(mode="json", by_alias=True),
+            "grant": authority.adoption_grant,
+            "baselineFingerprint": design_fingerprint(authority.baseline_content),
+            "expiresAt": fields["expires_at"].isoformat(),
+        }
     return hashlib.sha256(
         json.dumps(
             document,
@@ -100,8 +109,8 @@ def reviewed_ddl(
     record: PlanRecord, receipt: ExecutionRecord, binding: TargetBinding
 ) -> DDLPlan:
     """Reconstruct only the approved provider plan. Never accept client statements."""
-    plan, authority = record.plan, record.authority
-    identity = require_review(record, binding, receipt.confirmed_review_digest)
+    plan = record.plan
+    ddl = reviewed_plan(record, binding, receipt.confirmed_review_digest)
     if (
         receipt.owner_id != record.owner_id
         or receipt.execution.workspace_id != plan.workspace_id
@@ -110,13 +119,19 @@ def reviewed_ddl(
         or plan.conflicts
         or (
             any(step.destructive for step in plan.steps)
-            and not (authority.allow_destructive and receipt.destructive_confirmed)
+            and not (record.authority.allow_destructive and receipt.destructive_confirmed)
         )
         or (plan.external_changes and not receipt.external_changes_confirmed)
     ):
         raise MigrationServiceError(
             409, "migration_review_changed", "Migration review digest does not match"
         )
+    return ddl
+
+
+def reviewed_plan(record: PlanRecord, binding: TargetBinding, digest: str) -> DDLPlan:
+    plan, authority = record.plan, record.authority
+    identity = require_review(record, binding, digest)
     return DDLPlan(
         binding=binding,
         target_identity=identity,

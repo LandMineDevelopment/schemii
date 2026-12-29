@@ -2,18 +2,19 @@
 
 import json
 import sys
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from secrets import token_urlsafe
 from time import monotonic, sleep
 from unittest import TestCase
+from unittest.mock import patch
 
 import psycopg
-from fastapi.testclient import TestClient
 from psycopg import sql
 
 import adapter_fixtures as inputs
+from working_claims import application, claim_settings
 from working_reviews import stage
 
 from schemii.common.backends import BackendUnavailableError, TargetOperation, registry
@@ -26,6 +27,7 @@ from schemii.common.backends.design import (
 )
 from schemii.schemii.migrations.errors import MigrationServiceError
 from schemii.schemii.migrations.planner import catalog_design
+from schemii.schemii.migrations.repository import MigrationStorageUnavailableError, PostgresMigrationRepository
 from schemii.schemii.migrations.review import verified_design
 
 raises = TestCase().assertRaises
@@ -415,17 +417,61 @@ def exercise(db, request, connections, actor, profile, timings):
         assert again["complete"] and again["driftStatus"] == "none"
         assert not again["steps"] and not again["blockingDifferences"]
         assert decoys() == original
+        before = request("GET", path + "/design/snapshot")
+        alter = 'ALTER TABLE "A1.Live".items ALTER COLUMN label SET DEFAULT '
+        db.execute(alter + "'First'")
+
+        def adoption():
+            review = plan(path)
+            assert not review["applyCapable"] and not review["steps"]
+            change = review["adoption"]
+            assert change["namespace"] == EXISTING and change["connectionId"] == profile
+            assert change["designChanges"] == change["baselineChanges"]
+            endpoint = "/schemii/migration-plans/" + review["id"] + "/adoptions"
+            body = dict(expectedDesignRevision=review["designRevision"],
+                        reviewDigest=review["reviewDigest"], confirmExternalChanges=True)
+            return partial(request, "POST", endpoint, body), review
+
+        adopt, _ = adoption()
+        with ThreadPoolExecutor(1) as pool:
+            with db.transaction():
+                db.execute('LOCK TABLE "A1.Live".items IN ACCESS EXCLUSIVE MODE')
+                waiting = pool.submit(adopt, 409)
+                deadline = monotonic() + 3
+                while not db.execute("""SELECT 1 FROM pg_locks WHERE NOT granted
+                        AND relation='"A1.Live".items'::regclass AND mode='AccessShareLock'""").fetchone():
+                    assert not waiting.done() and monotonic() < deadline
+                    sleep(0.01)
+                db.execute(alter + "'Second'")
+            assert waiting.result()["error"]["code"] == "catalog_changed"
+        assert request("GET", path + "/design/snapshot") == before
+        adopt, reviewed = adoption()
+        witness = """SELECT d.oid,d.xmin,pg_get_expr(d.adbin,d.adrelid),i.xmin,i.*
+                     FROM pg_attrdef d JOIN "A1.Live".items i ON d.adrelid=i.tableoid"""
+        untouched = db.execute(witness).fetchall()
+        with patch.object(PostgresMigrationRepository, "_insert_baseline", side_effect=MigrationStorageUnavailableError()):
+            assert adopt(503)["error"]["code"] == "migration_metadata_unavailable"
+        assert request("GET", path + "/design/snapshot") == before
+        saved = adopt(201)
+        assert untouched and db.execute(witness).fetchall() == untouched
+        snapshot = request("GET", path + "/design/snapshot")
+        baseline = snapshot["history"]["baseline"]
+        assert baseline["revision"] == saved["baselineRevision"] == reviewed["baselineRevision"] + 1
+        assert snapshot["design"]["revision"] == reviewed["designRevision"] + 1
+        assert baseline["fingerprint"] == saved["designFingerprint"] == snapshot["design"]["fingerprint"]
+        table = next(t for t in snapshot["design"]["content"]["tables"] if t["name"] == "items")
+        assert table["columns"][1]["defaultExpression"] == untouched[0][2] == "'Second'::text"
+        final = plan(path)
+        assert final["catalogFingerprint"] == reviewed["catalogFingerprint"] and decoys() == original
+        assert final["complete"] and final["driftStatus"] == "none" and not final["steps"] and not final["adoption"]
 
 
 def check(api, origin, timings):
-    from schemii.main import app
-
     with stage(timings, "capabilities"):
         capabilities()
-    options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
-    with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
+    with claim_settings() as (env, root, login), application(origin, env) as (admin, user, _):
         user.portal = admin.portal
-        inputs.setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
+        inputs.setup_admin(api, admin, root)
         password = Path("/run/logins").read_text().splitlines()[0]
         target = dict(
             name="DDL",
@@ -436,12 +482,11 @@ def check(api, origin, timings):
             sslMode="disable",
         )
         profile = api(admin, "POST", "/admin/schemii-connections", target, 201)
-        login = dict(username="ddl-author", password=token_urlsafe())
         account = dict(**login, display_name="Author", **inputs.access(profile, managed=False))
         actor = api(admin, "POST", "/admin/accounts", account, 201)["id"]
         request = partial(api, user)
         request("POST", "/auth/login", login)
-        connections = app.state.services.connections.for_product("schemii")
+        connections = admin.app.state.services.connections.for_product("schemii")
         with psycopg.connect(
             host="127.0.0.1",
             port=5432,

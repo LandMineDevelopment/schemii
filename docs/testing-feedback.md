@@ -35,8 +35,11 @@ relevant check and record its result and elapsed time.
   `./start.sh --test-adapters --ddl` separately. This checks a saved SQL export
   into an empty schema and a reviewed migration of existing rows beside
   same-named objects in another schema. It verifies catalog bindings, refusals,
-  rollback, unchanged decoys and an empty second plan. Require exit zero,
-  a passed `ddl-roundtrip` report with `capabilities`, `source`, `export`,
+  rollback, unchanged decoys and an empty second plan. The convergence stage
+  also changes a default during a lock wait, verifies rollback on a failed
+  baseline save, then adopts the fresh review into durable metadata and checks
+  the target rows and default stayed intact. Require exit zero, a passed
+  `ddl-roundtrip` report with `capabilities`, `source`, `export`,
   `rollback`, `migration` and `convergence` timings, then a separate passed
   cleanup record. This adds no cases to the paired suite.
 - For persistent managed-file registration and analytics, use the prepared
