@@ -94,6 +94,17 @@ function inspect(focusOnly) {
 
 const viewport = width => ({ width, height: width === 390 ? 844 : 900 });
 
+async function settleLayout(page) {
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    // Give focus and layout a paint before testing for pending transitions.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  // Inherited colors can start new transitions on labels and SVG paths in later frames.
+  await page.waitForFunction(() => !document.getAnimations().some(motion =>
+    motion.playState === "running" && motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)));
+}
+
 async function populated(page, view) {
   const locate = page.locator.bind(page);
   const button = name => page.getByRole("button", { name, exact: true });
@@ -228,6 +239,7 @@ async function populated(page, view) {
   for (const width of [390, 1440]) {
     await page.setViewportSize(viewport(width));
     await readOnly.press("Tab");
+    await settleLayout(page);
     await expect(working).toBeFocused();
     assert.deepEqual(await page.evaluate(inspect), [], `${width}: workspace sources`);
   }
@@ -317,14 +329,7 @@ async function sweep(browser, width, mobile) {
     await Promise.all(reads.splice(0));
     await page.mouse.move(0, 0);
     if (!focused) await page.keyboard.press("Tab");
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-      // Give focus and layout a paint before testing for pending transitions.
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    });
-    // Inherited colors can start new transitions on labels and SVG paths in later frames.
-    await page.waitForFunction(() => !document.getAnimations().some(motion =>
-      motion.playState === "running" && motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)));
+    await settleLayout(page);
     // Keep both reads passive. Playwright's caret hiding restyles every input on each shot.
     const capture = () => page.screenshot({ animations: "allow", caret: "initial" });
     const image = await capture();
