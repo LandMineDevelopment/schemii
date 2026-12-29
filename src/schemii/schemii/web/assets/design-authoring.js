@@ -3,7 +3,7 @@ import { clearDraftErrorOnEdit, draftError } from "./draft-validation.js";
 import { installSortableList, reorderedValues } from "/assets/common/sortable.js";
 import { createIconButton } from "#common/ui.js";
 import {
-  alignRelationshipColumnTypes, createDesignRelationship,
+  alignRelationshipColumnTypes, createDesignRelationship, indexExpressionDraft,
   relationshipDraftFromColumns, relationshipDraftFromExisting,
   saveDesignCheck, saveDesignIndex, saveDesignKey, suggestDesignCheckName,
   suggestDesignIndexName, suggestDesignKeyName, toggleDesignIndexColumn,
@@ -37,6 +37,7 @@ export function createDesignAuthoring({
     designCheckAutoName: null,
     indexAuthoring: false,
     indexSelection: null,
+    designIndexSource: null,
     designIndexEditorId: null,
     designIndexTableId: null,
     designIndexColumnIds: [],
@@ -158,11 +159,7 @@ export function createDesignAuthoring({
 
   function reviewKeyAuthoring() {
     if (!local.keyAuthoring || !local.keySelection?.columnIds.length) return;
-    const draft = {
-      tableId: local.keySelection.tableId,
-      keyId: local.keySelection.keyId,
-      columnIds: [...local.keySelection.columnIds],
-    };
+    const draft = local.keySelection;
     setKeyAuthoring(false);
     openDesignKeyEditor(draft);
   }
@@ -194,24 +191,18 @@ export function createDesignAuthoring({
     });
   }
 
-  function setIndexAuthoring(enabled, {
-    tableId = null,
-    suggestedTableId = null,
-    indexId = null,
-    columnIds = null,
-  } = {}) {
+  function setIndexAuthoring(enabled, { table = null, index = null } = {}) {
     const active = Boolean(enabled && isDesignWorkspace() && state.design && !state.catalogLoading && !state.designSubmitting);
     if (active && local.relationshipAuthoring) setRelationshipAuthoring(false);
     if (active && local.keyAuthoring) setKeyAuthoring(false);
     local.indexAuthoring = active;
     if (active) {
-      const table = designTableById(tableId);
-      const index = table && indexId ? designIndexById(table.id, indexId) : null;
       local.indexSelection = {
-        tableId: table?.id || null,
-        suggestedTableId: index?.id ? null : designTableById(suggestedTableId)?.id || null,
+        source: state.design,
+        tableId: index ? table.id : null,
+        suggestedTableId: index ? null : table?.id || null,
         indexId: index?.id || null,
-        columnIds: [...(columnIds || index?.columnIds || [])],
+        columnIds: [...(index?.columnIds || [])],
       };
     } else {
       local.indexSelection = null;
@@ -231,16 +222,14 @@ export function createDesignAuthoring({
       showToast("Add a table before creating an index.");
       return;
     }
-    const table = tableId ? designTableById(tableId) : null;
-    if (indexId && (!table || !designIndexById(table.id, indexId))) {
+    const table = tableId ? designTableById(tableId) : selectedDesignTable();
+    const index = indexId ? table?.indexes.find(item => item.id === indexId) : null;
+    if (indexId && !index) {
       showToast("The selected index is no longer in this design.", { error: true });
       return;
     }
-    setIndexAuthoring(true, {
-      tableId: indexId ? table.id : null,
-      suggestedTableId: indexId ? null : table?.id || selectedDesignTable()?.id || null,
-      indexId,
-    });
+    setIndexAuthoring(true, { table, index });
+    if (indexId && local.indexAuthoring) elements.reviewKeyAuthoring.focus();
   }
 
   function toggleIndexAuthoring() {
@@ -265,13 +254,14 @@ export function createDesignAuthoring({
 
   function reviewIndexAuthoring() {
     if (!local.indexAuthoring || !(local.indexSelection?.tableId || local.indexSelection?.suggestedTableId)) return;
-    const draft = {
-      tableId: local.indexSelection.tableId || local.indexSelection.suggestedTableId,
-      indexId: local.indexSelection.indexId,
-      columnIds: [...local.indexSelection.columnIds],
-    };
+    const { source, tableId, suggestedTableId, indexId, columnIds } = local.indexSelection;
     setIndexAuthoring(false);
-    openDesignIndexEditor(draft);
+    if (source !== state.design) {
+      showToast("The design changed. Select the index columns again.", { error: true });
+      return;
+    }
+    if (indexId) canvas.select(tableId, { focus: true });
+    openDesignIndexEditor({ tableId: tableId || suggestedTableId, indexId, columnIds });
   }
 
   function reviewColumnAuthoring() {
@@ -291,19 +281,13 @@ export function createDesignAuthoring({
     local.designKeyAutoName = generated;
   }
 
-  function moveDesignKeyColumn(index, offset) {
-    const target = index + offset;
-    if (target < 0 || target >= local.designKeyColumnIds.length) return;
-    reorderDesignKeyColumns(index, target);
-  }
-
   function reorderDesignKeyColumns(fromIndex, toIndex) {
     local.designKeyColumnIds = reorderedValues(local.designKeyColumnIds, fromIndex, toIndex);
     renderDesignKeyColumns();
     updateGeneratedKeyName();
   }
 
-  function renderOrderedDesignColumns(container, table, columnIds, onMove, emptyCopy = null) {
+  function renderOrderedDesignColumns(container, table, columnIds, onReorder, emptyCopy = null) {
     const columns = new Map((table?.columns || []).map(column => [column.id, column]));
     replace(container);
     if (!columnIds.length && emptyCopy) {
@@ -332,8 +316,12 @@ export function createDesignAuthoring({
       });
       up.disabled = index === 0;
       down.disabled = index === columnIds.length - 1;
-      up.addEventListener("click", () => onMove(index, -1));
-      down.addEventListener("click", () => onMove(index, 1));
+      const move = target => {
+        onReorder(index, target);
+        container.children[target].querySelector("[data-sort-handle]").focus();
+      };
+      up.addEventListener("click", () => move(index - 1));
+      down.addEventListener("click", () => move(index + 1));
       container.append(element("div", { className: "design-key-column", dataset: { sortKey: column.id } }, [
         sortHandle,
         element("span", { className: "design-key-column-order", text: String(index + 1).padStart(2, "0") }),
@@ -350,7 +338,7 @@ export function createDesignAuthoring({
       elements.designKeyColumns,
       designTableById(local.designKeyTableId),
       local.designKeyColumnIds,
-      moveDesignKeyColumn,
+      reorderDesignKeyColumns,
     );
   }
 
@@ -366,7 +354,7 @@ export function createDesignAuthoring({
     replace(elements.designKeyStatus);
     local.designKeyEditorId = key?.id || null;
     local.designKeyTableId = table.id;
-    local.designKeyColumnIds = [...columnIds];
+    local.designKeyColumnIds = [...(columnIds ?? key.columnIds)];
     local.designKeyAutoName = null;
     elements.designKeyTitle.textContent = key ? `Edit ${key.name}` : "Confirm key";
     elements.saveDesignKeyButton.textContent = key ? "Save key" : "Create key";
@@ -395,7 +383,7 @@ export function createDesignAuthoring({
       const design = await replaceActiveDesign(result.content, { selectedTableId: tableId });
       if (!design) return;
       elements[`design${label}Dialog`].close();
-      canvas.select(tableId, { notify: true });
+      if (designTableById(tableId)) canvas.select(tableId, { notify: true, focus: true });
       showToast(`${editing ? "Updated" : "Created"} ${result[kind].name} in design revision ${design.revision}.`);
     } catch (error) {
       replace(status, conflictPanel(error));
@@ -538,43 +526,34 @@ export function createDesignAuthoring({
     local.designIndexAutoName = generated;
   }
 
-  function renderDesignIndexDependency(container, label, expression) {
-    const table = designTableById(local.designIndexTableId);
-    replace(container);
-    if (!table || !expression.trim()) {
-      container.append(element("span", { text: `${label}: none` }));
-      return;
-    }
-    const columnIds = new Set(expressionColumnIds(expression, table.columns));
-    const dependencies = table.columns.filter(column => columnIds.has(column.id));
-    container.append(element("strong", { text: `${label}:` }));
-    if (!dependencies.length) {
-      container.append(element("span", { text: "No table columns recognized" }));
-      return;
-    }
-    for (const column of dependencies) {
-      container.append(element("span", { className: "design-dependency-chip", text: column.name }));
+  const includedColumns = element("div", {
+    className: "design-index-included", attrs: { role: "group", "aria-label": "Included columns" },
+  });
+  elements.designIndexColumns.after(includedColumns);
+
+  function renderIndexColumnsUsed(container, label, names, ids, empty) {
+    replace(container, element("strong", { text: label }));
+    if (!ids.length) container.append(element("span", { text: empty }));
+    for (const id of ids) {
+      container.append(element("span", { className: "design-dependency-chip", text: names.get(id) }));
     }
   }
 
   function updateDesignIndexDraft() {
-    renderDesignIndexDependency(
-      elements.designIndexExpressionDependencies,
-      "Expression uses",
-      elements.designIndexExpression.value,
-    );
-    renderDesignIndexDependency(
-      elements.designIndexPredicateDependencies,
-      "Predicate uses",
-      elements.designIndexPredicate.value,
-    );
+    const table = designTableById(local.designIndexTableId);
+    if (!table) return;
+    const index = designIndexById(table.id, local.designIndexEditorId);
+    const names = new Map(table.columns.map(column => [column.id, column.name]));
+    for (const [label, input, container, sql, dependencies] of [
+      ["Expression uses", elements.designIndexExpression, elements.designIndexExpressionDependencies,
+        index?.expression, index?.expressionSourceColumnIds],
+      ["Predicate uses", elements.designIndexPredicate, elements.designIndexPredicateDependencies,
+        index?.predicate, index?.predicateColumnIds],
+    ]) {
+      const draft = indexExpressionDraft(input.value, table.columns, sql, dependencies);
+      renderIndexColumnsUsed(container, label, names, draft.columnIds, draft.text ? "No table columns recognized" : "None");
+    }
     updateGeneratedIndexName();
-  }
-
-  function moveDesignIndexColumn(index, offset) {
-    const target = index + offset;
-    if (target < 0 || target >= local.designIndexColumnIds.length) return;
-    reorderDesignIndexColumns(index, target);
   }
 
   function reorderDesignIndexColumns(fromIndex, toIndex) {
@@ -588,12 +567,12 @@ export function createDesignAuthoring({
       elements.designIndexColumns,
       designTableById(local.designIndexTableId),
       local.designIndexColumnIds,
-      moveDesignIndexColumn,
-      "No plain columns selected. Enter an expression below to create an expression-only index.",
+      reorderDesignIndexColumns,
+      "No column keys. The expression below defines the index.",
     );
   }
 
-  function openDesignIndexEditor({ tableId, indexId = null, columnIds = [] }) {
+  function openDesignIndexEditor({ tableId, indexId = null, columnIds }) {
     if (!isDesignWorkspace() || !state.design || state.catalogLoading) return;
     const table = designTableById(tableId);
     const index = indexId ? designIndexById(tableId, indexId) : null;
@@ -603,23 +582,33 @@ export function createDesignAuthoring({
     }
     elements.designIndexForm.reset();
     replace(elements.designIndexStatus);
+    local.designIndexSource = state.design;
     local.designIndexEditorId = index?.id || null;
     local.designIndexTableId = table.id;
-    local.designIndexColumnIds = [...columnIds];
+    local.designIndexColumnIds = [...(columnIds ?? index?.columnIds ?? [])];
     local.designIndexAutoName = null;
     elements.designIndexTitle.textContent = index ? `Edit ${index.name}` : "Create index";
     elements.saveDesignIndexButton.textContent = index ? "Save index" : "Create index";
     elements.designIndexTable.textContent = table.name;
     elements.designIndexName.value = index?.name || "";
-    elements.designIndexMethod.value = index?.method || "btree";
+    const method = elements.designIndexMethod;
+    method.querySelector("[data-existing-method]")?.remove();
+    if (index?.method && ![...method.options].some(option => option.value === index.method)) {
+      method.add(element("option", { text: index.method, attrs: { value: index.method }, dataset: { existingMethod: "" } }));
+    }
+    if (index?.method) method.value = index.method;
     elements.designIndexUnique.checked = index?.unique || false;
     elements.designIndexExpression.value = index?.expression || "";
     elements.designIndexPredicate.value = index?.predicate || "";
     renderDesignIndexColumns();
+    const included = index?.includeColumnIds ?? [];
+    includedColumns.hidden = !included.length;
+    renderIndexColumnsUsed(includedColumns, "INCLUDE", new Map(table.columns.map(c => [c.id, c.name])), included, "None");
     updateDesignIndexDraft();
     if (index) local.designIndexAutoName = null;
     openDialog(elements.designIndexDialog);
-    (index ? elements.designIndexExpression : elements.designIndexName).focus();
+    elements.designIndexForm.querySelector(".design-index-body").scrollTop = 0;
+    elements.designIndexName.focus();
   }
 
   async function submitDesignIndex(event) {
@@ -627,6 +616,7 @@ export function createDesignAuthoring({
     if (state.designSubmitting || !isDesignWorkspace() || !state.design) return;
     let result;
     try {
+      if (state.design !== local.designIndexSource) throw new Error("The design changed. Reopen the index before saving.");
       result = saveDesignIndex(state.design.content, {
         tableId: local.designIndexTableId,
         indexId: local.designIndexEditorId,
@@ -694,15 +684,14 @@ export function createDesignAuthoring({
     return designKeyById(elements.designRelationshipTarget.value, elements.designRelationshipKey.value);
   }
 
-  function renderRelationshipMappings(preferredSourceColumnIds = null) {
+  function renderRelationshipMappings(previous) {
     const source = designTableById(elements.designRelationshipSource.value);
     const target = designTableById(elements.designRelationshipTarget.value);
     const key = targetKey();
-    const previous = preferredSourceColumnIds || relationshipSourceColumns();
     replace(elements.designRelationshipMappings);
     if (!source || !target || !key) return;
     const targetColumns = new Map(target.columns.map(column => [column.id, column]));
-    const used = new Set();
+    const used = new Set(previous);
     key.columnIds.forEach((targetColumnId, index) => {
       const targetColumn = targetColumns.get(targetColumnId);
       const preferred = previous[index]
@@ -795,7 +784,7 @@ export function createDesignAuthoring({
     elements.designRelationshipForm.reset();
     replace(elements.designRelationshipStatus);
     local.designRelationshipEditorId = existing?.id || null;
-    local.designRelationshipAnchor = draft;
+    local.designRelationshipAnchor = { ...draft, design: state.design, mappings: new Map() };
     elements.designRelationshipTitle.textContent = existing ? `Edit ${existing.name}` : "Confirm relationship";
     elements.designRelationshipCopy.textContent = existing
       ? "Adjust the mapping and referential actions, or reselect both endpoints directly on the canvas."
@@ -821,14 +810,14 @@ export function createDesignAuthoring({
     elements.designRelationshipDeferred.checked = defaults?.initiallyDeferred ?? existing?.initiallyDeferred ?? false;
     elements.designRelationshipDeferred.disabled = !elements.designRelationshipDeferrable.checked;
     openDialog(elements.designRelationshipDialog);
+    elements.designRelationshipForm.querySelector(".design-relationship-body").scrollTop = 0;
     elements.designRelationshipName.focus();
   }
 
-  function editDesignRelationship(relationship) {
+  function editDesignRelationship(relationship, draft = null) {
     if (!relationship?.designId || state.designSubmitting) return;
-    let draft;
     try {
-      draft = relationshipDraftFromExisting(state.design.content, relationship.designId);
+      draft ??= relationshipDraftFromExisting(state.design.content, relationship.designId);
     } catch (error) {
       showToast(error.message, { error: true });
       return;
@@ -910,29 +899,21 @@ export function createDesignAuthoring({
     const anchor = local.designRelationshipAnchor;
     if (!anchor) return;
     try {
-      let draft;
-      if (anchor.targetColumnId) {
-        draft = relationshipDraftFromColumns(state.design.content, {
-          ...anchor,
-          targetKeyId: elements.designRelationshipKey.value,
-        });
-      } else {
-        const source = designTableById(anchor.sourceTableId);
-        const target = designTableById(anchor.targetTableId);
-        const key = target?.keys.find(item => item.id === elements.designRelationshipKey.value && ["primary", "unique"].includes(item.kind));
-        if (!source || !target || !key) throw new Error("The selected target key is no longer in this design.");
-        if (source.columns.length < key.columnIds.length) {
-          throw new Error(`The source table needs at least ${key.columnIds.length} columns to reference this composite key.`);
-        }
-        draft = {
-          ...anchor,
-          targetKeyId: key.id,
-          targetColumnIds: [...key.columnIds],
-        };
+      const source = designTableById(anchor.sourceTableId);
+      const key = targetKey();
+      if (!source || !key || !anchor.eligibleTargetKeyIds.includes(key.id)) {
+        throw new Error("The selected target key is no longer in this design.");
       }
-      local.designRelationshipAnchor = draft;
-      renderRelationshipMappings(draft.sourceColumnIds);
-      local.designRelationshipAnchor.sourceColumnIds = relationshipSourceColumns();
+      if (source.columns.length < key.columnIds.length) {
+        throw new Error(`The source table needs at least ${key.columnIds.length} columns to reference this composite key.`);
+      }
+      // Follow target IDs across key reordering, including edits made since opening.
+      const previous = relationshipSourceColumns();
+      anchor.targetColumnIds.forEach((id, i) => anchor.mappings.set(id, previous[i]));
+      anchor.targetKeyId = key.id;
+      anchor.targetColumnIds = [...key.columnIds];
+      const preferred = key.columnIds.map(id => anchor.mappings.get(id));
+      renderRelationshipMappings(preferred);
     } catch (error) {
       elements.designRelationshipKey.value = anchor.targetKeyId;
       replace(elements.designRelationshipStatus, draftError("relationship", error));
@@ -980,6 +961,7 @@ export function createDesignAuthoring({
     const relationshipId = local.designRelationshipEditorId;
     const editing = Boolean(relationshipId);
     try {
+      if (state.design !== local.designRelationshipAnchor?.design) throw new Error("The design changed. Reopen the relationship before saving.");
       relationship = editing
         ? updateDesignRelationship(state.design.content, relationshipId, designRelationshipValues())
         : createDesignRelationship(state.design.content, designRelationshipValues());
@@ -999,9 +981,10 @@ export function createDesignAuthoring({
     updateDesignControls();
     replace(elements.designRelationshipStatus, element("span", { text: "Validating and saving the relationship…" }));
     try {
-      const design = await replaceActiveDesign(content);
+      const design = await replaceActiveDesign(content, { selectedTableId: relationship.sourceTableId });
       if (!design) return;
       elements.designRelationshipDialog.close();
+      if (designTableById(relationship.sourceTableId)) canvas.select(relationship.sourceTableId, { focus: true });
       const typeCopy = aligned.changes.length
         ? ` Matched ${aligned.changes.length} foreign-key column type${aligned.changes.length === 1 ? "" : "s"}.`
         : "";
@@ -1054,6 +1037,8 @@ export function createDesignAuthoring({
   listen(elements.designIndexExpression, "input", updateDesignIndexDraft);
   listen(elements.designIndexPredicate, "input", updateDesignIndexDraft);
   listen(elements.designIndexDialog, "close", () => {
+    if (elements.designIndexDialog.open) return;
+    local.designIndexSource = null;
     local.designIndexEditorId = null;
     local.designIndexTableId = null;
     local.designIndexColumnIds = [];
@@ -1064,6 +1049,7 @@ export function createDesignAuthoring({
   listen(elements.designRelationshipKey, "change", remapRelationshipForSelectedKey);
   listen(elements.designRelationshipMappings, "change", renderRelationshipTypeAlignment);
   listen(elements.designRelationshipDialog, "close", () => {
+    if (elements.designRelationshipDialog.open) return;
     local.designRelationshipAnchor = null;
     local.designRelationshipAutoName = null;
     local.designRelationshipEditorId = null;
@@ -1073,17 +1059,11 @@ export function createDesignAuthoring({
     if (elements.designRelationshipDeferred.disabled) elements.designRelationshipDeferred.checked = false;
   });
 
-  function editConstraint(node) {
-    if (node.kind === "key") {
-      const key = designKeyById(node.tableId, node.objectId);
-      if (key) openDesignKeyEditor({ tableId: node.tableId, keyId: node.objectId, columnIds: key.columnIds });
-    }
-    if (node.kind === "check") openDesignCheckEditor({ tableId: node.tableId, checkId: node.objectId });
-    if (node.kind === "index") openDesignIndexEditor({ tableId: node.tableId, indexId: node.objectId });
-    if (node.kind === "relationship") {
-      const relationship = designRelationshipById(node.objectId);
-      if (relationship) openDesignRelationshipEditor(relationshipDraftFromExisting(state.design.content, relationship), { relationshipId: relationship.id });
-    }
+  function editConstraint({ kind, tableId, objectId, relationshipDraft }) {
+    if (kind === "key") openDesignKeyEditor({ tableId, keyId: objectId });
+    if (kind === "check") openDesignCheckEditor({ tableId, checkId: objectId });
+    if (kind === "index") openDesignIndexEditor({ tableId, indexId: objectId });
+    if (kind === "relationship") editDesignRelationship({ designId: objectId }, relationshipDraft);
   }
 
   return {
@@ -1099,6 +1079,7 @@ export function createDesignAuthoring({
     handleKeyColumnSelection, handleIndexColumnSelection, handleRelationshipColumnSelection,
     destroy() {
       bindings.abort();
+      includedColumns.remove();
       designKeyColumnSorter.destroy();
       designIndexColumnSorter.destroy();
       cancelColumnAuthoring();
