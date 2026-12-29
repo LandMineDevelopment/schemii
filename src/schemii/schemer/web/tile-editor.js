@@ -11,7 +11,7 @@ import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, isKpi
 function icon(name, label, onClick, disabled = false) {
   const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = onClick; button.disabled = disabled; return button;
 }
-export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext }) {
+export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext, saveLabel = 'Apply & run' }) {
   const current = structuredClone(tile);
   current.selections ||= {};
   current.detailFields ||= [];
@@ -155,7 +155,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
         && !window.confirm(total > 1 ? 'Discard all unsaved tile changes?' : 'Discard changes to this tile?')) return;
     dialog.close();
   }
-  const save = element('button', { type: 'button', className: 'ui-button primary', text: step < total ? 'Next repair' : 'Apply & run' });
+  const save = element('button', { type: 'button', className: 'ui-button primary', text: step < total ? 'Next repair' : saveLabel });
   save.onclick = async () => {
     if (pending) return;
     if (validate()) return;

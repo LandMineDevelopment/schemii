@@ -40,16 +40,23 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     } finally { saving.finish(); }
   }
 
-  async function updateDashboardModel() {
+  function updateDashboardModel() {
+    if (!report.dashboard || report.saving || !modelNeedsUpdate() || !report.editable) return;
+    const repairs = report.dashboard.tiles.filter(needsTileRepair);
+    if (repairs.length) configureTiles(repairs, saveModelUpdate, $('update-dashboard-model').textContent);
+    else void saveModelUpdate();
+  }
+
+  async function saveModelUpdate(tiles) {
     const origin = report.dashboard, source = report.model, version = report.editVersion;
-    if (!origin || report.saving || !modelNeedsUpdate() || !report.editable) return;
     const selections = structuredClone(report.selections);
     const saving = beginSave(); message('Validating this dashboard against the current model…');
     try {
       const context = await report.readContext(origin.id, saving.signal);
-      if (report.dashboard !== origin) return;
+      if (saving.signal.aborted || report.dashboard !== origin || report.model !== source) return;
       if (!context.permissions.edit) { revoke({ status: 403 }); return; }
       const patch = modelRevisionPatch(origin, source, context, selections);
+      if (tiles) patch.tiles = tiles;
       stopRuns();
       const saved = await persistDashboard(origin, source, patch);
       if (report.dashboard !== saved) return;
@@ -59,6 +66,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
         if (lostAccess(error)) { revoke(error); return; }
         report.renderHeading();
         message(`Dashboard was not updated. ${error.message}`);
+        if (tiles) throw error;
       }
     } finally { saving.finish(); }
   }
@@ -66,26 +74,39 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   function editTile(tile) {
     const { model, dashboard } = report;
     if (!model || report.saving) return;
-    // A PUT validates the whole dashboard. Stage any other legacy repairs
-    // locally so two invalid tiles can't prevent each other from being saved.
-    const tiles = new Map(dashboard.tiles.map(item => [item.id, item]));
+    if (modelNeedsUpdate() && dashboard.tiles.some(needsTileRepair)) {
+      const button = $('update-dashboard-model');
+      message(`Choose “${button.textContent}” to repair tiles and update the dashboard together.`);
+      button.focus();
+      return;
+    }
     const queue = [tile, ...dashboard.tiles.filter(item => item.id !== tile.id && needsTileRepair(item))];
+    configureTiles(queue, async (tiles, edited) => {
+      const saved = await update({ tiles });
+      if (saved !== report.dashboard) return;
+      renderTiles({ runId: queue.length === 1 ? edited.id : null });
+      if (queue.length > 1) void runAll();
+    });
+  }
+
+  // Stage repairs locally. Only the final step submits the whole dashboard,
+  // including a model change only when the author explicitly requested one.
+  function configureTiles(queue, submit, saveLabel) {
+    const { model, dashboard } = report;
+    const tiles = new Map(dashboard.tiles.map(item => [item.id, item]));
     function configure(index) {
-      if (signal.aborted || dashboard !== report.dashboard) return;
+      if (signal.aborted || dashboard !== report.dashboard || model !== report.model) return;
       openTileEditor({
         tile: queue[index], model, catalog: report.catalog, onLoadDomain: report.loadDomainOptions,
-        step: index + 1, total: queue.length,
+        step: index + 1, total: queue.length, saveLabel,
         onNext: edited => {
           tiles.set(edited.id, edited);
           configure(index + 1);
         },
-        onSave: async edited => {
-          if (dashboard !== report.dashboard) throw new Error('The dashboard changed. Reopen the tile to continue.');
+        onSave: edited => {
+          if (dashboard !== report.dashboard || model !== report.model) throw new Error('The dashboard or model changed. Reopen the tile to continue.');
           tiles.set(edited.id, edited);
-          const saved = await update({ tiles: [...tiles.values()] });
-          if (saved !== report.dashboard) return;
-          renderTiles({ runId: queue.length === 1 ? edited.id : null });
-          if (queue.length > 1) void runAll();
+          return submit([...tiles.values()], edited);
         },
       });
     }

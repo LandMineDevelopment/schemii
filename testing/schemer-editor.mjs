@@ -115,6 +115,48 @@ await offlineReport(response, async page => {
   assert.equal(dashboard.tiles[2].kind, 'aggregate');
   assert.equal(dashboard.tiles[2].measures[0].aggregate, 'none');
   await page.setViewportSize({ width: 1440, height: 900 });
+
+  // A compatible model update and all legacy repairs must share one guarded PUT.
+  const repaired = structuredClone(dashboard.tiles);
+  model.revision = 2;
+  dashboard.tiles[2].kind = 'kpi';
+  const extra = Array.from({ length: 63 }, (_, i) => ({ name: 'extra' + i, family: 'text' }));
+  columns.push(...extra);
+  dashboard.tiles[0].detailFields = extra.map(({ name }) => ({ table: 'o', column: name, aggregate: 'none' }));
+  const update = page.locator('#update-dashboard-model');
+  const submit = page.locator('.tile-editor').getByRole('button', { name: 'Update to v2' });
+  async function repairForUpdate() {
+    await update.press('Enter');
+    await page.getByRole('tab', { name: 'Drill-through columns' }).press('Enter');
+    await button('Turn off drill and clear columns').press('Enter');
+    await button('Next repair').press('Enter');
+    await expect(page.getByLabel('Tile title')).toHaveValue('By order');
+    await choose('Analytics view', 'Aggregation report');
+    assert.equal(held, null);
+  }
+  await page.reload();
+  await button('Edit By order').press('Enter');
+  await expect(update).toBeFocused();
+  await repairForUpdate();
+  dashboard.revision++; // A competing save after the repair dialog opened.
+  const original = structuredClone(dashboard);
+  await submit.press('Enter');
+  await expect(page.locator('.tile-editor [role=alert]')).toContainText('Refresh before updating');
+  await button('Cancel').press('Enter');
+  await expect(page.locator('.tile-editor')).toHaveCount(0);
+  assert.equal(held, null);
+  assert.deepEqual(dashboard, original);
+  await page.reload();
+  await repairForUpdate();
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/update.png' });
+  await submit.press('Enter');
+  await finishSave();
+  assert.equal(dashboard.expectedRevision, original.revision);
+  assert.equal(dashboard.revision, original.revision + 1);
+  assert.equal(dashboard.modelRevision, 2);
+  assert.deepEqual(dashboard.tiles, repaired);
+  await expect(update).toBeHidden();
+
   await button('Rename dashboard').click();
   await page.getByLabel('Dashboard name').fill('Current dashboard');
   await button('Save name').click();
