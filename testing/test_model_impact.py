@@ -448,14 +448,15 @@ class ImpactTest(DashboardFixture):
             )
         )
         result = self.review(self.draft)
-        self.assertIn(
-            ("scope_changed", "/selections/new"), findings(result.dashboards[0])
-        )
+        self.assertIn(("scope_changed", "/selections/new"), findings(result.dashboards[0]))
         self.assertFalse(result.dashboards[0].tiles[0].issues)
         self.assertIn(
             ("required_input", "/explore/selections/new/values/count"),
             findings(result.previews[0]),
         )
+        self.draft["scopes"][-1].update(kind="conditional", rowBehavior="require_matching")
+        tile = self.review(self.draft).dashboards[0].tiles[0]
+        self.assertIn(("required_input", "/selections/new/values/count"), findings(tile))
 
     def test_incomplete_proposal_and_overflow_are_never_reported_as_complete(self):
         self.rules["calculations"] = [calculation("share", "sold")]

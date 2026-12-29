@@ -32,9 +32,10 @@ from .service import check_delivery
 from .tile_measures import validation_selections
 from .tile_queries import tile_report_query
 from .time_analysis import validate_time_analysis
+from .viewer import dashboard_prompts
 
 
-def _tile(analysis, dashboard, tile, controls_valid):
+def _tile(analysis, dashboard, tile, prompts):
     review = BindingReview(analysis)
     for key, selection in tile.selections.items():
         if not tile_scope(analysis.scopes.get(key)):
@@ -49,8 +50,8 @@ def _tile(analysis, dashboard, tile, controls_valid):
     # Missing prompts are valid while authoring. Use the same validation-only
     # typed operands as publication, never defaults inferred from query data.
     selections = {}
-    if controls_valid and review.can_plan:
-        selections = validation_selections(analysis.scopes.values(), dashboard, tile)
+    if prompts is not None and review.can_plan:
+        selections = validation_selections(prompts, dashboard, tile)
     explore = tile_report_query(dashboard, tile, selections).explore
     fields = {
         "dimensions": tile.dimensions,
@@ -62,7 +63,7 @@ def _tile(analysis, dashboard, tile, controls_valid):
         review.add(
             "invalid_kpi", "/measures/0", "Choose a scalar aggregation for this KPI."
         )
-    if review.can_plan and controls_valid:
+    if review.can_plan and prompts is not None:
         try:
             original = validate_output(analysis.planner, tile, query)
         except ApiProblem as error:
@@ -150,9 +151,12 @@ def _dashboard(analysis, dashboard, maximum):
             "/tiles",
             f"Reduce this dashboard to {maximum} tiles or fewer.",
         )
-    tiles = [
-        _tile(analysis, dashboard, tile, controls_valid) for tile in dashboard.tiles
-    ]
+    prompts = (
+        dashboard_prompts(analysis.definition, dashboard, analysis.planner.catalog)
+        if controls_valid
+        else None
+    )
+    tiles = [_tile(analysis, dashboard, tile, prompts) for tile in dashboard.tiles]
     result = DashboardImpact(
         id=dashboard.id,
         name=dashboard.name,
