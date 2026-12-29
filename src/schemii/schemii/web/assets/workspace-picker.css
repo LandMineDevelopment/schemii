@@ -5,32 +5,6 @@
 .workspace-import-review li strong { color: #d9dee6; overflow-wrap: anywhere; white-space: normal; }
 .workspace-import-review li span { color: var(--muted); font-size: 12px; }
 
-/* Preserve the platform picker and keyboard handling while allowing its
-   selected label to wrap, even for long organization-managed profiles. */
-.workspace-profile-picker {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  min-height: 36px;
-  align-items: center;
-  gap: 9px;
-  padding: 7px 11px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  color: var(--text);
-  background: var(--bg);
-  overflow-wrap: anywhere;
-  line-height: 1.45;
-  font-size: var(--ui-type-control);
-}
-.workspace-profile-picker::after { content: ""; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(45deg); }
-.workspace-profile-picker:focus-within { border-color: var(--accent); box-shadow: var(--focus); }
-.workspace-profile-picker #workspace-connection { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; opacity: 0; }
-@media (forced-colors: active) {
-  .workspace-profile-picker #workspace-connection { position: static; opacity: 1; }
-  #workspace-profile-name, .workspace-profile-picker::after { display: none; }
-}
-
 .workspace-welcome {
   width: min(430px, 100%);
   padding: clamp(18px, 4vw, 32px);
@@ -51,19 +25,19 @@
 #workspaces-title { margin-right: auto; }
 .workspace-picker {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(310px, 1fr);
+  grid-template-columns: minmax(315px, 1fr) minmax(0, 1.45fr);
   min-height: 0;
   background: var(--canvas);
 }
 .workspace-picker h3 { margin: 0; font-size: 15px; letter-spacing: -.015em; line-height: 30px; }
 .workspace-library, #workspace-form { display: grid; min-width: 0; min-height: 0; padding: 20px; }
 .workspace-library { grid-template-rows: auto auto minmax(0, 1fr); gap: 12px; }
-.workspace-library header { display: flex; justify-content: space-between; align-items: center; }
+.workspace-picker header { display: flex; justify-content: space-between; align-items: center; }
 #workspaces-count { padding-left: 4px; color: var(--muted); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .workspace-search { position: relative; }
 .workspace-library:has(.workspace-search[hidden]) { grid-template-rows: auto minmax(0, 1fr); }
 .workspace-search svg { position: absolute; top: 50%; left: 12px; width: 17px; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
-#workspace-filter, #workspace-name, .workspace-rename-form input {
+#workspace-filter, #workspace-form input, .workspace-rename-form input {
   width: 100%;
   min-width: 0;
   min-height: 40px;
@@ -88,7 +62,7 @@
 .workspace-row:last-child { border: 0; }
 .workspace-row:is(:hover, :focus-within) { background: var(--panel); border-radius: var(--radius-sm); }
 .workspace-row > svg { width: 32px; padding: 6px; color: var(--accent); background: var(--accent-bg); border-radius: var(--radius); }
-.workspace-row.postgres > svg { color: var(--blue); background: rgb(var(--blue-rgb) / 12%); }
+.workspace-row.connected > svg { color: var(--blue); background: rgb(var(--blue-rgb) / 12%); }
 .workspace-summary { display: grid; gap: 4px; overflow-wrap: anywhere; line-height: 1.4; }
 .workspace-summary strong { font-size: 14px; }
 .workspace-summary strong span { margin-left: 8px; color: var(--green); font-size: 11px; font-weight: 600; }
@@ -103,48 +77,87 @@
 
 #workspace-form {
   align-content: start;
-  gap: 14px;
-  border-left: 1px solid var(--line);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  border-right: 1px solid var(--line);
   background: var(--panel);
   overflow-y: auto;
+  overflow-wrap: anywhere;
 }
-#workspace-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-#workspace-form #workspace-mode {
+#workspace-choices, #workspace-name-field, #workspace-target, #workspace-namespace-picker {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 4px;
-}
-#workspace-mode label {
-  position: relative;
-  padding: 10px 3px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  text-align: center;
+  min-width: 0;
+  gap: 10px;
   font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
+}
+#workspace-sources {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  margin: -5px;
+  padding: 5px;
+  max-height: min(400px, 46dvh);
+  overflow-y: auto;
+  list-style: none;
+  scroll-padding: 5px;
+}
+.workspace-source {
+  display: flex;
+  overflow-wrap: anywhere;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  text-align: left;
+  line-height: 1.4;
   cursor: pointer;
 }
-#workspace-mode label:hover { color: var(--text); }
-#workspace-mode input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; margin: 0; }
-#workspace-mode label:has(:checked) { color: var(--accent-bright); border-color: var(--accent-line); background: var(--accent-bg); }
-#workspace-mode label:has(:focus-visible) { border-color: var(--accent); box-shadow: var(--focus); }
-#workspace-name-field, #workspace-target, #workspace-profiles, #workspace-namespace-picker { display: grid; gap: 8px; font-size: 13px; }
-#workspace-database { font: 12px var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
-#workspace-namespace-picker { margin-top: 8px; }
-#workspace-form p, #workspace-form-status { margin: 2px 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
-#workspace-form-status:empty, #workspace-database:empty { display: none; }
+.workspace-source > span:first-of-type {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.workspace-source strong { font-size: 14px; }
+.workspace-source small { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+.workspace-source svg { width: 17px; flex: none; color: var(--muted); }
+.workspace-engine {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--blue);
+  background: rgb(var(--blue-rgb) / 12%);
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  font-size: 11px;
+  font-weight: 650;
+}
+#workspace-local { border-style: dashed; background: transparent; }
+#workspace-local svg { color: var(--accent); }
+.workspace-source:enabled:is(:hover, :focus-visible), #workspace-local:is(:hover, :focus-visible) {
+  background: var(--panel-3);
+  border-color: var(--accent);
+}
+.workspace-source:enabled:is(:hover, :focus-visible) svg { color: var(--accent-bright); }
+.workspace-source:disabled { color: var(--muted); cursor: not-allowed; }
+.workspace-unavailable { margin-left: auto; color: var(--warning); font-size: 12px; font-weight: 600; }
+#workspace-back { justify-self: start; }
+#workspace-target { margin: 0; padding: 0; border: 0; }
+#workspace-selected { padding: 0 0 12px; font-weight: 600; line-height: 1.5; }
+#workspace-form p, #workspace-form-status, #workspace-source-status { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+#workspace-form-status:empty, #workspace-source-status:empty { display: none; }
 #create-workspace-button, #workspace-manage-connections { min-height: 40px; }
 
 @media (max-width: 780px), (max-height: 510px) {
   .workspace-picker { display: block; overflow-y: auto; }
   .workspace-library, #workspace-form { padding: 16px; }
   #workspaces-list { min-height: 0; max-height: min(265px, 32dvh); }
-  #workspace-form { border: 0; border-top: 1px solid var(--line); }
+  #workspace-form { border: 0; border-bottom: 1px solid var(--line); overflow: visible; }
+  #workspace-sources { max-height: min(320px, 38dvh); }
 }
 @media (max-width: 600px) {
   #workspaces-dialog { --compact-size: 40px; --control-size: 42px; }
@@ -155,11 +168,8 @@
   .workspace-row > svg { align-self: start; }
   .workspace-actions { grid-column: 2; }
   .workspace-actions .ui-button { flex: 1; }
-  .workspace-profile-picker, #workspace-namespace-picker input { min-height: 42px; }
+  #workspace-form input { min-height: 42px; font-size: 16px; }
   .workspace-welcome .ui-button { flex: 1 0 auto; min-height: 42px; }
-}
-
-@media (max-width: 600px) {
   #workspaces-dialog .ui-dialog__head:has(#open-working:not([hidden])) {
     display: grid;
     grid-template-columns: 1fr 1fr;

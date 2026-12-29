@@ -65,30 +65,32 @@ function controls(t) {
   return get;
 }
 
-function picker(t, api, source = "detached", navigationIssue = () => null) {
+function picker(t, api, navigationIssue = () => null) {
   const get = controls(t);
   get("workspace-filter").parent = get("search");
-  get("workspace-form").elements = { source: { value: source } };
-  const connection = { id: "db", revision: 1, name: "Mercury", canInspect: true };
+  const connection = { id: "db", revision: 1, name: "Mercury", canInspect: true, available: true,
+    mode: "server", backend: "postgresql", database: "books", host: "books.example", port: 5432 };
+  const inspected = [];
   const workspace = { id: "a", name: "Orders", revision: 1, connectionId: "db" };
   const state = { workspaces: [workspace], connections: [connection], activeWorkspace: workspace, design: { revision: 15 } };
   const controller = createWorkspacePicker({
     state, api, openConnections() {}, openDialog: dialog => { dialog.open = true; }, loadConnections() {},
-    snapshots: { refresh() {} }, working: { refresh() {} }, navigationIssue, flushLayoutBeforeTransition: async () => true,
+    snapshots: { refresh() {}, inspect(item) { inspected.push(item); } }, working: { refresh() {} }, navigationIssue, flushLayoutBeforeTransition: async () => true,
   });
   controller.openWorkspaces();
-  return { get, state, controller };
+  controller.renderWorkspaceConnectionOptions({});
+  return { get, state, controller, inspected };
 }
 
-for (const source of ["detached", "postgres"]) {
+for (const source of ["local", "server"]) {
   test(`${source} workspace submission respects editor blocks before and after flushing layout`, async t => {
     let writes = 0, issue = "Unsaved table";
     const write = () => { writes++; };
     const { get, controller } = picker(t, {
-      createWorkspace: write, openPostgresWorkspace: write,
+      createWorkspace: write, openSchemaWorkspace: write,
       listConnectionNamespaces: async () => ({ connectionId: "db", connectionRevision: 1, namespaces: [{ name: "public" }] }),
-    }, source, () => issue);
-    controller.renderWorkspaceConnectionOptions({});
+    }, () => issue);
+    (source === "local" ? get("workspace-local") : get("workspace-sources").querySelector("button")).click();
     await Promise.resolve();
     get("workspace-name").value = "Orders draft";
     for (const duringFlush of [false, true]) {
@@ -104,15 +106,81 @@ for (const source of ["detached", "postgres"]) {
   });
 }
 
+test("New workspace immediately offers each authorized source and keeps local creation usable through discovery failures", t => {
+  const { get, controller, state, inspected } = picker(t, {});
+  const file = { id: "file_one", mode: "read_only", generation: "9", backend: "sample", database: "notes",
+    name: "Mercury", revision: 2, namespace: "library", available: true, canInspect: true };
+  state.connections.push(file, { ...file, id: "file_two", canInspect: false, available: false });
+  controller.renderWorkspaceConnectionOptions({});
+  const list = get("workspace-sources");
+  const [server, diagram, unavailable] = list.children.map(row => row.querySelector("button"));
+  assert.equal(get("workspace-choices").hidden, false);
+  assert.deepEqual(get("workspace-source-status").children, ["3 saved connections · 1 unavailable"]);
+  assert.equal(get("create-workspace-button").disabled, true);
+  assert.match(server.getAttribute("aria-label"), /Mercury, postgresql, books.example:5432 · books/);
+  assert.match(diagram.getAttribute("aria-label"), /Mercury · file_one, sample, Read-only · library · Gen 9 · notes, Open snapshot diagram/);
+  assert.equal(diagram.getAttribute("aria-haspopup"), "dialog");
+  assert.equal(unavailable.disabled, true);
+  assert.match(unavailable.getAttribute("aria-label"), /Mercury · file_two, sample, .*Unavailable/);
+  unavailable.click();
+  diagram.click();
+  assert.deepEqual(inspected, [file]);
+  controller.renderWorkspaceConnectionOptions({ loading: true });
+  assert.ok(list.hidden);
+  diagram.click();
+  controller.renderWorkspaceConnectionOptions({ error: new Error("Disconnected") });
+  assert.equal(get("workspace-source-status").querySelector("button").textContent, "Retry");
+  get("workspace-local").click();
+  assert.equal(document.activeElement, get("workspace-name"));
+  get("workspace-name").value = "Draft";
+  state.connections = [];
+  controller.renderWorkspaceConnectionOptions({});
+  get("workspace-back").click();
+  assert.equal(document.activeElement, get("workspace-local"));
+  assert.equal(get("workspace-manage-connections").hidden, false);
+  assert.equal(get("workspace-name").value, "Draft");
+  diagram.click();
+  assert.deepEqual(inspected, [file]);
+});
+
+test("keyboard schema choice and Back keep focus and ignore late or revoked selections", async t => {
+  const pending = [];
+  const { get, controller, state } = picker(t, {
+    listConnectionNamespaces: () => new Promise(resolve => pending.push(resolve)),
+  });
+  const server = get("workspace-sources").querySelector("button");
+  const back = get("workspace-back");
+  const input = get("workspace-namespace-picker").querySelector("input");
+  const result = names => ({ connectionId: "db", connectionRevision: 1, namespaces: names.map(name => ({ name })) });
+  server.click();
+  assert.equal(document.activeElement, back);
+  back.click();
+  assert.equal(document.activeElement, server);
+  server.click();
+  pending[1](result(["public", "store"]));
+  await Promise.resolve();
+  input.dispatchEvent(new Event("focus"));
+  for (const key of ["ArrowDown", "Enter"]) input.dispatchEvent(Object.assign(new Event("keydown"), { key }));
+  assert.equal(input.value, "store");
+  pending[0](result(["stale"]));
+  await Promise.resolve();
+  assert.equal(input.value, "store");
+  state.connections = [];
+  controller.renderWorkspaceConnectionOptions({});
+  assert.equal(get("workspace-choices").hidden, false);
+  assert.equal(get("create-workspace-button").disabled, true);
+  assert.equal(input.value, "");
+});
+
 test("an unmatched schema cannot submit the default or last explicit selection", async t => {
   const opened = [];
   const { get, controller } = picker(t, {
     listConnectionNamespaces: async () => ({
       connectionId: "db", connectionRevision: 1, namespaces: [{ name: "public" }, { name: "bookstore" }],
     }),
-    openPostgresWorkspace: async request => { opened.push(request.namespace); throw new Error("No write"); },
-  }, "postgres");
-  controller.renderWorkspaceConnectionOptions({});
+    openSchemaWorkspace: async request => { opened.push(request.namespace); throw new Error("No write"); },
+  });
+  get("workspace-sources").querySelector("button").click();
   await Promise.resolve();
   const input = get("workspace-namespace-picker").querySelector("input");
   assert.equal(input.value, "public");
@@ -125,7 +193,7 @@ test("an unmatched schema cannot submit the default or last explicit selection",
     document.dispatchEvent(new Event("pointerdown"));
     input.dispatchEvent(new Event("change"));
     assert.equal(input.value, "unknown_core_xyz");
-    assert.equal(input.validationMessage, "Choose a listed value for PostgreSQL schema.");
+    assert.equal(input.validationMessage, "Choose a listed value for Schema.");
     // Returning to this tab refreshes discovery before the next submission.
     controller.renderWorkspaceConnectionOptions({ loading: true });
     controller.renderWorkspaceConnectionOptions({});

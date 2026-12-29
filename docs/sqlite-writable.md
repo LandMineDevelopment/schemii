@@ -129,10 +129,12 @@ direct grant. Row editing grants none of these additional permissions.
 - **Import data** (`allow_import`) covers import review, execution and
   status independently of schema permissions.
 
-In **Workspaces → File diagrams**, choose **Inspect** beside the working
-copy or **Open** its saved diagram. Each rebuild or batch needs its own
-review and durable PostgreSQL receipt. Enable browser storage so Schemii
-can retain the operation ID if the request is interrupted.
+In **Workspaces → New workspace**, choose the connection marked **SQLite**
+and **Working copy** to inspect its current schema. To reopen an earlier
+diagram, choose **File diagrams → Saved diagrams** and select **Open**.
+Each rebuild or batch needs its own review and durable PostgreSQL receipt.
+Enable browser storage so Schemii can retain the operation ID if the request
+is interrupted.
 
 Both operations check the whole database. Limits include a 4 MiB input
 file, 1,000 rows across all tables, 63 declared columns per table, 64 KiB

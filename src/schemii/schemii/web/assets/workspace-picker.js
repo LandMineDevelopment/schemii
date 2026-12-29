@@ -2,7 +2,7 @@ import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
 import { createSearchableSelect } from "#common/searchable-select.js";
 import { closeDetailsMenus, createIconButton, createIconElement } from "#common/ui.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { sourceLabels } from "./workspace-state.js";
+import { publicText, sourceCount, sourceDescriptions } from "./workspace-sources.js";
 
 const byId = id => document.getElementById(id);
 
@@ -38,10 +38,16 @@ export function createWorkspacePicker({
   const submit = byId("create-workspace-button");
   const status = byId("workspace-form-status");
   const nameInput = byId("workspace-name");
-  const connection = byId("workspace-connection");
+  const choices = byId("workspace-choices");
+  const sourceList = byId("workspace-sources");
+  const sourceStatus = byId("workspace-source-status");
+  const refresh = byId("reload-workspace-sources");
+  const localDesign = byId("workspace-local");
+  const back = byId("workspace-back");
+  const buttons = new Map();
   const target = byId("workspace-target");
   const schema = createSearchableSelect({
-    label: "PostgreSQL schema", options: [], required: true, preserveInvalidInput: true,
+    label: "Schema", options: [], required: true, preserveInvalidInput: true,
     noResultsText: "No matching schemas",
   });
   byId("workspace-namespace-picker").append(schema.root);
@@ -54,6 +60,7 @@ export function createWorkspacePicker({
   let loadError = null;
   let submitting = false;
   let sources = { loading: true };
+  let labels = new Map();
   let selectedProfile = null;
   let needsDefaultSchema = true;
 
@@ -89,8 +96,10 @@ export function createWorkspacePicker({
 
   function describe(workspace) {
     if (!workspace.connectionId) return "Local design";
-    const label = profile(workspace.connectionId)?.name || "Unavailable connection";
-    return `PostgreSQL · ${label} · ${workspace.database}.${workspace.namespace}`;
+    const label = labels.get(workspace.connectionId);
+    const source = label ? `${label.engine} · ${label.name}` : sources.loading ? "Checking connection…" : "Unavailable connection";
+    const target = [publicText(workspace.database), publicText(workspace.namespace)].filter(Boolean).join(".");
+    return [source, target].filter(Boolean).join(" · ");
   }
 
   function renderWorkspaces() {
@@ -139,7 +148,7 @@ export function createWorkspacePicker({
 
   function workspaceRow(workspace) {
     const current = workspace.id === state.activeWorkspace?.id;
-    const card = element("article", { className: workspace.connectionId ? "workspace-row postgres" : "workspace-row" });
+    const card = element("article", { className: workspace.connectionId ? "workspace-row connected" : "workspace-row" });
     const heading = element("strong", { text: workspace.name });
     if (current) heading.append(element("span", { text: "Current" }));
     const description = element("span");
@@ -248,28 +257,22 @@ export function createWorkspacePicker({
   }
 
   function syncSubmit() {
-    submit.hidden = !target.hidden && !manage.hidden;
-    submit.disabled = submitting || (!target.hidden && (schema.input.disabled || !schema.getValue()));
+    submit.hidden = !choices.hidden;
+    submit.disabled = submitting || submit.hidden || (!target.hidden && (schema.input.disabled || !schema.getValue()));
     submit.textContent = submitting ? "Opening…" : target.hidden ? "Create design" : "Open schema";
   }
 
   async function loadSchemas() {
+    const selected = selectedProfile;
+    if (!selected || sources.loading || sources.error) return;
     const request = schemas.begin();
-    const selected = profile(connection.value);
-    if (selected?.id !== selectedProfile?.id || selected?.revision !== selectedProfile?.revision) {
-      schema.setValue("");
-      schema.setOptions([]);
-      needsDefaultSchema = true;
-    }
-    selectedProfile = selected;
-    replace(status);
-    byId("workspace-profile-name").textContent = selected ? sourceLabels(state.connections)(selected) : "Select a connection";
-    byId("workspace-database").textContent = selected ? `Database · ${selected.database} · ${selected.username}@${selected.host}:${selected.port}` : "";
+    const { name, engine, source } = labels.get(selected.id);
+    byId("workspace-selected").textContent = `${name} · ${engine} · ${source}`;
     schema.setDisabled(true);
-    schema.input.placeholder = selected ? "Loading schemas…" : "Select a connection first";
+    schema.input.placeholder = "Loading schemas…";
+    replace(status, "Loading schemas…");
     syncSubmit();
     try {
-      if (!selected?.canInspect || target.hidden) return;
       const result = await api.listConnectionNamespaces(selected.id, { signal: request.signal });
       if (!request.isCurrent()) return;
       if (result.connectionId !== selected.id || result.connectionRevision !== selected.revision) {
@@ -284,6 +287,7 @@ export function createWorkspacePicker({
       schema.setOptions(options);
       schema.input.placeholder = options.length ? "Find a schema" : "No visible schemas";
       schema.setDisabled(!options.length);
+      replace(status, !options.length && "No visible schemas. Check your access or choose another connection.");
       if (needsDefaultSchema && options.length) {
         const preferred = options.find(item => item.value === "public")
           || options.find(item => item.group === "Available schemas");
@@ -300,46 +304,99 @@ export function createWorkspacePicker({
     }
   }
 
-  function renderWorkspaceConnectionOptions(next = sources) {
-    sources = next;
-    if (!dialog.open) return;
-    if (!sources.loading && !sources.error) filterWorkspaces();
-    if (target.hidden) return;
-    if (sources.loading || sources.error) {
-      schemas.cancel();
-      schema.setDisabled(true);
-      byId("workspace-profiles").hidden = manage.hidden = true;
-      byId("workspace-import-hint").textContent = sources.loading ? "Loading connections…" : "";
-      replace(status, sources.error && errorPanel(sources.error, { retryLabel: "Retry", onRetry: refreshSources }));
-      return syncSubmit();
-    }
-    const choices = state.connections.filter(item => item.canInspect);
-    const available = choices.length > 0;
-    byId("workspace-profiles").hidden = connection.disabled = !available;
-    manage.hidden = available;
-    byId("workspace-import-hint").textContent = available
-      ? "Open your saved design or import this schema. Edits stay in Schemii until you apply a migration."
-      : "Add a PostgreSQL connection to import a schema.";
-    const label = sourceLabels(choices);
-    replace(connection, new Option("Select a connection", ""), ...choices.map(item =>
-      new Option(`${label(item)} · ${item.database} · ${item.username}@${item.host}:${item.port}`, item.id)));
-    if (selectedProfile) {
-      const current = choices.find(item => item.id === selectedProfile.id);
-      if (current?.revision === selectedProfile.revision && current.database === selectedProfile.database) connection.value = current.id;
-    } else if (choices.length === 1) connection.value = choices[0].id;
-    void loadSchemas();
+  function showSources(restoreFocus = false) {
+    const origin = selectedProfile ? buttons.get(selectedProfile.id) : localDesign;
+    selectedProfile = null;
+    schemas.cancel();
+    schema.setDisabled(true);
+    schema.setValue("");
+    schema.setOptions([]);
+    needsDefaultSchema = true;
+    choices.hidden = false;
+    back.hidden = target.hidden = target.disabled = true;
+    byId("workspace-name-field").hidden = nameInput.disabled = true;
+    byId("workspace-selected").textContent = "";
+    replace(status);
+    syncSubmit();
+    if (restoreFocus) (origin && !origin.disabled ? origin : localDesign).focus();
   }
 
-  function chooseSource() {
-    const local = form.elements.source.value === "detached";
-    target.hidden = target.disabled = local;
-    byId("workspace-name-field").hidden = nameInput.disabled = !local;
+  function chooseSource(item) {
+    if (submitting || choices.hidden || !dialog.open) return;
+    if (item) {
+      if (!item.canInspect || sources.loading || sources.error || profile(item.id) !== item) return;
+      if (item.mode !== "server") return snapshots.inspect(item);
+    }
+    choices.hidden = true;
+    back.hidden = false;
+    selectedProfile = item;
     replace(status);
-    if (local) {
+    if (item) {
+      target.hidden = target.disabled = false;
+      back.focus();
+      void loadSchemas();
+    } else {
+      byId("workspace-name-field").hidden = nameInput.disabled = false;
+      syncSubmit();
+      nameInput.focus();
+    }
+  }
+
+  function sourceRow(item) {
+    const { name, engine, source, reason, action } = labels.get(item.id);
+    const button = element("button", { className: "workspace-source", type: "button", attrs: {
+      "aria-label": [name, engine, source, action].join(", "),
+      "aria-haspopup": item.mode !== "server" && !reason ? "dialog" : null,
+    } }, [
+      element("span", {}, [
+        element("strong", { text: name }), element("span", { className: "workspace-engine", text: engine }),
+        reason ? element("span", { className: "workspace-unavailable", text: reason }) : null,
+        element("small", { text: source }),
+      ]),
+    ]);
+    button.disabled = Boolean(reason);
+    if (!reason) {
+      button.append(pickerIcon("later"));
+      button.addEventListener("click", () => chooseSource(item));
+    }
+    buttons.set(item.id, button);
+    return element("li", {}, [button]);
+  }
+
+  function renderWorkspaceConnectionOptions(next) {
+    sources = next;
+    if (!dialog.open) return;
+    if (sourceList.contains(document.activeElement) || sourceStatus.contains(document.activeElement)
+        || document.activeElement === refresh) byId("new-workspace-title").focus();
+    buttons.clear();
+    refresh.disabled = Boolean(sources.loading);
+    const ready = !sources.loading && !sources.error;
+    const items = ready ? state.connections : [];
+    labels = sourceDescriptions(items);
+    filterWorkspaces();
+    manage.hidden = !ready || items.length > 0;
+    replace(sourceList, ...items.map(sourceRow));
+    sourceList.hidden = !items.length;
+    const message = sources.loading ? "Loading connections…" : sources.error
+      ? errorPanel(new Error("Could not load connections."), { retryLabel: "Retry", onRetry: refreshSources })
+      : sourceCount(items);
+    replace(sourceStatus, message);
+    if (!selectedProfile) return;
+    if (!ready) {
       schemas.cancel();
-      schema.close();
-    } else renderWorkspaceConnectionOptions();
-    syncSubmit();
+      schema.setDisabled(true);
+      replace(status, sources.loading ? "Checking access…" : "Connections unavailable. Go back or reload connections.");
+      return syncSubmit();
+    }
+    const current = profile(selectedProfile.id);
+    if (!current?.canInspect || current.mode !== "server" || current.revision !== selectedProfile.revision
+        || current.database !== selectedProfile.database || current.backend !== selectedProfile.backend) {
+      showSources(true);
+      replace(sourceStatus, "Connection changed. Choose another source or reload connections.");
+      return;
+    }
+    selectedProfile = current;
+    void loadSchemas();
   }
 
   async function createWorkspace(event) {
@@ -347,7 +404,7 @@ export function createWorkspacePicker({
     if (submit.disabled) return;
     const local = target.hidden;
     const name = nameInput.value.trim();
-    const connectionId = connection.value;
+    const connectionId = selectedProfile?.id;
     const chosen = selectedProfile;
     const namespace = schema.getValue();
     if (!local && (!namespace || !schema.input.reportValidity())) return;
@@ -374,7 +431,7 @@ export function createWorkspacePicker({
         status.textContent = "Connection changed. Choose the connection and schema again.";
         return;
       }
-      const result = local ? null : await api.openPostgresWorkspace({ connectionId, namespace });
+      const result = local ? null : await api.openSchemaWorkspace({ connectionId, namespace });
       const workspace = local ? await api.createWorkspace({ name }) : result.workspace;
       remember(workspace);
       if (current !== generation) return;
@@ -399,12 +456,11 @@ export function createWorkspacePicker({
     generation++;
     closeDetailsMenus();
     filter.value = "";
-    if (create) form.elements.source.value = "detached";
+    showSources();
     openDialog(dialog);
     refreshSources();
-    chooseSource();
     renderWorkspaces();
-    if (create) nameInput.focus();
+    if (create) byId("new-workspace-title").focus();
     else if (state.workspaces.length && matchMedia("(min-width: 781px) and (pointer: fine)").matches) filter.focus();
   }
 
@@ -423,9 +479,10 @@ export function createWorkspacePicker({
   window.addEventListener("pageshow", event => { if (event.persisted) resume(); }, { signal });
   filter.addEventListener("input", filterWorkspaces, { signal });
   manage.addEventListener("click", openConnections, { signal });
-  byId("workspace-mode").addEventListener("change", chooseSource, { signal });
+  refresh.addEventListener("click", refreshSources, { signal });
+  localDesign.addEventListener("click", () => chooseSource(null), { signal });
+  back.addEventListener("click", () => showSources(true), { signal });
   nameInput.addEventListener("input", () => nameInput.setCustomValidity(""), { signal });
-  connection.addEventListener("change", loadSchemas, { signal });
   schema.input.addEventListener("change", syncSubmit, { signal });
   form.addEventListener("submit", createWorkspace, { signal });
   byId("new-workspace-button").addEventListener("click", () => openWorkspaces({ create: true }), { signal });

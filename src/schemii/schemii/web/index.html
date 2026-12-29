@@ -368,7 +368,7 @@
           <g fill="var(--accent)" stroke="none"><circle cx="60" cy="34" r="3"/><circle cx="97" cy="52" r="3"/></g>
         </svg>
         <h2>Open a workspace</h2>
-        <p>Open a saved design, start from scratch or import a PostgreSQL schema. For managed files, choose File diagrams in Workspaces when available.</p>
+        <p>Open a saved design, choose a database connection or start a local design from scratch.</p>
         <div class="ui-action-group wrap">
           <button class="ui-button primary" type="button" data-open>Browse workspaces</button>
           <button class="ui-button" type="button" data-connect>Manage connections</button>
@@ -385,6 +385,33 @@
           <button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button>
         </header>
         <div class="workspace-picker">
+          <form id="workspace-form" aria-labelledby="new-workspace-title">
+            <header>
+              <h3 id="new-workspace-title" tabindex="-1">New workspace</h3>
+              <button class="ui-icon-button compact" id="reload-workspace-sources" type="button" data-ui-icon="refresh" aria-label="Reload connections"></button>
+            </header>
+            <div id="workspace-choices">
+              <div id="workspace-source-status" role="status"></div>
+              <ul id="workspace-sources" aria-label="Saved connections"></ul>
+              <button class="ui-button" id="workspace-manage-connections" type="button" aria-haspopup="dialog" hidden>Manage connections</button>
+              <button id="workspace-local" type="button" class="workspace-source" data-ui-icon-leading="add">
+                <span><strong>Local design</strong><small>Start without a database</small></span>
+              </button>
+            </div>
+            <button class="ui-button compact" type="button" id="workspace-back" data-ui-icon-leading="earlier" hidden>Back to sources</button>
+            <div id="workspace-name-field" hidden>
+              <label for="workspace-name">Workspace name</label>
+              <input id="workspace-name" required disabled maxlength="128" autocomplete="off" placeholder="Inventory design" />
+              <p>Start with a blank canvas. Your design is saved in Schemii.</p>
+            </div>
+            <fieldset id="workspace-target" hidden disabled>
+              <legend id="workspace-selected"></legend>
+              <div id="workspace-namespace-picker"><span>Schema</span></div>
+              <p>Open a saved design or import this schema. Edits stay in Schemii until you apply a migration.</p>
+            </fieldset>
+            <div id="workspace-form-status" role="status"></div>
+            <button class="ui-button primary" id="create-workspace-button" type="submit" hidden disabled>Create design</button>
+          </form>
           <section class="workspace-library" aria-labelledby="saved-workspaces">
             <header>
               <h3 id="saved-workspaces">Saved designs <span id="workspaces-count" role="status"></span></h3>
@@ -395,33 +422,6 @@
             </label>
             <div id="workspaces-list"></div>
           </section>
-          <form id="workspace-form" aria-labelledby="new-workspace-title">
-            <h3 id="new-workspace-title">New workspace</h3>
-            <fieldset id="workspace-mode" aria-label="Design source">
-              <label><input type="radio" name="source" value="detached" checked />Local design</label>
-              <label><input type="radio" name="source" value="postgres" />PostgreSQL</label>
-            </fieldset>
-            <div id="workspace-name-field">
-              <label for="workspace-name">Workspace name</label>
-              <input id="workspace-name" required maxlength="128" autocomplete="off" placeholder="Inventory design" />
-              <p>Start with a blank canvas. Your design is saved in Schemii.</p>
-            </div>
-            <fieldset id="workspace-target" hidden disabled>
-              <div id="workspace-profiles">
-                <label for="workspace-connection">Connection</label>
-                <span class="workspace-profile-picker">
-                  <select id="workspace-connection" required></select>
-                  <span id="workspace-profile-name" aria-hidden="true"></span>
-                </span>
-                <small id="workspace-database"></small>
-                <div id="workspace-namespace-picker"><span>Schema</span></div>
-              </div>
-              <p id="workspace-import-hint"></p>
-              <button class="ui-button primary" id="workspace-manage-connections" type="button" aria-haspopup="dialog">Manage connections</button>
-            </fieldset>
-            <div id="workspace-form-status" role="status"></div>
-            <button class="ui-button primary" id="create-workspace-button" type="submit">Create design</button>
-          </form>
         </div>
       </div>
     </dialog>

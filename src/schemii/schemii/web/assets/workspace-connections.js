@@ -43,7 +43,7 @@ export function createConnectionManager({
       const previousConnections = new Map(state.connections.map(connection => [connection.id, connection]));
       const discovery = await api.discoverConnections({ signal: request.signal });
       if (!request.isCurrent()) return;
-      const connections = discovery.servers;
+      const { connections } = discovery;
       const activeConnectionId = state.activeWorkspace?.connectionId;
       const previousActiveConnection = activeConnectionId ? previousConnections.get(activeConnectionId) : null;
       const activeConnection = activeConnectionId ? connections.find(connection => connection.id === activeConnectionId) : null;
@@ -98,12 +98,13 @@ export function createConnectionManager({
       elements.connectionsList.append(errorPanel(local.connectionsError, { retryLabel: "Retry", onRetry: loadConnections }));
       return;
     }
-    elements.connectionsCount.textContent = `${state.connections.length} ${state.connections.length === 1 ? "connection" : "connections"}`;
-    if (!state.connections.length) {
+    const servers = state.connections.filter(item => item.mode === "server");
+    elements.connectionsCount.textContent = `${servers.length} ${servers.length === 1 ? "connection" : "connections"}`;
+    if (!servers.length) {
       elements.connectionsList.append(emptyPanel("PG", "No connections", "Choose New connection to save a PostgreSQL profile."));
       return;
     }
-    for (const connection of state.connections) {
+    for (const connection of servers) {
       const controls = connectionCard(connection, {
         onTest: testConnection, onEdit: openConnectionEditor, onDelete: loadConnectionDeletionImpact,
       });
@@ -224,7 +225,7 @@ export function createConnectionManager({
     replace(elements.connectionFormStatus, element("span", { text: "Reloading connection metadata…" }));
     try {
       const discovery = await loadConnections();
-      const connection = discovery?.servers.find(item => item.id === connectionId);
+      const connection = discovery?.connections.find(item => item.mode === "server" && item.id === connectionId);
       if (!connection) throw local.connectionsError || new Error("The connection is no longer available. Close this editor to refresh.");
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) fillConnectionForm(connection);
     } catch (error) {

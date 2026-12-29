@@ -1,13 +1,14 @@
 import { element, formatTimestamp, replace } from "#common/dom.js";
 import { snapshotApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { diagramInventory, grantedDiagram, linkedProfile, matchesDiagram, sourceLabels, validDiagram } from "./workspace-state.js";
+import { diagramInventory, grantedDiagram, linkedProfile, matchesDiagram, sourceLabels, validDiagram, validDiagramProfile } from "./workspace-state.js";
 import { bindWorkingReview, reviewWorkingDesign } from "./snapshot-review.js";
 import { bindWorkingChanges, workspaceReview } from "./working-changes.js";
 import { createSnapshotDiagram } from "./snapshot-diagram.js";
 import { bindSnapshotDesign, createSnapshotDesign } from "./snapshot-design.js";
 import { bindSnapshotReads } from "./snapshot-reads.js";
 import { createIconButton } from "#common/ui.js";
+import { sourceCaption } from "./workspace-sources.js";
 
 const comparisonLabels = new Map([
   ["current", "Saved schema matches the current source."],
@@ -50,9 +51,7 @@ export function createSnapshotSession(api, render, download) {
     update({ ...initialState(), notice });
   }
 
-  function denied() {
-    reset("Access to this diagram could not be confirmed. Reload diagrams to see your available workspaces.");
-  }
+  const denied = () => reset("Access to this diagram could not be confirmed. Reload diagrams to see your available workspaces.");
 
   async function run(busy, request, accept, fail) {
     const operation = requests.begin();
@@ -194,6 +193,14 @@ export function createSnapshotSession(api, render, download) {
 
   return {
     refresh, open, verify, compare, save, remove, design, openDesign, closeDesign, close: () => reset(),
+    inspect(profile) {
+      if (ended || state.view || (state.busy && state.busy !== "list")) return;
+      if (!profile?.canInspect || !validDiagramProfile(profile)) return;
+      // Direct selection supersedes any pending saved-diagram inventory.
+      reset();
+      update({ actorId: profile.actorId, profiles: [profile] });
+      return open(profile);
+    },
     end() { ended = true; reset(); },
     refreshReviews() { if (!ended) update({}); },
     review: () => reviewWorkingDesign({ state, run, update, api, denied }),
@@ -233,11 +240,6 @@ export function snapshotStatus(state) {
       : "Workspace changed or save unconfirmed. Reopen the diagram to check your layout."),
     state.dirty ? "Unsaved layout." : "",
   ].filter(Boolean).join(" ");
-}
-
-function sourceCaption({ backend, mode, generation }) {
-  const engine = backend === "sqlite" ? "SQLite" : backend;
-  return mode === "read_write" ? `${engine} · Working copy` : `${engine} · Snapshot · Generation ${generation}`;
 }
 
 function renderList(list, state, session, askConfirmation) {
@@ -447,11 +449,13 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
 
   window.addEventListener("schemii:sessionchange", endSession);
   window.addEventListener("schemii:logout", endSession);
-  entry.addEventListener("click", () => {
+  function show(profile) {
     if (dialog.open || session.ended) return;
     openDialog(dialog);
-    render(session.state);
-  });
+    if (profile) session.inspect(profile);
+    else render(session.state);
+  }
+  entry.addEventListener("click", () => show());
   get("reload").addEventListener("click", session.verify);
   get("open-design").addEventListener("click", () => {
     if (dialog.open && !document.hidden && !origin) session.openDesign();
@@ -463,9 +467,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
   });
   get("close").addEventListener("click", close);
   get("compare").addEventListener("click", session.compare);
-  get("save").addEventListener("click", () => {
-    if (diagram) session.save(diagram.positions());
-  });
+  get("save").addEventListener("click", () => diagram && session.save(diagram.positions()));
   dialog.addEventListener("cancel", event => {
     event.preventDefault();
     dismiss();
@@ -476,9 +478,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
     else if (!session.state.workspaces.length && !session.state.profiles.length) session.refresh();
     else replace(list);
   });
-  manager.addEventListener("close", () => {
-    if (!manager.open && !dialog.open) session.close();
-  });
+  manager.addEventListener("close", () => { if (!manager.open && !dialog.open) session.close(); });
   document.addEventListener("visibilitychange", () => {
     if (!dialog.open) return;
     if (document.hidden) {
@@ -493,7 +493,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
   });
   return {
     refresh(sources) { if (!dialog.open) return session.refresh(sources); },
-    close: dismiss,
+    inspect: show, close: dismiss,
     get isOpen() { return dialog.open; },
     get hasDraft() { return session.state.dirty || reads.hasDraft || changes.dirty || Boolean(session.state.design?.drafts.size); },
   };
