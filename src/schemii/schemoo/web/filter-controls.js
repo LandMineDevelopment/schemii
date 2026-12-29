@@ -323,9 +323,15 @@ export function renderFilterDefinition(host, options) {
   }
 }
 
-function participation(scope, { draft, activeScopes, requiredScopeIds }) {
+function participation(scope, { draft, activeScopes, requiredScopeIds, effectiveScopes }) {
   const required = requiredScopeIds?.includes(scope.id);
   const enabled = required || scope.requirement !== "optional" || draft.selections?.[scope.id]?.active === true;
+  if (enabled && draft.measure) {
+    const active = effectiveScopes?.some(item => item.id === scope.id);
+    const kind = required ? "Required by measure" : "Enabled";
+    const status = active === undefined ? "checking" : active ? "active" : "not applied to this query";
+    return { active, enabled, required, status: `${kind} · ${status}` };
+  }
   const active = enabled && (scope.kind === "required" || activeScopes?.includes(scope.id));
   const status = required ? "Required by measure · active"
     : !enabled ? "Optional · inactive"

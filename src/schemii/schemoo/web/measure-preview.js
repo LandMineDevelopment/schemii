@@ -55,28 +55,38 @@ export function createMeasurePreview({ getContext, changed, onSelect }) {
 
   async function choose(id) {
     const { model, draft } = getContext();
+    const pin = id && { id, modelRevision: model.revision };
+    const { measure, groups } = previewOutputs({ ...draft, measure: pin }, model);
+    const selections = Object.entries(draft.selections || {});
+    const compatible = selections.filter(([scopeId, selection]) => {
+      const scope = draft.scopes.find(item => item.id === scopeId);
+      return scope && (!selection.alternativeId || scope.alternatives.some(item => item.id === selection.alternativeId));
+    });
+    const removed = id ? draft.fields.length - groups.length : 0;
+    const unavailable = selections.length - compatible.length;
+    const changes = [];
+    if (removed) changes.push(`${removed} incompatible output${removed === 1 ? "" : "s"}`);
+    if (unavailable) changes.push(`${unavailable} unavailable filter selection${unavailable === 1 ? "" : "s"}`);
+    if (changes.length && !await confirmAction({
+      title: id ? "Use this measure?" : "Use inline fields?",
+      message: `Switching to ${measure ? "“" + measure.label + "”" : "inline fields"} removes ${changes.join(" and ")} from this preview.`,
+      details: "Review the remaining filters before running. Saved previews only change when you save them.",
+      confirmLabel: id ? "Use measure" : "Use inline fields", busyLabel: "Selecting…", destructive: false, onConfirm() {},
+    })) {
+      render();
+      focusPicker();
+      return;
+    }
+    if (getContext().draft !== draft) return;
+    if (unavailable) draft.selections = Object.fromEntries(compatible);
     if (!id) {
       if (inline) Object.assign(draft, inline);
       else draft.root ||= draft.defaultRoot;
       inline = null;
       delete draft.measure;
     } else {
-      const pin = { id, modelRevision: model.revision };
-      const { measure, groups: fields } = previewOutputs({ ...draft, measure: pin }, model);
-      const removed = draft.fields.length - fields.length;
-      if (removed && !await confirmAction({
-        title: "Use this measure?",
-        message: `“${measure.label}” will replace ${removed} incompatible output${removed === 1 ? "" : "s"} in this preview.`,
-        details: "Compatible groups and filters stay in place. Saved previews only change when you save them.",
-        confirmLabel: "Use measure", busyLabel: "Selecting…", destructive: false, onConfirm() {},
-      })) {
-        render();
-        focusPicker();
-        return;
-      }
-      if (getContext().draft !== draft) return;
       if (!draft.measure) inline = { root: draft.root, fields: draft.fields };
-      Object.assign(draft, { measure: pin, root: measure.input.table, fields });
+      Object.assign(draft, { measure: pin, root: measure.input.table, fields: groups });
     }
     onSelect();
     focusPicker();

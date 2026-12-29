@@ -67,7 +67,9 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
       setPending(true); update();
       try {
         const saved = await requestJson(path(), { method: "POST", body: { name, explore } });
-        records.push(saved); activeId = saved.id; baseline = saved.explore; error = ""; notice = "Preview saved";
+        // Compare the draft to what we submitted. Server defaults are not edits,
+        // and any changes made during the request still need saving.
+        records.push(saved); activeId = saved.id; baseline = explore; error = ""; notice = "Preview saved";
       } finally { setPending(false); render(); }
     } });
   }
@@ -75,8 +77,11 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
     try {
       checkSave(); const selected = active(); if (!selected) return;
       setPending(true); update();
-      const saved = await requestJson(`${path()}/${selected.id}`, { method: "PUT", body: { expectedRevision: selected.revision, name: selected.name, explore: draftExplore(getContext().draft, selected.explore) } });
-      records = records.map(record => record.id === saved.id ? saved : record); baseline = saved.explore; notice = "Preview saved"; error = "";
+      const explore = current();
+      const saved = await requestJson(`${path()}/${selected.id}`, { method: "PUT", body: {
+        expectedRevision: selected.revision, name: selected.name, explore: draftExplore(explore, selected.explore),
+      } });
+      records = records.map(record => record.id === saved.id ? saved : record); baseline = explore; notice = "Preview saved"; error = "";
     } catch (failure) { error = `${failure.message} Your preview edits are kept. Refresh the saved preview list to review newer changes before retrying.`; }
     finally { setPending(false); render(); }
   }

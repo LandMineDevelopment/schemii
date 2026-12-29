@@ -37,8 +37,8 @@
 .preview-add.grouping > :first-child { grid-column: auto; }
 .preview-output.grouping .field-name { grid-column: 2; }
 .preview-output.grouping .preview-output-handle { grid-row: auto; }
-#fields[inert] .grouping .field-name { grid-column: 1 / -1; }
-#fields[inert] .grouping button { display: none; }
+.stale-groups { padding: 0; margin: 0; }
+.stale-groups .preview-output { display: block; overflow-wrap: anywhere; }
 
 .measure-editor {
   width: min(670px, calc(100vw - 16px));

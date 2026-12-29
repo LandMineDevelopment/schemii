@@ -86,6 +86,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
 
   function filterOptions(force = false) {
     return { draft, catalog, onChange: changed, activeScopes: validation.diagnostics.activeScopes,
+      effectiveScopes: validation.plan?.measure?.effectiveScopes,
       requiredScopeIds: outputs().measure?.requiredScopeIds, force, onLoadDomain: loadDomainOptions, onSelect: highlightFilter };
   }
   function refreshFilterNavigation() {
@@ -125,7 +126,6 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
   }
   function refreshExplore() {
     const stale = !!outputs().stale;
-    $("fields").inert = stale;
     $("parameter-values").hidden = $("report-filters").hidden = stale;
     renderReportFilters($("report-filters"), exploreOptions());
     renderParameterValues($("parameter-values"), exploreOptions());

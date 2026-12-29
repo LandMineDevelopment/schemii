@@ -26,6 +26,14 @@ export function renderPreviewFields(host, { draft, catalog, rules, onChange }) {
     return `${node?.label || field.table} · ${columns.get(node).get(field.column) || field.column}`;
   };
   const grouping = !!draft.measure;
+  if (rules.stale) {
+    sorters.delete(host);
+    host.append(draft.fields.length
+      ? element("ol", { className: "stale-groups", attrs: { "aria-label": "Saved grouping fields" } },
+          draft.fields.map(field => element("li", { className: "preview-output", text: label(field) })))
+      : element("p", { className: "hint", text: "No saved grouping fields." }));
+    return () => {};
+  }
   const available = exposedFields(draft, catalog).filter(rules.allows);
   let add = additions.get(host);
   if (!add || add.draft !== draft || add.grouping !== grouping) { add = { draft, grouping, field: "", aggregate: "none", table: draft.root }; additions.set(host, add); }

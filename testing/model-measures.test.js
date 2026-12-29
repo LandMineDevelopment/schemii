@@ -62,6 +62,7 @@ async function mounted(t, viewport, existing = false) {
   model.definition.exposedFields = model.definition.exposedFields.filter(item => item.column !== "line");
   model.explore.fields = inline;
   if (existing) {
+    model.definition.scopes.push({ ...scope, id: "tag", label: "Tag", requirement: "required" });
     model.definition.measures = [structuredClone(measure)];
     Object.assign(model.explore, { measure: pin, fields: [field(region)] });
   }
@@ -71,7 +72,7 @@ async function mounted(t, viewport, existing = false) {
   function plan(explore) {
     const item = model.definition.measures[0];
     return { ...inlinePlan().json, grain: explore.fields.length ? "Grouped rows" : "Total",
-      sql: 'SELECT SUM("quantity") FROM "lines"', activeScopes: ["completed"], usedRelationships: ["lines_orders"],
+      sql: 'SELECT SUM("quantity") FROM "lines"', activeScopes: existing ? ["completed", "tag"] : ["completed"], usedRelationships: ["lines_orders"],
       measure: { ...explore.measure, label: item.label, aggregate: item.aggregate, units: item.units,
         displayFormat: item.displayFormat, outputIndex: explore.fields.length, grain: { table: "lines", keyCount: 2 },
         dimensions: explore.fields.map(({ table, column }) => ({ table, column })),
@@ -86,6 +87,10 @@ async function mounted(t, viewport, existing = false) {
     const path = new URL(request.url()).pathname.replace(/^\/api\/v1\/(schemoo\/models\/current|common)/, "");
     const send = json => route.fulfill({ json });
     const body = request.postDataJSON();
+    if (path.startsWith("/previews")) {
+      // Match the serialized ScopeSelection, even when the draft omitted active.
+      for (const choice of Object.values(body?.explore?.selections || {})) choice.active ??= false;
+    }
     const key = `${request.method()} ${path}`;
     switch (key) {
       case "PUT ":
@@ -247,7 +252,8 @@ test("a rename saves once, retains unsaved groups and needs explicit reselection
   assert.equal(writes.length, 1);
   assert.equal(model.definition.measures[0].id, pin.id);
   await expect($(".preview-output")).toHaveCount(2);
-  await expect($(".preview-output button").first()).toBeHidden();
+  await expect($("#fields button")).toHaveCount(0);
+  assert.match(await $("#fields").ariaSnapshot(), /region[\s\S]*product/);
   await page.setViewportSize(phone);
   await capture(page, "stale");
   await pick("Saved measure", "Pieces sold");
@@ -286,6 +292,38 @@ test("hidden and removed pins cannot fall back to inline fields or run the previ
   assert.deepEqual(writes.at(-1).definition.measures, []);
   assert.equal(validations.length, 1);
   await expect($("#explain")).toBeDisabled();
+});
+
+test("repair obsolete filters explicitly while keeping active inputs and accepting server defaults", async t => {
+  const { page, $, model, button, previews, pick, validations } = await mounted(t, phone, true);
+  const completed = { alternativeId: "done", values: {} };
+  const obsolete = { alternativeId: "removed", values: {}, active: true };
+  previews.push({ id: "saved", name: "Older", revision: 1, explore: {
+    ...model.explore, measure: { ...pin, modelRevision: 2 }, selections: { completed, missing: obsolete, tag: obsolete },
+  } });
+  await $("#show-explore").click();
+  await button("Refresh saved preview list").click();
+  await expect($("#saved-previews p")).toContainText("List refreshed");
+  await pick("Saved preview", "Older");
+  await pick("Saved measure", measure.label);
+  await expect($(".ui-confirmation")).toContainText("2 unavailable filter selections", { timeout: 1000 });
+  await capture(page, "repair");
+  await button("Cancel").click();
+  await expect($("#run")).toBeDisabled();
+  await pick("Saved measure", measure.label);
+  await button("Use measure").click();
+  await expect($("#run")).toBeEnabled();
+  assert.deepEqual(validations.at(-1).explore.selections, { completed });
+  await expect($('[data-scope-id="tag"] .mf-scope-status')).toContainText("not applied");
+  await button("Save changes to selected preview").click();
+  await expect($("#saved-previews p")).toHaveText("Preview saved");
+  await expect(button("Save changes to selected preview")).toBeDisabled();
+  await button("Save preview as").click();
+  await page.getByLabel("Preview name").fill("Repaired");
+  await button("Save preview").click();
+  await expect($("#saved-previews p")).toHaveText("Preview saved");
+  await expect(button("Save changes to selected preview")).toBeDisabled();
+  assert.deepEqual(previews.at(-1).explore.selections.completed, { ...completed, active: false });
 });
 
 test("switching saved groupings verifies the plan pin, keeps filters and restores the working query", async t => {
