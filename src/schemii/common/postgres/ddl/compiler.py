@@ -378,7 +378,9 @@ def compile_migration_steps(
     try:
         validate_relation_names(desired)
         live_dependencies = Dependencies(live, namespace)
-        desired_dependencies = Dependencies(desired, namespace)
+        desired_dependencies = Dependencies(
+            desired, namespace, previous=live_dependencies
+        )
         for table in desired.tables:
             before = live_tables.get(table.id)
             if table == before:

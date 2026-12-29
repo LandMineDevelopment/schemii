@@ -1,7 +1,7 @@
 """Offline PostgreSQL creation and migration through the registered public APIs."""
 
 from contextlib import closing
-from itertools import permutations
+from itertools import permutations, product
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -75,6 +75,12 @@ def design_type(i, sql):
     return DesignType.model_validate(dict(id=f"type_{i:032x}", definition=sql))
 
 
+def function(definition):
+    return DesignFunction.model_validate(
+        dict(id="routine_" + "1" * 32, definition=definition)
+    )
+
+
 def export(design, drops=False):
     return DIALECT.export_design(design, "sql", namespace="books", include_drops=drops)
 
@@ -92,11 +98,12 @@ class PostgreSQLDependencies(TestCase):
         live = two_columns()
         desired = live.model_copy(deep=True)
         desired.tables[0].columns.pop(0)
-        for field in ("label", "id"):
+        projections = ("SELECT * FROM items", "SELECT (NULL::books.items).*")
+        for field, query in product(("label", "id"), projections):
             desired.views = [
                 view(1, "a", f"SELECT {field} FROM middle"),
                 view(2, "middle", "SELECT q.* FROM (SELECT * FROM z) q"),
-                view(3, "z", "SELECT * FROM items"),
+                view(3, "z", query),
             ]
             plan = review(desired, live)
             self.assertEqual(bool(plan.blockers), field == "label")
@@ -104,7 +111,7 @@ class PostgreSQLDependencies(TestCase):
                 self.assertIn("middle.label", plan.blockers[0].message)
 
     def test_function_cast_binds_its_designed_type(self):
-        a = design_type(1, "CREATE DOMAIN a AS text DEFAULT z('draft')")
+        a = design_type(1, "CREATE DOMAIN a AS text DEFAULT books.z('draft')")
         z = design_type(2, "CREATE DOMAIN z AS text")
         design = SchemiiDesignContent(types=[a, z])
         sql = export(design)
@@ -114,7 +121,9 @@ class PostgreSQLDependencies(TestCase):
         self.assertEqual(
             [s.object_path for s in review(EMPTY, design).steps], paths[::-1]
         )
-        self.assertTrue(review(SchemiiDesignContent(types=[a]), design).blockers)
+        desired = SchemiiDesignContent(types=[a])
+        for live in (design, SchemiiDesignContent(types=[z])):
+            self.assertTrue(review(desired, live).blockers)
 
     def test_mixed_chains_in_all_orders_share_one_create_and_reverse_drop_order(self):
         views = [
@@ -252,9 +261,7 @@ class PostgreSQLDependencies(TestCase):
             self.assertIn(path, plan.blockers[0].message)
             self.assertEqual(DIALECT.export_design(design, "json"), saved)
 
-    def test_external_names_cannot_end_a_prerequisite_comment_or_become_local_edges(
-        self,
-    ):
+    def test_external_names_stay_in_comments_and_out_of_local_edges(self):
         source = (
             'SELECT * FROM other.preview, "Preview", shared, "a\nDROP TABLE victim;--"'
         )
@@ -354,23 +361,20 @@ class PostgreSQLDependencies(TestCase):
     def test_reorder_precedes_even_a_removed_routine(self):
         live = two_columns()
         signature = "CREATE FUNCTION f() RETURNS int LANGUAGE SQL "
-        sql = signature + "RETURN (SELECT length(label) FROM items)"
-        live.functions = [
-            DesignFunction.model_validate(
-                dict(id="routine_" + "1" * 32, definition=sql)
-            )
-        ]
         desired = live.model_copy(deep=True)
         desired.tables[0].columns.reverse()
-        for routines in [live.functions, []]:
-            desired.functions = routines
+        bodies = (
+            "RETURN (SELECT length(label) FROM items)",
+            "RETURN length((NULL::books.items).label)",
+        )
+        for body, keep in product(bodies, (True, False)):
+            live.functions = [function(signature + body)]
+            desired.functions = live.functions if keep else []
             plan = review(desired, live)
             self.assertFalse(plan.rebuild_table_ids)
             self.assertIn("routines first: f", plan.rebuilds[0].blocking_reasons[0])
 
-    def test_domain_over_designed_row_type_is_editable_but_cannot_precede_its_table(
-        self,
-    ):
+    def test_domain_over_row_type_is_editable_but_cannot_precede_its_table(self):
         design = table_design()
         design.types = [design_type(1, "CREATE DOMAIN row_value AS items")]
         DIALECT.validate_design(design)
@@ -465,14 +469,7 @@ class PostgreSQLDependencies(TestCase):
                 for step in plan.steps
                 if step.object_kind in ("trigger", "relationship")
             ],
-            [
-                "relationship",
-                "relationship",
-                "trigger",
-                "relationship",
-                "relationship",
-                "trigger",
-            ],
+            ["relationship", "relationship", "trigger"] * 2,
         )
         self.assertEqual(
             [

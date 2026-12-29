@@ -73,10 +73,19 @@ class ObjectDependencies:
 class Dependencies:
     """Resolve each SQL owner against one schema version, retaining missing names."""
 
-    def __init__(self, content: SchemiiDesignContent, namespace: str | None):
+    def __init__(
+        self,
+        content: SchemiiDesignContent,
+        namespace: str | None,
+        *,
+        previous: Dependencies | None = None,
+    ):
         self.content = content
         self.namespace = namespace
+        self._previous = previous
         self.types = {item.name for item in content.types}
+        # A newly authored expression may still call a type being dropped.
+        self._cast_types = self.types | previous.types if previous else self.types
         self.views = {view.name for view in content.views}
         self.tables = {table.name for table in content.tables}
         self.relations = self.views | self.tables
@@ -153,7 +162,7 @@ class Dependencies:
         # A one-argument call can be the PostgreSQL function form of a
         # cast. Preserve its designed type even for NULL and ordinary domains.
         for parts in refs.unary_calls:
-            if parts[-1] in self.types and (
+            if parts[-1] in self._cast_types and (
                 len(parts) == 1 or parts[-2] == self.namespace
             ):
                 uses.types.add(parts[-1])
@@ -265,8 +274,9 @@ class Dependencies:
             self.parameters[item.id] = statement.parameters or ()
         return self.record(item.id, path, refs)
 
-    def prepare_sql(self, previous: Dependencies | None = None) -> None:
+    def prepare_sql(self) -> None:
         """Check phase boundaries and order only physical, non-deferred references."""
+        previous = self._previous
         if previous:
             self._declarations.update(previous._declarations)
         for routine in self.content.functions:

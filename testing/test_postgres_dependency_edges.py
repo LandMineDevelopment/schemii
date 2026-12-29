@@ -4,7 +4,6 @@ from unittest import TestCase
 
 from schemii.common.backends.design import (
     DesignColumn,
-    DesignFunction,
     DesignTrigger,
     DesignValidationError,
     SchemiiDesignContent,
@@ -13,16 +12,11 @@ from testing.test_migration_sources import COLUMN, DIALECT, EMPTY, table_design
 from testing.test_postgres_dependencies import (
     design_type,
     export,
+    function,
     review,
     two_columns,
     view,
 )
-
-
-def function(definition):
-    return DesignFunction.model_validate(
-        dict(id="routine_" + "1" * 32, definition=definition)
-    )
 
 
 def expression_table(kind, target="books.d"):
@@ -150,6 +144,11 @@ class PostgreSQLDependencyEdges(TestCase):
                 live.types = [design_type(1, "CREATE DOMAIN d AS text")]
                 self.blocked(live.model_copy(update={"types": []}), live, "items", "d")
                 self.assertFalse(review(EMPTY, live).blockers)
+                if kind == "checks":
+                    live.tables[0].checks[0].expression = "books.d(label) IS NOT NULL"
+                    self.blocked(
+                        live.model_copy(update={"types": []}), live, "valid", "d"
+                    )
             with self.subTest(kind=kind, action="create"):
                 design = expression_table(kind, 'other."D"')
                 note = '-- External prerequisite: type "other"."D"'

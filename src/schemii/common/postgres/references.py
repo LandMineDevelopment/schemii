@@ -228,18 +228,22 @@ class QueryReads(SourceReferences):
                     value.fields[-1], ast.A_Star
                 ):
                     alias = value.fields[-2].sval if len(value.fields) > 1 else ""
-                elif (
-                    isinstance(value, ast.A_Indirection)
-                    and isinstance(value.arg, ast.ColumnRef)
-                    and isinstance(value.indirection[0], ast.A_Star)
+                    source = (id(stmt), alias)
+                elif isinstance(value, ast.A_Indirection) and isinstance(
+                    value.indirection[0], ast.A_Star
                 ):
-                    alias = value.arg.fields[-1].sval
+                    if isinstance(value.arg, ast.ColumnRef):
+                        source = (id(stmt), value.arg.fields[-1].sval)
+                    elif isinstance(value.arg, ast.TypeCast):
+                        source = (id(value), "")
+                    else:
+                        continue
                 else:
                     continue
                 if consumer is None:
-                    self._projected.add((id(stmt), alias))
+                    self._projected.add(source)
                 else:
-                    self._outputs[id(stmt), alias].add(consumer)
+                    self._outputs[source].add(consumer)
 
     def visit_RangeVar(self, ancestors, node):
         key = self._source(ancestors, node, node.relname)
@@ -258,6 +262,18 @@ class QueryReads(SourceReferences):
         self.projection(node.subquery, self._source(ancestors, node))
 
     def visit_A_Indirection(self, ancestors, node):
+        # A typed row is its own source, even in a RETURN with no FROM.
+        # Keep its wildcard distinct from unrelated tables in the SELECT.
+        if isinstance(node.arg, ast.TypeCast):
+            parts = tuple(part.sval for part in node.arg.typeName.names or ())
+            if parts and (len(parts) == 1 or parts[-2] == self.namespace):
+                key = (id(node), "")
+                self.sources.add((parts[-1], key))
+                field = node.indirection[0]
+                if isinstance(field, ast.A_Star):
+                    self.whole.add(key)
+                elif isinstance(field, ast.String) and field.sval is not None:
+                    self.columns[key].add(field.sval)
         # A projected row can be renamed by each subquery. Keep explicit field
         # reads even when the final query is allowed to re-expand a wildcard.
         for part in node.indirection:

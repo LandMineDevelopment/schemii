@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from schemii.common.backends.design import DesignTable, DesignValidationError
+from collections.abc import Iterator
+
+from schemii.common.backends.design import (
+    DesignCheckConstraint,
+    DesignIndex,
+    DesignTable,
+    DesignValidationError,
+)
 
 from .dependencies import Dependencies
 
@@ -66,6 +73,14 @@ def _check_columns(
                         candidates.setdefault(views[owner], set()).add(column)
 
 
+def _expressions(
+    tables: list[DesignTable],
+) -> Iterator[DesignCheckConstraint | DesignIndex]:
+    for table in tables:
+        yield from table.checks
+        yield from table.indexes
+
+
 def prepare_migration(
     live: Dependencies,
     desired: Dependencies,
@@ -91,7 +106,7 @@ def prepare_migration(
                 if table.id not in facts.objects:
                     facts.table_sources(table)
     live.prepare_sql()
-    desired.prepare_sql(live)
+    desired.prepare_sql()
     _check_columns(live, desired, live_tables)
     if not removed_relations and not removed_types:
         return
@@ -118,8 +133,12 @@ def prepare_migration(
 
     # Changed constraints and indexes detach before tables and types. Their
     # new expressions must still be checked against the final prerequisites.
-    early.update(check.id for table in after.tables for check in table.checks)
-    early.update(index.id for table in after.tables for index in table.indexes)
+    old_expressions = {item.id: item for item in _expressions(before.tables)}
+    early.update(
+        item.id
+        for item in _expressions(after.tables)
+        if old_expressions.get(item.id) != item
+    )
     for facts in (live, desired):
         relations = removed_relations if facts is live else missing_relations
         types = (
