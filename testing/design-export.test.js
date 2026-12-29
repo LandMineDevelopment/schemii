@@ -25,12 +25,16 @@ function design(revision, name, id = workspaceId) {
 
 function file(saved, format) {
   const { workspaceId, revision: designRevision, content, fingerprint } = saved;
-  const extension = format === "schemii_json" ? "json" : "sql";
+  const extension = format === "postgresql_sql" ? "sql" : "json";
+  const portable = format === "schemii_portable";
   return {
     workspaceId, designRevision, mediaType: `application/${extension}`,
-    fileName: `schemii-${workspaceId}-r${designRevision}.${extension}`,
+    fileName: `schemii-${workspaceId}-r${designRevision}.${portable ? "schemii.json" : extension}`,
     content: extension === "json"
-      ? JSON.stringify({ formatVersion: 1, workspaceId, designRevision, content, fingerprint }, null, 2) + "\n"
+      ? JSON.stringify(portable
+        ? { formatVersion: 2, name: "Billing", dialect: { engine: "postgresql", version: 1 },
+            designRevision, content, fingerprint, warnings: [], checksum: "a".repeat(64) }
+        : { formatVersion: 1, workspaceId, designRevision, content, fingerprint }, null, 2) + "\n"
       : `-- Design revision: ${designRevision}\nCREATE TABLE "${content.tables[0].name}" ("id" integer, "café" text);\n`,
   };
 }
@@ -81,6 +85,9 @@ async function editor(t, width) {
     if (path.endsWith("/design/exports")) {
       const body = request.postDataJSON();
       exports.push({ path, ...body });
+      if (server.unportable && body.format === "schemii_portable") return route.fulfill({
+        status: 422, json: { error: { code: "invalid_design_file", message: "Duplicate index pk" } },
+      });
       if (server.hold) { server.held = route; return; }
       if (body.expectedDesignRevision !== server.saved.revision || server.conflict) return conflict();
       return route.fulfill({ json: { ...file(server.saved, body.format), ...server.mismatch } });
@@ -113,6 +120,25 @@ async function editor(t, width) {
   return { page, name, menu, trigger, status, toast, choose, capture, download, server, downloads, exports, writes };
 }
 
+test("a rejected portable export offers a separate, explicit recovery copy", async t => {
+  const { page, server, choose, capture, downloads, exports } = await editor(t, 390);
+  server.unportable = true;
+  const offer = page.getByRole("dialog", { name: "Portable export unavailable" });
+  await choose("JSON · saved revision 7");
+  await expect(offer).toContainText("Duplicate index pk");
+  await expect(offer).toContainText("cannot be imported");
+  await capture("recovery");
+  await page.keyboard.press("Escape");
+  await expect(offer).toHaveCount(0);
+  assert.equal(downloads.length, 0);
+  assert.equal(exports.length, 1);
+  await choose("JSON · saved revision 7");
+  const next = page.waitForEvent("download");
+  await offer.getByRole("button", { name: "Download recovery JSON" }).click();
+  assert.deepEqual(await readFile(await (await next).path()), Buffer.from(file(server.saved, "schemii_json").content));
+  assert.deepEqual(exports.map(item => item.format), ["schemii_portable", "schemii_portable", "schemii_json"]);
+});
+
 for (const width of [390, 1440]) {
   test(`saved and edited downloads use the selected revision and exact file bytes at ${width}px`, async t => {
     const { page, name, menu, trigger, status, download, capture, downloads, exports, writes } = await editor(t, width);
@@ -133,11 +159,11 @@ for (const width of [390, 1440]) {
     await expect(trigger).toBeFocused();
     assert.deepEqual([writes, exports], [[], []]);
 
-    await download("JSON · saved revision 7 only", design(7, "orders"), "schemii_json");
+    await download("JSON · saved revision 7 only", design(7, "orders"), "schemii_portable");
     await expect(name).toHaveValue("invoices");
     await expect(status).toContainText("Unsaved changes");
     assert.equal(writes.length, 0);
-    const format = width === 390 ? "postgresql_sql" : "schemii_json";
+    const format = width === 390 ? "postgresql_sql" : "schemii_portable";
     await download(width === 390 ? "Save then export SQL" : "Save then export JSON", design(8, "invoices"), format);
     assert.equal(writes.length, 1);
     assert.equal(writes[0].expectedDesignRevision, 7);
@@ -201,7 +227,7 @@ test("invalid edits, conflicting saves and failed reloads keep the draft without
   server.competing = false;
   const recovered = design(11, "receipts");
   recovered.content.tables[0].columns = server.saved.content.tables[0].columns;
-  await download("Save then export JSON", recovered, "schemii_json");
+  await download("Save then export JSON", recovered, "schemii_portable");
   assert.equal(writes[3].expectedDesignRevision, 10);
   assert.equal(writes[3].content.tables[0].columns[2].name, "amount");
 });
@@ -288,6 +314,6 @@ test("cancelling during the save leaves the confirmed edit and no queued downloa
   await pendingSave.fulfill({ json: server.saved });
   await expect(status).toContainText("Saved in design revision 8");
   assert.deepEqual([exports, downloads], [[], []]);
-  await download("JSON · saved revision 8", server.saved, "schemii_json");
+  await download("JSON · saved revision 8", server.saved, "schemii_portable");
   assert.equal(exports.length, 1);
 });

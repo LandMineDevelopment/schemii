@@ -951,4 +951,4 @@ class _PreviewCompiler:
             "warnings": warnings,
             "repetitionDiagnostics": output.repetition_diagnostics,
             "grain": grain,
-        })
+        }, scalar=output.aggregated and not output.grouping and len(fields) == 1, named_measure=self.named_measure)

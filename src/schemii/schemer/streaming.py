@@ -38,12 +38,23 @@ STREAM_SECONDS = _limit("SCHEMER_STREAM_SECONDS", 120)
 EXPORT_SECONDS = _limit("SCHEMER_EXPORT_SECONDS", 900)
 
 
-def viewer_plan(plan):
+def viewer_plan(plan, *, can_drill=False):
     """Return result metadata only. Compiler warnings can quote the author's schema."""
     result = {key: plan[key] for key in (
         "outputLabels", "rowLimit", "grain", "scalar", "drillAvailable", "drill",
         "timeAnalysis", "timeDimensionIndex", "computedOutputs"
     ) if key in plan}
+    if plan.get("measure", {}).get("calculation"):
+        if plan["measure"]["outputIndex"]:
+            # The compiler's grouping description contains internal model aliases.
+            result["grain"] = "Grouped by the displayed dimensions"
+        if not can_drill:
+            result["drillAvailable"] = False
+        elif "drillComponents" in plan:
+            result["drillComponents"] = [
+                {key: item[key] for key in ("componentIndex", "label", "role", "grain")}
+                for item in plan["drillComponents"]
+            ]
     # Retain the affected measures for the repetition inspector, without join paths.
     result["repetitionDiagnostics"] = [
         {"code": "measure_repetition", "outputIndex": item["outputIndex"],
@@ -125,7 +136,7 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
     for tile in tiles:
         document_plan = tile["plan"].document
         if isinstance(access, ReportAccess):
-            document_plan = viewer_plan(document_plan)
+            document_plan = viewer_plan(document_plan, can_drill=access.grant["can_drill"])
         visible_tiles.append({"tileId": tile["tileId"], "plan": document_plan})
     released = False
     console, receipt, execution, pending = services.console, None, None, None

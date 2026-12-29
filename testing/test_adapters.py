@@ -292,6 +292,7 @@ def exercise(state, admin, user, timings, fixture, reader, writer, defer):
     with case("saved-model"):
         sources = discover(reader, writer, product="schemoo")
         model, catalog = analytics.check_model(api, user, fixture, reader["id"], sources)
+        analytics.check_number_scope(api, user, catalog)
     with case("assistant-catalog"):
         tool = partial(analytics.tool_catalog, state.services, actor, namespace, reader["id"])
         if Op.AI_READ in reads:
@@ -460,9 +461,10 @@ if __name__ == "__main__":
     evidence = [__file__, bulk.__file__]
     if sys.argv[1:] == ["--ddl"]:
         import ddl_roundtrip
+        import ddl_transfer
 
         suites[("--ddl",)] = ("ddl-roundtrip", ddl_roundtrip.check)
-        evidence.append(ddl_roundtrip.__file__)
+        evidence.extend((ddl_roundtrip.__file__, ddl_transfer.__file__))
     suite, check = suites.get(tuple(sys.argv[1:]), (None, None))
     report = dict(suite=suite, status="failed", timings_ms={})
     try:

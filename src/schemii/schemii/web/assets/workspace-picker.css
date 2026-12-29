@@ -136,9 +136,9 @@
   font-size: 11px;
   font-weight: 650;
 }
-#workspace-local { border-style: dashed; background: transparent; }
-#workspace-local svg { color: var(--accent); }
-.workspace-source:enabled:is(:hover, :focus-visible), #workspace-local:is(:hover, :focus-visible) {
+:is(#workspace-local, #workspace-import) { border-style: dashed; background: transparent; }
+:is(#workspace-local, #workspace-import) svg { color: var(--accent); }
+.workspace-source:enabled:is(:hover, :focus-visible), :is(#workspace-local, #workspace-import):is(:hover, :focus-visible) {
   background: var(--panel-3);
   border-color: var(--accent);
 }

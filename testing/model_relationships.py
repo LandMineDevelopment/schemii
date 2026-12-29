@@ -200,8 +200,6 @@ def check_model(api, user, fixture, reader, sources, step=nullcontext):
 
     with step("model-rows"):
         check_rows(api, user, path, query, DETAIL, reader if Op.AI_READ in fixture.reads else None)
-    with step("model-number-scope"):
-        check_number_scope(api, user, catalog)
     return model, catalog
 
 
@@ -232,7 +230,7 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
     return run["plan"]
 
 
-def check_number_scope(api, user, catalog):
+def check_saved_measure(api, user, catalog):
     request = inputs.number_scope_request(model_request(catalog), KEYS)
     model = api(user, "POST", "/schemoo/models", request, 201)
     path = "/schemoo/models/" + model["id"]
@@ -243,16 +241,20 @@ def check_number_scope(api, user, catalog):
 
     previews = path + "/previews"
     pin = dict(id="pages", modelRevision=model["revision"])
-    initial = query("8", "src", measure=pin)
-    saved = api(user, "POST", previews, dict(name="Pages", explore=initial["explore"]), 201)
+    initial = dict(name="Pages", explore=query("8", "src", measure=pin)["explore"])
+    saved = api(user, "POST", previews, initial, 201)
     named = query("7", "src", measure=pin)
     update = dict(name=saved["name"], expectedRevision=saved["revision"], explore=named["explore"])
     updated = api(user, "PUT", previews + "/" + saved["id"], update)
     reopened, = api(user, "GET", previews)["previews"]
     assert reopened == updated and reopened["revision"] == saved["revision"] + 1
     assert reopened["explore"]["measure"] == pin
-    named["explore"] = reopened["explore"]
-    assert check_rows(api, user, path, named, [[14]])["measure"]["id"] == "pages"
+    assert check_rows(api, user, path, dict(named, explore=reopened["explore"]), [[14]])["measure"]["id"] == "pages"
+    return path, query
+
+
+def check_number_scope(api, user, catalog):
+    path, query = check_saved_measure(api, user, catalog)
     large = 9007199254740993
     for root in ("link", "src"):
         check_rows(api, user, path, query("7", root), [[7, 7], [7, 7]])
@@ -281,20 +283,6 @@ def check_tool(catalog, result):
     columns = [(t["name"], c) for t in result["tables"] for c in t["columns"]]
     assert {(table, c["name"]) for table, c in columns} == COLUMNS
     assert all(set(c) == {"name", "ordinal", "dataType", "nullable"} for _, c in columns)
-
-
-def dashboard_request(model):
-    fields = model["explore"]["fields"]
-    book, src, dst = fields
-    tiles = [
-        dict(id="detail", kind="detail", title="Links", detailFields=fields),
-        dict(id=CHART_ID, kind="bar", title="Sources", dimensions=[book], detailFields=fields,
-             measures=[dict(src, aggregate="count_distinct")]),
-        dict(id="group", kind="aggregate", title="Links by book", dimensions=[book],
-             measures=[dict(src, aggregate="count"), dict(dst, aggregate="count_distinct")]),
-        dict(id="total", kind="kpi", title="Destinations", measures=[dict(dst, aggregate="count")]),
-    ]
-    return dict(name="Pages", modelId=model["id"], modelRevision=model["revision"], tiles=tiles)
 
 
 def check_stream(viewer, path, request, expected):
@@ -329,8 +317,18 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
     step = case if alias else nullcontext
     with case("shared-dashboard"):
         root = "/schemer/dashboards"
-        dashboard = api(author, "POST", root, dashboard_request(model), 201)
+        body = inputs.dashboard_request(model, CHART_ID)
+        dashboard = api(author, "POST", root, body, 201)
         path = root + "/" + dashboard["id"]
+        impact = f"{root}/models/{model['id']}/impact"
+        revision = dict(expectedRevision=model["revision"])
+        review = api(author, "POST", impact, revision)
+        report, = review["dashboards"]
+        assert review["dashboardCoverage"] == "complete" and not report["issues"]
+        assert report["id"] == dashboard["id"] and report["revision"] == dashboard["revision"]
+        assert [t["id"] for t in report["tiles"] if not t["issues"]] == [t["id"] for t in body["tiles"]]
+        dashboard = api(author, "PUT", path, dict(body, expectedRevision=report["revision"]))
+        assert dashboard["revision"] == report["revision"] + 1
         chart, export = path + "/tiles/" + quote(CHART_ID, safe=""), path + "/tiles/detail/export"
         request = dict(expectedRevision=dashboard["revision"])
         drill = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="link", column="book", value=7)]))
@@ -357,7 +355,8 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
             api(viewer, "GET", "/connections/discovery?product=schemer", status=403)
             query = dict(modelId=model["id"], expectedRevision=model["revision"], explore=model["explore"])
             api(viewer, "POST", "/schemer/query", query, 403)
-            api(viewer, "POST", root, dashboard_request(model), 403)
+            api(viewer, "POST", root, body, 403)
+            api(viewer, "POST", impact, revision, 403)
             context = api(viewer, "GET", path + "/context")
             assert not context["catalog"] and context["model"]["definition"] == {"scopes": []}
             assert context["permissions"] == dict(edit=False, drill=False, export=False)
@@ -486,7 +485,9 @@ def reopen_file(api, admin, origin, fixture, registration, progress):
         with step("model-discovery"):
             source, = api(user, "GET", picker + "schemoo")["connections"]
             assert source["profile"] == reader
-        model, _ = check_model(api, user, fixture, key, {key: source}, step)
+        model, catalog = check_model(api, user, fixture, key, {key: source}, step)
+        with step("model-number-scope"):
+            check_saved_measure(api, user, catalog)
         check_reports(step, api, admin, user, viewer, model, reader, fixture, alias)
         with step("alias-grant"):
             # A grant on the alias cannot keep the original profile visible or release its saved layout.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Annotated, TypeVar
 
@@ -17,6 +18,19 @@ WorkspaceIdentifier = Annotated[DatabaseName, Field(max_length=63)]
 WorkspaceName = Annotated[str, Field(min_length=1, max_length=128)]
 Coordinate = Annotated[float, Field(strict=True, ge=-1_000_000, le=1_000_000)]
 MAX_LAYOUT_TABLES = 10_000
+
+
+def _bounded_warnings(values: list[str]) -> list[str]:
+    if len(json.dumps(values, ensure_ascii=False).encode()) > 65_536:
+        raise ValueError("Portable design warnings exceed 64 KiB")
+    return values
+
+
+PortableWarnings = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=2048, pattern=r"^[^\x00]+$")]],
+    Field(max_length=128),
+    AfterValidator(_bounded_warnings),
+]
 
 
 def _structured_target(value: str) -> str:
@@ -109,9 +123,16 @@ class WorkspaceCreateRecord(SchemiiWorkspaceCreate):
     connection_owner_id: str | None = Field(default=None, exclude=True)
     database: DatabaseName | None = None
     namespace: WorkspaceIdentifier | None = None
+    # Only the server can supply a reviewed file destination.
+    reviewed_id: str | None = Field(default=None, pattern=r"^ws_[0-9a-f]{32}$")
+    portable_warnings: PortableWarnings = Field(default_factory=list)
 
     @model_validator(mode="after")
     def complete_optional_target(self) -> "WorkspaceCreateRecord":
+        if self.reviewed_id and self.connection_id:
+            raise ValueError("File imports must be detached")
+        if self.portable_warnings and not self.reviewed_id:
+            raise ValueError("File warnings require a reviewed import")
         if self.connection_owner_id is not None and self.connection_id is None:
             raise ValueError("connection owner requires a target")
         target = (self.connection_id, self.database, self.namespace)
@@ -166,6 +187,7 @@ class SchemiiWorkspace(ApiModel):
     tables: list[TablePosition]
     column_orders: list[TableColumnDisplayOrder] = Field(default_factory=list)
     import_summary: WorkspaceImportSummary | None = None
+    portable_warnings: PortableWarnings = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

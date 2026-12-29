@@ -12,13 +12,13 @@ from functools import cached_property
 from sqlglot import exp
 
 from schemii.common.api.errors import ApiProblem
-from schemii.schemoo.measure_queries import resolve_measure
+from schemii.schemoo.measure_queries import lower_measure
 from schemii.schemoo.models import ExploreState
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
-from schemii.schemoo.query import bind
+from schemii.schemoo.query import bind, validate_scalar
 from .dashboard_models import DRILL_LIMIT, KPI_GUIDANCE
 from .models import ReportQuery
-from .tile_measures import measure_fields
+from .tile_measures import drill_components, measure_fields
 from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
 
 
@@ -99,11 +99,8 @@ def tile_report_query(dashboard, tile, selections=None):
 def plan_tile_output(planner, tile, explore, *, bounded):
     plan = planner.plan(explore, bounded=bounded)
     if tile.kind == "kpi":
-        # A grouped summary joined into a detail query is still a column.
-        # Inspect the outer projection before ordering wraps it in a subquery.
-        outputs = plan.select.expressions
-        if (plan.select.args.get("group") or len(outputs) != 1
-                or not isinstance(outputs[0].unalias(), exp.AggFunc)):
+        # The compiler knows the aggregate grain before calculation and paging.
+        if not plan.scalar:
             raise ApiProblem(422, "invalid_kpi", f"{tile.title}: {KPI_GUIDANCE}")
         plan.metadata["scalar"] = True
     return plan
@@ -115,9 +112,9 @@ def plan_drill_fields(planner, explore, original, sources):
     raw_fields = [field.model_copy(update={"aggregate": "none"}) for field in sources]
     # Reuse the exact lowering of the displayed selection. This preserves the
     # fact alias, forced scope activation and original aggregate participation.
-    if explore.measure:
+    if original.named_measure:
         query = document(explore)
-        resolve_measure(planner.catalog, planner.rules, planner.model_revision, query)
+        lower_measure(query, original.named_measure)
         # A relative date prompt must keep the value resolved by the aggregate,
         # even when the second compilation crosses UTC midnight.
         for key, values in original.metadata["parameterValues"].items():
@@ -129,7 +126,7 @@ def plan_drill_fields(planner, explore, original, sources):
         raw = explore.model_copy(update={"fields": raw_fields})
     outer = original.metadata["outerNodes"]
     plan = planner.plan(raw, bounded=False, participation_fields=participation, scope_outer_nodes=outer)
-    if explore.measure:
+    if original.named_measure:
         # Keep one row per contributing fact without projecting even one key
         # component or collapsing equal values with DISTINCT.
         parents = planner.preview.paths_from(raw.root)
@@ -168,7 +165,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
               planning=None):
     """Return (saved model, unbounded SQL plan) for one retained execution.
 
-    selection is {dimensions: [{table, column, value}], measureIndex: int}.
+    Composite selections also require a componentIndex from the approved plan.
     No SQL, root overrides, filter operators or arbitrary fields are accepted.
     """
     tile = next((item for item in dashboard.tiles if item.id == tile_id), None)
@@ -196,25 +193,32 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     query.explore.selections = {**query.explore.selections, **optional_selections}
     catalog, planner = planning.model_catalog(), planning.planner
     time_analysis = tile.time_analysis
-    measures = measure_fields(planner, tile)
-    sources = tile.drill_sources(measures) if tile.kind != "detail" and tile.detail_fields else []
-    drill_available = 0 < len(sources) <= 64
-    if selection is not None and not drill_available:
-        _problem(DRILL_LIMIT if sources else "Choose drill-through detail columns in the tile editor first.")
     # The dashboard owns one validated definition and one fresh projection.
     # Cache only exact duplicate requests, including typed input values.
     if reuse:
-        request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind == "kpi", drill_available,
+        request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind,
+                       tuple(_key(field) for field in tile.detail_fields),
                        time_analysis.model_dump_json() if time_analysis else None)
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
     original = plan_tile_output(planner, tile, query.explore, bounded=False)
+    measures = measure_fields(original, tile)
+    sources = tile.drill_sources(measures) if tile.kind != "detail" and tile.detail_fields else []
+    drill_available = 0 < len(sources) <= 64
+    if selection is not None and not drill_available:
+        _problem(DRILL_LIMIT if sources else "Choose drill-through detail columns in the tile editor first.")
+    components = drill_components(original.named_measure, grouped=bool(tile.dimensions)) if drill_available else []
     time_kind = time_source(tile, catalog, model.definition)
     if selection is None:
         original.metadata["drillAvailable"] = drill_available
+        if components:
+            original.metadata["drillComponents"] = [item.describe(i) for i, item in enumerate(components)]
         if time_kind is not None:
             compile_time_analysis(tile, original, time_kind)
-        fields = [*tile.dimensions, *measures] if tile.measure else query.explore.fields
+        # Composite outputs are numeric regardless of their individual inputs.
+        fields = query.explore.fields
+        if original.named_measure and not original.named_measure.calculations:
+            fields = [*fields, *measures]
         rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
         if reuse and len(planning.rendered) < len(dashboard.tiles):
             planning.rendered[request_key] = deepcopy(rendered)
@@ -222,11 +226,25 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
 
     if hasattr(selection, "model_dump"):
         selection = selection.model_dump(mode="json", by_alias=True)
-    if not isinstance(selection, dict) or set(selection) != {"dimensions", "measureIndex"}:
+    keys = {"dimensions", "measureIndex"}
+    if components:
+        keys.add("componentIndex")
+    if not isinstance(selection, dict) or set(selection) != keys:
+        if components:
+            _problem("Select the displayed dimensions, measure and a contributing component.")
         _problem("Select the dimensions and measure of a tile result.")
     measure_index = selection["measureIndex"]
-    if type(measure_index) is not int or not 0 <= measure_index < len(measures):
+    if type(measure_index) is not int or not 0 <= measure_index < tile.measure_count:
         _problem("The selected measure does not belong to this tile.")
+    total = False
+    if components:
+        index = selection["componentIndex"]
+        if type(index) is not int or not 0 <= index < len(components):
+            _problem("Choose a contributing measure from this calculation.")
+        measure, total = components[index].field, components[index].total
+        sources = tile.drill_sources([measure])
+    else:
+        measure = measures[measure_index]
     values = selection["dimensions"]
     if not isinstance(values, list) or len(values) != len(tile.dimensions):
         _problem("Supply exactly the dimensions displayed by this tile.")
@@ -239,9 +257,16 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         if not all(isinstance(part, str) for part in key) or key in selected or key not in dimensions:
             _problem("The selected dimensions do not match this tile.")
         value = item["value"]
-        if value is not None and not isinstance(value, (str, int, float, bool)):
-            _problem("Select one scalar value for each dimension.")
+        if value is not None:
+            try:
+                validate_scalar(value)
+            except ValueError:
+                _problem("Select one scalar value for each dimension.")
         selected[key] = value
+    # The total still uses the original participating paths and filters. Only
+    # the equality predicates for the clicked group's dimension values go away.
+    if total:
+        selected.clear()
     plan = plan_drill_fields(planner, query.explore, original, sources)
     statement = plan.select
     labels = {_key(field): output.alias for field, output in zip(sources, statement.expressions)}
@@ -265,14 +290,9 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         elif value is None:
             conditions.append(exp.Is(this=column(key), expression=exp.Null()))
         else:
-            try:
-                literal: exp.Expression = bind(plan.parameters, value)
-            except (ValueError, TypeError):
-                _problem("The selected dimension has an invalid value.")
-            conditions.append(column(key).eq(literal))
+            conditions.append(column(key).eq(bind(plan.parameters, value)))
     # SQL aggregates ignore NULL inputs, including count(column) and DISTINCT.
     # MIN/MAX drill shows all inputs used to compute the extremum, not just ties.
-    measure = measures[measure_index]
     conditions.append(exp.Not(this=exp.Is(this=column(_key(measure)), expression=exp.Null())))
     plan.select = exp.select(*(column(_key(field)).as_(labels[_key(field)], quoted=True)
                              for field in tile.detail_fields)).from_(statement.subquery("contributors")).where(*conditions)
@@ -281,5 +301,9 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         warnings.append("Related detail branches can repeat a contributing row. Detail row counts are not the chart measure.")
     if measure.aggregate == "count_distinct":
         warnings.append("These are raw contributing rows; repeated values count once in COUNT DISTINCT.")
-    plan.metadata.update(grain="Raw rows contributing to the selected measure", drill=True)
+    grain = "Raw rows contributing to the selected measure"
+    if components:
+        grain = ("Raw rows contributing to the filtered total" if total else
+                 "Raw rows contributing to the selected group")
+    plan.metadata.update(grain=grain, drill=True)
     return model, _ordered(plan, tile.detail_fields, catalog, model.definition, tile.limit)

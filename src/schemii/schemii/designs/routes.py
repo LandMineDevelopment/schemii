@@ -20,6 +20,7 @@ from .delivery import (
     DefinitionUpdate, DefinitionView, DesignDelivery, DesignResponse, DesignRoute,
     Expected, Guard, design_view, public_reason,
 )
+from .portable_routes import router as portable_router
 from .service import export_design, review_definitions
 from .deletion_impact import DesignObjectNotFoundError, design_deletion_impact
 from .models import (
@@ -420,7 +421,7 @@ def export_workspace_design(
     if design.revision != body.expected_design_revision:
         raise _design_conflict(DesignConflictError(design.revision))
     try:
-        return export_design(design, body, namespace=workspace.namespace)
+        return export_design(design, body, namespace=workspace.namespace, workspace=workspace)
     except DesignValidationError as error:
         raise _invalid_design(error) from error
 
@@ -495,4 +496,5 @@ async def export_snapshot_design_sql(expected_revision: Expected, guard: Guard) 
 
 
 router.include_router(workspace)
+router.include_router(portable_router)
 router.include_router(snapshot)

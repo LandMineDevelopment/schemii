@@ -17,27 +17,21 @@ from .tile_queries import DashboardPlanning
 _BINDING_KEY = secrets.token_bytes(32)
 
 
-def _dashboard_scopes(model, dashboard):
-    # Required conditional rules are set on tiles. New model revisions are
-    # unpublished until the author updates the dashboard.
+def viewer_scopes(model, dashboard, catalog):
+    """New model revisions are unpublished until the author updates the dashboard."""
     if model.revision != dashboard.model_revision:
         return []
-    return [
-        scope
-        for scope in model.definition.scopes
-        if (scope.requirement == "optional" and scope.id in dashboard.optional_filters)
-        or (scope.requirement == "required" and scope.kind == "required")
-    ]
+    return dashboard_prompts(model.definition, dashboard, catalog)
 
 
-def viewer_scopes(model, dashboard, catalog):
-    """Limit dashboard controls to bindings available on the viewer's connection."""
+def dashboard_prompts(definition, dashboard, catalog):
+    """Controls a viewer can answer if this definition is used for the dashboard."""
     columns = {
         table["name"]: {c["name"] for c in table["columns"]}
         for table in catalog.document["tables"]
     }
     sources = {
-        node.id: node.table for node in model.definition.nodes if not node.derivation
+        node.id: node.table for node in definition.nodes if not node.derivation
     }
 
     def readable_domain(domain):
@@ -68,8 +62,12 @@ def viewer_scopes(model, dashboard, catalog):
     # Dropping individual alternatives could silently change the default.
     return [
         scope
-        for scope in _dashboard_scopes(model, dashboard)
-        if all(available(option) for option in scope.alternatives)
+        for scope in definition.scopes
+        if (
+            (scope.requirement == "optional" and scope.id in dashboard.optional_filters)
+            or (scope.requirement == "required" and scope.kind == "required")
+        )
+        and all(available(option) for option in scope.alternatives)
     ]
 
 

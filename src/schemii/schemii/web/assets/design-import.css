@@ -1,0 +1,54 @@
+.design-import { width: min(490px, calc(100vw - 24px)); }
+.design-import .ui-dialog__shell { grid-template-rows: auto minmax(0, 1fr) auto; }
+.design-import-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 18px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  scroll-padding: 12px;
+}
+.design-import-body > :empty { display: none; }
+.design-import-files {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 10px;
+}
+.design-import-files span { grid-column: 1 / -1; }
+.design-import-files span, .design-import .ui-named-action__label {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+}
+.design-import input { width: 100%; min-width: 0; min-height: 40px; font-weight: 400; }
+.design-import input::file-selector-button {
+  margin-right: 10px;
+  padding: 8px 12px;
+  min-height: 40px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-3);
+  cursor: pointer;
+}
+.design-import input:enabled::file-selector-button:hover { border-color: var(--accent); }
+.design-import-summary { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 14px; }
+.design-import-summary p, .design-import-summary dl { margin: 0; color: var(--muted); }
+.design-import-summary dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 24px; }
+.design-import-summary dl div { display: flex; justify-content: space-between; gap: 4px; }
+.design-import-summary dd { margin: 0; color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.design-import-warnings { padding: 10px 12px; border-radius: var(--radius); background: rgba(var(--warning-rgb), .08); }
+.design-import-warnings strong { color: var(--warning); }
+.design-import-warnings ul { margin: 4px 0 0; padding-left: 17px; }
+.design-import [role="status"] { color: var(--muted); }
+.design-import .ui-button { min-height: 40px; }
+@media (max-width: 600px) {
+  .design-import-body { padding: 14px; }
+  .design-import .ui-named-action__label input { font-size: 16px; }
+  .design-import-summary dl { column-gap: 16px; }
+}
