@@ -15,6 +15,7 @@ from schemii.common.backends.design import (
     DesignEdits,
     DesignValidationError,
     SchemiiDesignContent,
+    authored_content_document,
 )
 from schemii.common.backends.registry import design_dialect
 from schemii.common.backends.schema import SchemaModel
@@ -130,8 +131,7 @@ def export_design(
     *,
     namespace: str | None = None,
 ) -> SchemiiDesignExport:
-    """Add the legacy download envelope to a provider's schema-only export."""
-    service = DesignService.authored(design.content)
+    """Render a saved authored design in its versioned download envelope."""
     media_type: Literal["application/json", "application/sql"]
     if request.format == "schemii_json":
         document = {
@@ -139,7 +139,7 @@ def export_design(
             "workspaceId": design.workspace_id,
             "designRevision": design.revision,
             "fingerprint": design.fingerprint,
-            "content": json.loads(service.export("json")),
+            "content": authored_content_document(design.content, by_alias=True),
         }
         content = (
             json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -147,6 +147,7 @@ def export_design(
         extension = "json"
         media_type = "application/json"
     else:
+        service = DesignService.authored(design.content)
         sql = service.export(
             "sql", include_drops=request.include_drop_statements, namespace=namespace
         )

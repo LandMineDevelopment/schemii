@@ -254,7 +254,7 @@ const tableEditor = createTableEditor({
     editable: isDesignWorkspace(),
   }),
   setSubmitting: value => { state.designSubmitting = value; },
-  onDraftChange: updateDesignControls,
+  onDraftChange: updateHeader,
   onSettled: updateHeader,
   saveTable: commands.saveTable,
   onSaved: (table, design) => {
@@ -332,7 +332,7 @@ function clearInspection() {
 const session = createWorkspaceSession({
   signal, api, state, commitWorkspaceState, layout: workspaceLayout, camera, canvas, inspectorPane,
   display, picker, connections, designEditors, tableEditor, sqlConsole, working, snapshots,
-  clearInspection, confirmOpen: () => byId("confirm-dialog").open, showToast, errorToast,
+  clearInspection, askConfirmation, confirmOpen: () => byId("confirm-dialog").open, showToast, errorToast,
 });
 inspectorReady = true;
 
