@@ -87,7 +87,7 @@ async function mounted(t, viewport, existing = false) {
     const path = new URL(request.url()).pathname.replace(/^\/api\/v1\/(schemoo\/models\/current|common)/, "");
     const send = json => route.fulfill({ json });
     const body = request.postDataJSON();
-    if (path.startsWith("/previews")) {
+    if (path.startsWith("/previews") || path === "/explore") {
       // Match the serialized ScopeSelection, even when the draft omitted active.
       for (const choice of Object.values(body?.explore?.selections || {})) choice.active ??= false;
     }
@@ -105,7 +105,7 @@ async function mounted(t, viewport, existing = false) {
       }
       case "GET /previews": return send({ previews });
       case "POST /previews": {
-        const record = { ...body, id: "saved", revision: 1 };
+        const record = { ...body, id: previews.length ? "copy" : "saved", revision: 1 };
         previews.push(record);
         return send(record);
       }
@@ -324,6 +324,13 @@ test("repair obsolete filters explicitly while keeping active inputs and accepti
   await expect($("#saved-previews p")).toHaveText("Preview saved");
   await expect(button("Save changes to selected preview")).toBeDisabled();
   assert.deepEqual(previews.at(-1).explore.selections.completed, { ...completed, active: false });
+  await $("#save-model").click();
+  await expect($("#save-model")).toBeDisabled();
+  assert.equal(model.explore.selections.completed.active, false);
+  await expect($("#workbench")).not.toHaveAttribute("inert", "");
+  await expect(button("Save changes to selected preview")).toBeDisabled();
+  await pick("Saved preview", "Working preview");
+  await expect($(".ui-confirmation")).toHaveCount(0);
 });
 
 test("switching saved groupings verifies the plan pin, keeps filters and restores the working query", async t => {

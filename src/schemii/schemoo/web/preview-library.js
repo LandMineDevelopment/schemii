@@ -34,7 +34,12 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
   const active = () => records.find(preview => preview.id === activeId);
   const modified = () => {
     const { draft } = getContext();
-    return baseline != null && draft != null && !samePreview(draftExplore(draft), draftExplore(baseline));
+    if (!baseline || !draft) return false;
+    // A model save replaces the submitted choices with the server's expanded
+    // defaults. Both representations describe the same saved preview.
+    const query = draftExplore(draft), saved = active()?.explore;
+    return !samePreview(query, draftExplore(baseline))
+      && (!saved || saved === baseline || !samePreview(query, draftExplore(saved)));
   };
   const blocked = () => pending || isBlocked() || !loaded;
   function checkSave() {
@@ -67,8 +72,7 @@ export function createPreviewLibrary({ host, getContext, applyExplore, isBlocked
       setPending(true); update();
       try {
         const saved = await requestJson(path(), { method: "POST", body: { name, explore } });
-        // Compare the draft to what we submitted. Server defaults are not edits,
-        // and any changes made during the request still need saving.
+        // Keep the submission separate so edits during the request stay dirty.
         records.push(saved); activeId = saved.id; baseline = explore; error = ""; notice = "Preview saved";
       } finally { setPending(false); render(); }
     } });
