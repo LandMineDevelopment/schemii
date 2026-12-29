@@ -37,23 +37,27 @@ const data = {
 };
 data.share = data.status;
 const drills = [];
+const plans = { monthly: { drillAvailable: true }, status: { drillAvailable: true }, total: { scalar: true, drillAvailable: false } };
 async function response(route, path) {
   const ok = json => route.fulfill({ json });
   if (path === '/api/v1/auth/me') return ok({ user: { username: 'test' },
     capabilities: permissions.edit ? ['schemer:access', 'schemer:author', 'schemoo:access'] : ['schemer:access'] });
   if (path === api) return ok({ dashboards: [{ ...dashboard, tileCount: tiles.length }] });
   if (path.endsWith('/context')) {
-    const shared = { id: model.id, name: model.name, revision: model.revision, bindingKey: 'a'.repeat(64), definition: { scopes: [] } };
+    const shared = { id: model.id, name: model.name, database: model.database, namespace: model.namespace, revision: model.revision, bindingKey: 'a'.repeat(64), definition: { scopes: [] } };
     return ok({ dashboard, model: permissions.edit ? model : shared, catalog: permissions.edit ? catalog : {}, permissions });
   }
   if (!path.endsWith('/executions/stream')) return route.abort();
   const { selection } = route.request().postDataJSON();
   if (selection) drills.push(selection);
   const batch = selection ? [path.split('/').at(-3)] : tiles.map(tile => tile.id);
-  const frames = [{ type: 'start', tiles: batch.map(tileId => ({ tileId, plan: permissions.edit ? { sql } : {} })) }];
+  const frames = [{ type: 'start', tiles: batch.map(tileId => ({
+    tileId, plan: { ...(!selection && plans[tileId]), ...(permissions.edit && { sql }) },
+  })) }];
   for (const tileId of batch) {
-    const [names, rows] = data[selection ? 'report' : tileId];
-    frames.push({ type: 'rows', tileId, columns: names.map(name => ({ name })), rows }, { type: 'complete', tileId });
+    const [names, rows, completion] = data[selection ? 'report' : tileId];
+    frames.push({ type: 'rows', tileId, columns: names.map(name => ({ name })), rows },
+      { type: 'complete', tileId, rowCount: rows.length, ...completion });
   }
   frames.push({ type: 'end' });
   return route.fulfill({ body: frames.map(frame => JSON.stringify(frame)).join('\n'), contentType: 'application/x-ndjson' });
@@ -74,6 +78,21 @@ await offlineReport(response, async page => {
   };
 
   await expect(card('total').locator('.kpi-value span')).toHaveText(count);
+  await open('total');
+  await expect(viewer.locator('.kpi-value strong')).toHaveText('10');
+  await expect(viewer.locator('.drill-mark')).toHaveCount(0);
+  await close();
+  // A row arriving before completion cannot flash as the KPI, even for a scalar plan.
+  const states = await page.evaluate(async tile => {
+    const { renderVisualization } = await import('/schemer-assets/visualizations.js');
+    const host = document.createElement('div');
+    const rows = { columns: [{ name: 'Count' }], rows: [[20]], plan: { scalar: true } };
+    return [{ loading: true }, { complete: true }, { complete: true, limitReached: true }].map(state => {
+      renderVisualization(host, tile, { ...rows, ...state });
+      return host.querySelector('.kpi-value strong')?.textContent ?? null;
+    });
+  }, tiles.find(tile => tile.id === 'total'));
+  assert.deepEqual(states, [null, '20', null]);
   await expect(card('status').locator('.bar-measure-caption')).toHaveText(count);
   await expect(card('monthly').locator('.chart-legend')).toContainText(count + ' · Current');
   const firstGroup = card('grouped').locator('.bar-group').first();
@@ -172,5 +191,39 @@ await offlineReport(response, async page => {
   await expect(viewer.locator('.bar-group')).toHaveCount(2);
   await expect(viewer.locator('.drill-hint, .drill-mark, .viewer-footer button')).toHaveCount(0);
   await expect(button('Show tile SQL')).toHaveCount(0);
+  await close();
+
+  // Refuse even a plausible first row in a stale, incomplete or multi-row stream.
+  const cases = [
+    ['spend', [[100]], '100'], ['zero', [[0]], '0'], ['missing', [[null]], 'NULL'],
+    ['empty', [], /No matching/], ['groups', [[20], [80]], /more than one/],
+    ['partial', [[20]], /truncated/, { limitReached: true }],
+    ['lost', [[20]], /did not receive/, { rowCount: 2 }],
+    ['unknown', [[20]], /aggregation report/], ['legacy', [[20]], /aggregation report/],
+    ['stopped', [[20]], /Stopped/, { type: 'error', message: 'Stopped' }],
+  ];
+  tiles.length = 0;
+  for (const [id, rows, , completion] of cases) {
+    const measure = id === 'legacy' ? { table: 'summary', column: 'amount', aggregate: 'none' }
+      : { ...field('spend'), aggregate: 'sum' };
+    tiles.push({ id, title: id, kind: 'kpi', dimensions: [], measures: [measure], detailFields: [] });
+    if (id !== 'unknown') plans[id] = { scalar: true };
+    data[id] = [['SUM(Orders.spend)'], rows, completion];
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload();
+  for (const [id, , expected] of cases) {
+    if (typeof expected === 'string') await expect(card(id).locator('.kpi-value strong')).toHaveText(expected);
+    else {
+      await expect(card(id).locator('.empty-state')).toHaveText(expected);
+      await expect(card(id).locator('.kpi-value')).toHaveCount(0);
+    }
+  }
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/kpis.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open('groups');
+  await expect(viewer.locator('.empty-state')).toHaveText(/more than one/);
+  await expect(viewer.locator('.kpi-value')).toHaveCount(0);
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/groups.png' });
   console.log('Measure names, row sizing, overlap, scroll cues, SQL, selection scope, pane retention and grants passed.');
 });

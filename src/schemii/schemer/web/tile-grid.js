@@ -95,7 +95,7 @@ function renderBody(entry, cache, actions, placeholder) {
     return;
   }
   renderVisualization(body, tile, data, { compact: true, modelId: entry.modelId });
-  updateStreamStatus(body, data, true);
+  if (tile.kind !== 'kpi') updateStreamStatus(body, data, true);
   const state = data.error ? 'interrupted' : data.limitReached ? 'preview limit' : data.loading ? 'loading…' : 'complete';
   const started = entry.started;
   status.textContent = !data.rows.length && data.loading ? 'Running…'

@@ -4,7 +4,7 @@ import { expect } from '@playwright/test';
 import { offlineReport } from './schemer-fixture.mjs';
 
 const api = '/api/v1/schemer/dashboards';
-const columns = [{ name: 'id', family: 'integer' }, { name: 'status', family: 'text' }];
+const columns = [{ name: 'id', family: 'integer' }, { name: 'status', family: 'text' }, { name: 'spend', family: 'integer' }];
 const catalog = { connectionId: 'archive', connectionRevision: 1, tables: [{ name: 'orders', columns }] };
 const model = {
   id: 'm', name: 'Order books', connectionId: 'archive', revision: 1,
@@ -74,13 +74,89 @@ await offlineReport(response, async page => {
   await expect(button('Remove Dimensions 1')).toBeFocused();
   await expect(page.locator('.field-output button')).toHaveCount(1);
   await choose('Add measures', 'id');
-  await button('Apply & run').click();
-  await expect(page.getByRole('tab', { selected: true })).toHaveText('Drill-through columns');
+  await page.getByRole('tab', { name: 'Drill-through columns' }).press('Enter');
   await choose('Add drill-through columns', 'id');
+  await expect(page.locator('.tile-editor-body')).toContainText('2 of 64 distinct');
+  await button('Turn off drill and clear columns').press('Enter');
+  await expect(page.getByRole('tab', { name: 'Drill-through columns' })).toBeFocused();
+  await expect(page.locator('.tile-editor-body')).toContainText('No drill');
   await button('Apply & run').click();
   await finishSave();
+  assert.deepEqual(dashboard.tiles[0].detailFields, []);
   await expect(button('Retry tile')).toBeVisible();
   await expect(page.locator('.tile-error')).not.toContainText('Refresh');
+
+  // A saved grouped summary can be repaired without discarding its definition.
+  model.definition.nodes.push({ id: 'summary', label: 'By order', table: 'orders',
+    derivation: { kind: 'aggregate', source: 'o', groupBy: ['id'],
+      outputs: [{ id: 'amount', label: 'Amount', operation: 'sum', column: 'spend' }] } });
+  dashboard.tiles.push({ id: 'old', kind: 'kpi', title: 'Spend', dimensions: [], reportFilters: [],
+    measures: [{ table: 'summary', column: 'amount', aggregate: 'none' }] });
+  dashboard.tiles.push({ ...dashboard.tiles[1], id: 'by-order', title: 'By order' });
+  await page.reload();
+  await button('Edit Spend').press('Enter');
+  await button('Next repair').press('Enter');
+  await expect(page.locator('.tile-editor [role=alert]')).toContainText('aggregation report');
+  assert.equal(held, null);
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/legacy.png' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button('Remove Measures 1').press('Enter');
+  await choose('Add measures', 'spend');
+  await choose('Measure 1 aggregation', 'Sum');
+  await expect(page.locator('.tile-editor [role=alert]')).toBeEmpty();
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/repair.png' });
+  await button('Next repair').press('Enter');
+  await expect(page.getByRole('textbox', { name: 'Tile title' })).toHaveValue('By order');
+  assert.equal(held, null);
+  await choose('Analytics view', 'Aggregation report');
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  assert.deepEqual(dashboard.tiles[1].measures, [{ table: 'o', column: 'spend', aggregate: 'sum' }]);
+  assert.equal(dashboard.tiles[2].kind, 'aggregate');
+  assert.equal(dashboard.tiles[2].measures[0].aggregate, 'none');
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // A compatible model update and all legacy repairs must share one guarded PUT.
+  const repaired = structuredClone(dashboard.tiles);
+  model.revision = 2;
+  dashboard.tiles[2].kind = 'kpi';
+  const extra = Array.from({ length: 63 }, (_, i) => ({ name: 'extra' + i, family: 'text' }));
+  columns.push(...extra);
+  dashboard.tiles[0].detailFields = extra.map(({ name }) => ({ table: 'o', column: name, aggregate: 'none' }));
+  const update = page.locator('#update-dashboard-model');
+  const submit = page.locator('.tile-editor').getByRole('button', { name: 'Update to v2' });
+  async function repairForUpdate() {
+    await update.press('Enter');
+    await page.getByRole('tab', { name: 'Drill-through columns' }).press('Enter');
+    await button('Turn off drill and clear columns').press('Enter');
+    await button('Next repair').press('Enter');
+    await expect(page.getByLabel('Tile title')).toHaveValue('By order');
+    await choose('Analytics view', 'Aggregation report');
+    assert.equal(held, null);
+  }
+  await page.reload();
+  await button('Edit By order').press('Enter');
+  await expect(update).toBeFocused();
+  await repairForUpdate();
+  dashboard.revision++; // A competing save after the repair dialog opened.
+  const original = structuredClone(dashboard);
+  await submit.press('Enter');
+  await expect(page.locator('.tile-editor [role=alert]')).toContainText('Refresh before updating');
+  await button('Cancel').press('Enter');
+  await expect(page.locator('.tile-editor')).toHaveCount(0);
+  assert.equal(held, null);
+  assert.deepEqual(dashboard, original);
+  await page.reload();
+  await repairForUpdate();
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/update.png' });
+  await submit.press('Enter');
+  await finishSave();
+  assert.equal(dashboard.expectedRevision, original.revision);
+  assert.equal(dashboard.revision, original.revision + 1);
+  assert.equal(dashboard.modelRevision, 2);
+  assert.deepEqual(dashboard.tiles, repaired);
+  await expect(update).toBeHidden();
+
   await button('Rename dashboard').click();
   await page.getByLabel('Dashboard name').fill('Current dashboard');
   await button('Save name').click();

@@ -9,6 +9,7 @@ from schemii.schemoo.prototype import resolve_parameter
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from .time_analysis import source_type, validate_time_analysis
+from .tile_queries import plan_tile_output
 from .viewer import viewer_dashboard
 from .access import available_dashboards, owned_report_services, prepare_dashboard
 from .dashboard_models import Dashboard, DashboardCreate, DashboardUpdate
@@ -100,10 +101,13 @@ def validate_dashboard(services, owner, body):
                for key in tile.selections):
             raise ValueError("Tile selections may only override required source-conditional model filters")
         _validate_selections(scopes, tile.selections)
-        for fields in (tile.dimensions + tile.measures, tile.detail_fields):
-            if fields:
-                planner.plan(ExploreState(root=definition.root, fields=fields,
-                                          reportFilters=tile.report_filters, limit=tile.limit))
+        if tile.measures:
+            explore = ExploreState(root=definition.root, fields=tile.dimensions + tile.measures,
+                                   reportFilters=tile.report_filters, limit=tile.limit)
+            plan_tile_output(planner, tile, explore, bounded=True)
+        if tile.detail_fields:
+            planner.plan(ExploreState(root=definition.root, fields=tile.detail_fields,
+                                      reportFilters=tile.report_filters, limit=tile.limit))
         validate_time_analysis(tile, catalog, definition)
         for field in tile.measures:
             if tile.kind in {"bar", "line", "donut"} and field.aggregate not in {"count", "count_distinct"} and not numeric(field.table, field.column):

@@ -4,7 +4,7 @@ import { dimensionLabel, lineSeries, linePath, lineTicks, measureTicks } from '.
 import { barColor, barGroups, dimensionName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
-import { markSelection } from './dashboard-state.js';
+import { isKpiMeasure, kpiGuidance, markSelection } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
@@ -65,14 +65,34 @@ function chartNavigation(viewport) {
   };
 }
 
+function kpiMessage(tile, result) {
+  if (result.error) return result.error;
+  if (result.limitReached || result.visualTruncated) return 'The preview was truncated. Refresh to get a complete KPI.';
+  if (result.loading || result.hasMore) return 'Waiting for the complete KPI…';
+  if (!result.complete) return 'The KPI is incomplete. Refresh to try again.';
+  if (!isKpiMeasure(tile) || result.plan?.scalar !== true) return kpiGuidance;
+  if (!result.rows.length) return '';
+  if (result.rows.length > 1 || result.cachedRows > 1 || result.columns.length > 1 || result.rows[0]?.length > 1) {
+    return 'This result contains more than one value. Use an aggregation report to see all groups.';
+  }
+  if (!result.columns[0] || !Array.isArray(result.rows[0]) || result.rows[0][0] === undefined) {
+    return 'The KPI is missing its value. Refresh to try again.';
+  }
+  return '';
+}
+
 // One render per mounted view. Removing the content also releases its
 // snapshot and callbacks. Rows only append within a single ResultCache.
 const rendered = new WeakMap();
 export function renderVisualization(host, tile, fullResult, settings = {}) {
-  const { onDrill, compact = false, modelId } = settings;
-  if (!fullResult.rows.length) {
-    const text = fullResult.loading ? 'Waiting for the first rows…' : fullResult.error ? fullResult.error
-      : fullResult.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.';
+  const { compact = false, modelId } = settings;
+  // Viewer projections hide the configured detail fields. The plan supplies
+  // eligibility separately from the caller's current permission to drill.
+  const onDrill = fullResult.plan?.drillAvailable === true ? settings.onDrill : null;
+  const message = tile.kind === 'kpi' && kpiMessage(tile, fullResult);
+  if (message || !fullResult.rows.length) {
+    const text = message || (fullResult.loading ? 'Waiting for the first rows…' : fullResult.error ? fullResult.error
+      : fullResult.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.');
     host.replaceChildren(element('p', { className: 'empty-state', text }));
     return;
   }

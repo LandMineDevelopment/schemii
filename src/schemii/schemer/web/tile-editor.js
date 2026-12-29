@@ -6,14 +6,15 @@ import { renderReportFilters, renderParameterValues } from '#model/filter-contro
 import { aggregateChoices, fieldLabel } from '#model/model-columns.js';
 import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
-import { TILE_TYPES, tileErrors, fieldChoices, fieldKey } from './dashboard-state.js';
+import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, isKpiMeasure } from './dashboard-state.js';
 
 function icon(name, label, onClick, disabled = false) {
   const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = onClick; button.disabled = disabled; return button;
 }
-export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
+export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext, saveLabel = 'Apply & run' }) {
   const current = structuredClone(tile);
   current.selections ||= {};
+  current.detailFields ||= [];
   const original = JSON.stringify(current);
   const modelDraft = { ...structuredClone(model.definition), fields: [], selections: current.selections, reportFilters: current.reportFilters };
   const dialog = element('dialog', { className: 'ui-dialog tile-editor', attrs: { 'aria-label': 'Configure analytics tile' } });
@@ -51,8 +52,9 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
   function fieldList(title, key, measure = false) {
     const host = element('section', { className: 'field-section', dataset: { fieldList: key } });
     host.append(element('h3', { text: title }));
-    if (!choicesByMode.has(measure)) choicesByMode.set(measure, fieldChoices(model, catalog, '', measure));
-    const choices = choicesByMode.get(measure);
+    const mode = !measure ? 'raw' : current.kind === 'kpi' ? 'kpi' : 'measure';
+    if (!choicesByMode.has(mode)) choicesByMode.set(mode, fieldChoices(model, catalog, mode));
+    const choices = choicesByMode.get(mode);
     const select = modelSelect(`Add ${title.toLowerCase()}`, choices.map((field, index) => [String(index), field.label]), '', value => {
       const field = choices[Number(value)]; if (!field || current[key].length >= 64) return;
       const options = aggregateChoices(modelDraft, catalog, field);
@@ -106,7 +108,8 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
     return host;
   }
   function render(focusList, focusIndex) {
-    refreshValidation();
+    const count = drillSourceCount(current);
+    if (invalid || count > 64 || (current.kind === 'kpi' && current.measures.length && !isKpiMeasure(current))) validate();
     disposeSelects(body); body.replaceChildren();
     tabbar.replaceChildren();
     const tabs = [['fields', 'View & fields'], ['filters', 'Optional filters'], ...(current.kind === 'detail' ? [] : [['drill', 'Drill-through columns']])];
@@ -122,7 +125,9 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
         body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis; remaining dimensions define separate lines for each measure. Move dimensions to change their roles. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars. Additional dimensions define the series.' }));
         if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions'));
         body.append(fieldList('Measures', 'measures', true));
-        body.append(element('p', { className: 'hint', text: 'Choose at least one drill-through column to show the records behind this tile.' }));
+        body.append(element('p', { className: 'hint', text: current.detailFields.length
+          ? `Drill-through uses ${count} of 64 distinct source fields, including this view.`
+          : 'No drill. Add optional drill-through columns to show contributing records.' }));
       }
     } else if (tab === 'filters') {
       const parameters = element('section'), filters = element('section'); body.append(parameters, filters);
@@ -130,7 +135,15 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
       if (optionalDraft.scopes.length) renderParameterValues(parameters, { draft: optionalDraft, catalog, force: true, onChange: () => { current.selections = optionalDraft.selections; }, onLoadDomain });
       renderReportFilters(filters, { draft: modelDraft, catalog, onChange: () => { current.reportFilters = modelDraft.reportFilters; }, onLoadDomain });
       body.prepend(element('p', { className: 'hint', text: 'These filters apply only to this tile. Required model slicers are controlled by the dashboard.' }));
-    } else body.append(element('p', { className: 'hint', text: 'Choose the raw columns shown after selecting a chart mark or aggregate value. Schemer adds the clicked group and measure filters automatically. Related detail fields can produce multiple rows per contributing record.' }), fieldList('Drill-through columns', 'detailFields'));
+    } else {
+      body.append(element('p', { className: 'hint', text: `${count} of 64 distinct source fields across this view and drill-through. Related columns can repeat contributing records.` }));
+      if (current.detailFields.length) {
+        const clear = element('button', { type: 'button', className: 'ui-button', text: 'Turn off drill and clear columns' });
+        clear.onclick = () => { current.detailFields = []; render(); tabbar.querySelector('[aria-selected=true]').focus(); };
+        body.append(clear);
+      } else body.append(element('p', { className: 'hint', text: 'No drill. Add a column to enable drill-through.' }));
+      body.append(fieldList('Drill-through columns', 'detailFields'));
+    }
     if (focusList) {
       const section = body.querySelector(`[data-field-list="${focusList}"]`);
       (section.querySelectorAll('.field-output')[focusIndex] || section.querySelector('input')).focus();
@@ -138,27 +151,28 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain }) {
   }
   function close() {
     if (pending) return;
-    if (JSON.stringify(current) !== original && !window.confirm('Discard changes to this tile?')) return;
+    if ((step > 1 || JSON.stringify(current) !== original)
+        && !window.confirm(total > 1 ? 'Discard all unsaved tile changes?' : 'Discard changes to this tile?')) return;
     dialog.close();
   }
-  const save = element('button', { type: 'button', className: 'ui-button primary', text: 'Apply & run' });
+  const save = element('button', { type: 'button', className: 'ui-button primary', text: step < total ? 'Next repair' : saveLabel });
   save.onclick = async () => {
     if (pending) return;
-    const problems = validate();
-    if (problems) {
-      if (problems === 1 && current.kind !== 'detail' && !current.detailFields.length) {
-        tab = 'drill';
-        render('detailFields');
-      }
+    if (validate()) return;
+    const edited = { ...current, title: current.title.trim() };
+    if (step < total) {
+      dialog.addEventListener('close', () => onNext(edited), { once: true });
+      dialog.close();
       return;
     }
     pending = true;
     const unlock = lockForSave(dialog, save);
-    try { await onSave({ ...current, title: current.title.trim() }); dialog.close(); }
+    try { await onSave(edited); dialog.close(); }
     catch (failure) { error.textContent = failure.message; }
     finally { pending = false; unlock(); }
   };
-  dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: 'Configure tile' }), icon('close', 'Close tile editor', close)]),
+  const heading = total > 1 ? `Repair tiles · ${step} of ${total}` : 'Configure tile';
+  dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: heading }), icon('close', 'Close tile editor', close)]),
     element('div', { className: 'tile-basics' }, [element('label', { className: 'stack' }, ['Title', name]), element('div', { className: 'stack' }, ['Analytics view', type])]), tabbar, body,
     element('footer', { className: 'ui-dialog__actions' }, [error, element('button', { type: 'button', className: 'ui-button', text: 'Cancel', attrs: { id: 'cancel-tile-edit' } }), save]));
   dialog.querySelector('#cancel-tile-edit').onclick = close;

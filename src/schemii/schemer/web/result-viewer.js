@@ -211,7 +211,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const result = cache.snapshot();
     const mounted = renderVisualization(chartBody, tile, result, { modelId, canExport, canExportCached: canExport && !!verifyExport, onDrill: !canDrill || tile.kind === 'detail' ? null : showDetails });
     if (mounted) gridInteractions(chartBody, result);
-    updateStreamStatus(chartBody, result);
+    if (tile.kind !== 'kpi') updateStreamStatus(chartBody, result);
     showStatus(chartStatus, tile, result);
     footer(chartFooter, cache);
   }

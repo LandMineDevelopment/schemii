@@ -93,7 +93,14 @@ export class ResultCache {
         this.bytes += bytes; this.rows.push(row);
       }
     }
-    if (frame.type === 'complete') { this.complete = true; this.limitReached ||= frame.limitReached; this.reason ||= frame.reason; this.hasMore = false; this.loading = false; }
+    if (frame.type === 'complete') {
+      this.limitReached ||= frame.limitReached;
+      this.reason ||= frame.reason;
+      this.hasMore = this.loading = false;
+      if (this.plan?.scalar && !this.limitReached && frame.rowCount !== this.rows.length) {
+        this.fail(new Error('The KPI did not receive all result rows.'));
+      } else this.complete = true;
+    }
     if (frame.type === 'error') {
       this.fail(Object.assign(new Error(frame.message || 'The query failed.'), { code: frame.code }));
     }

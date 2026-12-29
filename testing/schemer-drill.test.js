@@ -1,10 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { verifyReportContext } from '../src/schemii/schemer/web/dashboard-refresh.js';
-import { markSelection } from '../src/schemii/schemer/web/dashboard-state.js';
+import { sameQuery, verifyReportContext } from '../src/schemii/schemer/web/dashboard-refresh.js';
+import { markSelection, tileErrors } from '../src/schemii/schemer/web/dashboard-state.js';
 import { DashboardStreams } from '../src/schemii/schemer/web/dashboard-streams.js';
 
-test('viewer drill rechecks the original report on every open and recovers after restoration', async t => {
+function checkKpi() {
+  const fields = Array.from({ length: 65 }, (_, i) => ({ table: 'customers', column: i ? 'c' + i : 'spend' }));
+  const tile = { kind: 'kpi', title: 'Spend', dimensions: [], measures: [{ ...fields[0], aggregate: 'sum' }], detailFields: [] };
+  const grouped = { ...tile, measures: [{ table: 'summary', column: 'amount', aggregate: 'none' }] };
+  assert.match(tileErrors(grouped).join(' '), /aggregation report/);
+  assert.deepEqual(tileErrors(tile), []);
+  assert.deepEqual(tileErrors({ ...tile, detailFields: undefined }), []);
+  const table = { ...tile, kind: 'aggregate', measures: fields.slice(0, 64).map(field => ({ ...field, aggregate: 'sum' })) };
+  assert.deepEqual(tileErrors({ ...table, detailFields: fields.slice(0, 2) }), []);
+  assert.deepEqual(tileErrors({ ...table, measures: [...table.measures.slice(0, 63), { ...fields[0], aggregate: 'avg' }], detailFields: fields.slice(-1) }), []);
+  assert.match(tileErrors({ ...table, detailFields: fields.slice(-1) }).join(' '), /64 distinct/);
+  assert.equal(sameQuery(tile, { ...tile, kind: 'aggregate' }), false);
+}
+
+test('viewer validates KPI and drill eligibility, rechecks access and recovers after restoration', async t => {
+  checkKpi();
   const measures = ['sum', 'avg'].map(aggregate => ({ table: 'o', column: 'amount', aggregate }));
   const tile = { id: 'orders', dimensions: [{ table: 'o', column: 'region' }], measures, detailFields: [] };
   const dashboard = { id: 'report', ownerId: 'author', revision: 3, modelId: 'sales', modelRevision: 2, tiles: [tile] };
