@@ -6,10 +6,12 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 from schemii.common.backends import TargetIdentity, TargetResource, registry
+from schemii.common.backends.ddl import DDLDialect, DDLPlan
 from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
 from schemii.common.connections.operations import TargetBinding
 from schemii.schemii.migrations.errors import MigrationServiceError
 from schemii.schemii.migrations.planner import reconcile_designs
+from schemii.schemii.migrations.review import verified_design
 from schemii.schemii.migrations.service import MigrationService
 from schemii.schemii.workspaces.models import WorkspaceCreateRecord
 
@@ -52,7 +54,11 @@ def catalog(
         columns=[
             label,
             dict(
-                label, name="amount", ordinal=2, generated=generated, default_expression="label * 2"
+                label,
+                name="amount",
+                ordinal=2,
+                generated=generated,
+                default_expression="label * 2",
             ),
         ],
         unique_constraints=[
@@ -103,7 +109,8 @@ def catalog(
     )
     encoded = json.dumps(source, sort_keys=True, separators=(",", ":")).encode()
     source.update(
-        captured_at="2026-01-01T00:00:00Z", fingerprint=hashlib.sha256(encoded).hexdigest()
+        captured_at="2026-01-01T00:00:00Z",
+        fingerprint=hashlib.sha256(encoded).hexdigest(),
     )
     return DIALECT.load_schema(json.dumps(source))
 
@@ -126,7 +133,13 @@ class ImportFidelity(TestCase):
                 "positive",
                 "NO INHERIT",
             ),
-            (17, dict(index=" NULLS NOT DISTINCT"), "index", "by_label", "NULLS NOT DISTINCT"),
+            (
+                17,
+                dict(index=" NULLS NOT DISTINCT"),
+                "index",
+                "by_label",
+                "NULLS NOT DISTINCT",
+            ),
             (
                 17,
                 dict(columnless=True, check="CHECK (true) NO INHERIT"),
@@ -163,10 +176,15 @@ class ImportFidelity(TestCase):
         ).model_copy(update={"identity": identity})
         workspaces = Mock()
         service = MigrationService(
-            workspaces=workspaces, repository=Mock(), connection_access=Mock(), designs=Mock()
+            workspaces=workspaces,
+            repository=Mock(),
+            connection_access=Mock(),
+            designs=Mock(),
         )
         request = WorkspaceCreateRecord(
-            connection_id=identity.profile_id, database=schema.database, namespace=schema.namespace
+            connection_id=identity.profile_id,
+            database=schema.database,
+            namespace=schema.namespace,
         )
         with self.assertRaises(MigrationServiceError) as creation:
             service.create_import_workspace(
@@ -190,12 +208,48 @@ class ImportFidelity(TestCase):
                 ],
             )
 
+    def test_unrepresentable_result_is_a_precommit_mismatch(self):
+        before = catalog(17)
+        intended = DIALECT.import_design(before).document
+        assert isinstance(intended, SchemiiDesignContent)
+        assert isinstance(DIALECT, DDLDialect)
+        identity = TargetIdentity(
+            TargetResource("postgresql", ()), "owner", "profile", 1, "role"
+        )
+        plan = DDLPlan(
+            binding=TargetBinding("owner", "schemii", identity),
+            namespace=before.namespace,
+            catalog_fingerprint=before.fingerprint,
+            target_identity={},
+            live=intended,
+            desired=intended,
+            steps=(),
+            conversions=(),
+            rebuilds=(),
+            required_empty_tables=(),
+            rebuild_table_ids=(),
+            blockers=(),
+        )
+        after = catalog(17, index=" NULLS NOT DISTINCT")
+        with self.assertRaises(MigrationServiceError) as refused:
+            verified_design(plan, after, DIALECT)
+        self.assertEqual(refused.exception.code, "migration_result_mismatch")
+        self.assertEqual(refused.exception.status, 409)
+        self.assertEqual(
+            refused.exception.details["catalogFingerprint"], after.fingerprint
+        )
+        self.assertEqual(
+            refused.exception.details["issues"][0]["objectName"], "books.items.by_label"
+        )
+
     def test_supported_features_export_and_reconcile_without_loss(self):
         for version in (14, 15, 17, 18):
             with self.subTest(version=version):
                 schema = catalog(
                     version,
-                    unique="UNIQUE NULLS DISTINCT (label)" if version >= 15 else "UNIQUE (label)",
+                    unique="UNIQUE NULLS DISTINCT (label)"
+                    if version >= 15
+                    else "UNIQUE (label)",
                     check="CHECK (label > 0 AND 'NO INHERIT' <> 'NULLS NOT DISTINCT')",
                 )
                 imported = DIALECT.import_design(schema)
