@@ -124,8 +124,7 @@ def check_calendar(case, session, dialect, fingerprint, cast_instants):
 def model_request(catalog):
     assert len(catalog["relationships"]) == 2
     assert {t["name"]: tuple(t["primaryKey"]) for t in catalog["tables"]} == KEYS
-    nodes = [dict(id="link", table="links", label="Link")]
-    edges = []
+    nodes, edges = [dict(id="link", table="links", label="Link")], []
     fields = [dict(table="link", column="book")]
     for side in ("src", "dst"):
         pairs = [dict(sourceColumn="book", targetColumn="book"), dict(sourceColumn=side, targetColumn="page")]
@@ -137,9 +136,8 @@ def model_request(catalog):
         edges.append(dict(id="to-" + side, source="link", target=side, relationshipId=relation["id"]))
         fields.append(dict(table=side, column="page"))
     assert edges[0]["relationshipId"] != edges[1]["relationshipId"]
-    return dict(name="Linked pages", connectionId=catalog["connectionId"], database=catalog["database"],
-                namespace=catalog["namespace"],
-                sourceToken=catalog["sourceToken"], catalogFingerprint=catalog["fingerprint"],
+    binding = {key: catalog[key] for key in ("connectionId", "database", "namespace", "sourceToken")}
+    return dict(**binding, name="Linked pages", catalogFingerprint=catalog["fingerprint"],
                 definition=dict(root="link", nodes=nodes, edges=edges), explore=dict(fields=fields))
 
 
@@ -167,14 +165,10 @@ def diagram(api, user, reader, fixture, choice):
 
 def check_model(api, user, fixture, reader, sources, step=nullcontext):
     with step("model-catalog"):
-        namespace = fixture.namespace
-        catalogs = {}
-        for key, source in sources.items():
-            assert source["available"] and "model_read" in source["actions"]
-            item = api(user, "GET", "/schemoo/catalog", params=dict(connection_id=key, namespace=namespace))
-            assert item["connectionId"] == key and item["namespace"] == namespace
-            catalogs[key] = item
-
+        assert all(item["available"] and "model_read" in item["actions"] for item in sources.values())
+        catalogs = {key: api(user, "GET", "/schemoo/catalog", params=dict(connection_id=key, namespace=fixture.namespace))
+                    for key in sources}
+        assert all(c["connectionId"] == key and c["namespace"] == fixture.namespace for key, c in catalogs.items())
         catalog = catalogs[reader]
         assert catalog["supportsListAggregate"] is fixture.list_aggregate
         if fixture.seed:
@@ -240,21 +234,28 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
 
 
 def check_number_scope(api, user, catalog):
-    request = model_request(catalog)
-    request["name"] = "Required book number"
+    request = dict(model_request(catalog), name="Required book number")
+    definition = request["definition"]
+    # Both pages match book 7. The link's summary should still total 7 on each page.
+    definition["edges"][0] = dict(id="book", kind="logical", source="link", target="src",
+                                  sourceColumn="book", targetColumn="book")
+    total = dict(id="total", label="Total", operation="sum", column="book")
+    summary = dict(kind="aggregate", source="link", groupBy=KEYS["links"], outputs=[total])
+    definition["nodes"].append(dict(id="summary", table="links", label="Summary", derivation=summary))
+    request["explore"]["fields"] = [dict(table="src", column="book"), dict(table="summary", column="total")]
     alternative = dict(id="by-book", inputs=[dict(id="book", type="number", label="Book")],
-                       conditions=[dict(table="link", column="book", operator="eq", parameterId="book")])
-    request["definition"]["scopes"] = [dict(id="books", kind="required", alternatives=[alternative])]
+                       conditions=[dict(table=t, column="book", parameterId="book") for t in ("link", "src")])
+    definition["scopes"] = [dict(id="books", kind="required", rowBehavior="keep_unmatched", alternatives=[alternative])]
     model = api(user, "POST", "/schemoo/models", request, 201)
     path = "/schemoo/models/" + model["id"]
 
-    def query(value):
-        selection = dict(alternativeId="by-book", values=dict(book=value))
-        explore = dict(model["explore"], selections=dict(books=selection))
+    def query(value, root="link"):
+        explore = dict(model["explore"], root=root, selections=dict(books=dict(values=dict(book=value))))
         return dict(expectedRevision=model["revision"], explore=explore)
 
     large = 9007199254740993
-    check_rows(api, user, path, query("7"), DETAIL)
+    for root in ("link", "src"):
+        check_rows(api, user, path, query("7", root), [[7, 7], [7, 7]])
     plan = check_rows(api, user, path, query(str(large)), [])
     assert plan["activeScopes"] == ["books"] and str(large) in plan["sql"]
     assert plan["parameterValues"]["books"]["book"] == large

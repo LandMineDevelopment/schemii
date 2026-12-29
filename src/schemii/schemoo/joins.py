@@ -154,3 +154,54 @@ def multiplying_relationships(model, graph, contributor: str) -> list[dict]:
                 })
             queue.append((node, [*path, node]))
     return relationships
+
+
+def matching_branches(conditions, parents, visible):
+    """Keep one witness per hidden branch without joining unrelated branches."""
+    branches: dict[str, list[dict]] = {}
+    for item in conditions:
+        node = item["table"]
+        while node not in visible and (parent := parents[node]) and parent[0] not in visible:
+            node = parent[0]
+        branches.setdefault(node, []).append(item)
+    return branches.values()
+
+
+def refuse_repetition(operation, label, relationship):
+    path = " → ".join(item["label"] for item in relationship["path"])
+    if operation is None:
+        raise ValueError(
+            f"Cannot show {label} at the selected level of detail. The filter path {path} "
+            f"({relationship['id']}) can repeat summary rows. Select the detail explicitly or revise the filters."
+        )
+    raise ValueError(
+        f"Cannot calculate {operation.upper()} of {label}. The path {path} "
+        f"({relationship['id']}) can repeat input rows. Use a separate summary at the intended grain."
+    )
+
+
+def validate_summary_grain(model, graph, parents, summary):
+    """Prove each output against the joins actually emitted in its own SELECT."""
+    owner = summary["source"]
+    many = multiplying_relationships(model, graph, owner)
+    paths = []
+    for output in summary["outputs"]:
+        contributor = output.get("nodeId", owner)
+        path = set()
+        while contributor != owner:
+            path.add(contributor)
+            contributor = parents[contributor][0]
+        paths.append(path)
+
+        # A connected summary groups its source records. An owner-rooted
+        # summary may instead follow one chain to its contributing facts.
+        operation = output["operation"]
+        invariant = operation in {"min", "max", "count_distinct"} or output.get("distinct")
+        for relationship in many:
+            if relationship["toNode"] in path:
+                if summary.get("connection"):
+                    refuse_repetition(operation, output["label"], relationship)
+            elif not invariant:
+                refuse_repetition(operation, output["label"], relationship)
+    if any(not (a <= b or b <= a) for a in paths for b in paths):
+        raise ValueError("Outputs from independent relationship branches need separate aggregate sources to avoid multiplying their values.")
