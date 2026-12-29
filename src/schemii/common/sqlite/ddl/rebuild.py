@@ -154,7 +154,7 @@ def _mapping(
     old, new = changes[0]
     _plain(old)
     _plain(new)
-    projection(new)
+    projection(new, rebuild=RebuildBlocker.PROJECTION)
     _require(
         old.name == new.name == new.table_name == old.table_name
         and old.strict == new.strict,
@@ -351,19 +351,23 @@ def _prepare(
         if not 0 < pages * page_size <= 4 * MAX_BYTES:
             raise WorkingError("working_limit")
         _integrity(db)
-        for table, row in rows(db, catalog, budget):
+        for table, row in rows(db, catalog, budget, rebuild=RebuildBlocker.PROJECTION):
             before.add(table, row)
             if table.name == old.name:
                 for column, value in zip(projected, row[1:]):
                     if value is None:
                         _require(
-                            not column.not_null and not column.primary_key_position
+                            not column.not_null and not column.primary_key_position,
+                            RebuildBlocker.REQUIRED,
                         )
                     else:
-                        _require(type(value) is _TYPES.get(column.affinity or ""))
-                        _require(type(value) is not float or isfinite(value))
+                        _require(
+                            type(value) is _TYPES.get(column.affinity or "")
+                            and (type(value) is not float or isfinite(value)),
+                            RebuildBlocker.STORAGE,
+                        )
                         if column.primary_key_position:
-                            _require(value == row[0])
+                            _require(value == row[0], RebuildBlocker.KEY)
                 records.append(row[1:])
                 row += (None,) * len(additions)
             remaining -= charge(row)
@@ -440,7 +444,7 @@ def apply(
     after = DataDigest(actual.fingerprint)
     with _guard(db, budget, steps):
         _integrity(db)
-        for table, row in rows(db, actual, budget):
+        for table, row in rows(db, actual, budget, rebuild=RebuildBlocker.PROJECTION):
             after.add(table, row)
     _require(after.hexdigest() == plan.after)
     budget.check()

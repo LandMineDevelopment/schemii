@@ -14,6 +14,7 @@ from schemii.common.backends.files import (
     MAX_COLUMNS,
     MAX_ROWS,
     MAX_VALUE,
+    RebuildBlocker,
     Row,
     WorkingError,
     size,
@@ -44,7 +45,7 @@ class DataDigest:
         return self._hash.hexdigest()
 
 
-def projection(table: SQLiteObject) -> str:
+def projection(table: SQLiteObject, *, rebuild: RebuildBlocker | None = None) -> str:
     """Prove that rowid and every declared column can be read back."""
     if (
         table.kind != "table"
@@ -55,7 +56,7 @@ def projection(table: SQLiteObject) -> str:
         or len(table.columns) >= MAX_COLUMNS
         or any(c.hidden or _fold(c.name) == "_ROWID_" for c in table.columns)
     ):
-        raise WorkingError("working_denied")
+        raise WorkingError("working_denied", rebuild=rebuild)
     columns = ", ".join(_quote(c.name) for c in table.columns)
     sql = f"SELECT _rowid_, {columns} FROM main.{_quote(table.name)} NOT INDEXED ORDER BY _rowid_"
     if len(sql.encode()) > _MAX_SQL:
@@ -72,7 +73,11 @@ def charge(row: Row) -> int:
 
 
 def rows(
-    db: sqlite3.Connection, catalog: SQLiteCatalog, budget: ReadBudget
+    db: sqlite3.Connection,
+    catalog: SQLiteCatalog,
+    budget: ReadBudget,
+    *,
+    rebuild: RebuildBlocker | None = None,
 ) -> Iterator[tuple[SQLiteObject, Row]]:
     """Yield (_rowid_, *declared_columns) under the caller's native guards.
 
@@ -84,7 +89,7 @@ def rows(
         if table.kind == "index":
             continue
         budget.check()
-        sql = projection(table)
+        sql = projection(table, rebuild=rebuild)
         check_plan(db, sql, ())
         with closing(db.execute(sql)) as cursor:
             for row in cursor:
@@ -94,6 +99,6 @@ def rows(
                 if count < 0 or remaining < 0:
                     raise WorkingError("working_limit")
                 if len(row) != 1 + len(table.columns or ()) or type(row[0]) is not int:
-                    raise WorkingError("working_denied")
+                    raise WorkingError("working_denied", rebuild=rebuild)
                 yield table, row
     budget.check()

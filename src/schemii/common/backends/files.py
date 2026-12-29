@@ -73,6 +73,9 @@ class RebuildBlocker(Enum):
     REFERENCE = "foreign_key"
     COLUMNS = "columns"
     SCHEMA = "schema"
+    PROJECTION = "row_projection"
+    REQUIRED = "required_values"
+    STORAGE = "stored_values"
 
 
 class WorkingError(RuntimeError):
