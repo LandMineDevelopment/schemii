@@ -92,6 +92,9 @@ const requirements = new Map([
   ["index", "A rebuild requires a table without indexes, including automatic indexes."],
   ["foreign_key", "A rebuild requires an independent table with no incoming or outgoing foreign keys."],
   ["columns", "Only append nullable columns or add NOT NULL to existing non-key columns. Keep names, types and column order."],
+  ["required_values", "Adding NOT NULL requires a value in every existing row. Keep the column nullable or fill missing values first."],
+  ["stored_values", "Existing values must match the declared column types. Use finite numbers for REAL columns."],
+  ["row_projection", "Review must read every column and row ID. Avoid hidden columns and names such as _rowid_ that hide row IDs."],
   ["schema", "Review requires a schema without views, triggers, partial indexes or tables with inaccessible row IDs."],
 ]);
 

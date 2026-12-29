@@ -142,6 +142,9 @@ test("comparison routes to the first export-only edit and leaves one table for p
 test("only a recognized provider refusal explains a rebuild restriction", () => {
   const denied = { status: 403, code: "working_denied", details: { rebuild: "foreign_key" } };
   assert.match(rebuildRequirement(denied), /foreign keys/);
+  for (const [rebuild, hint] of [["required_values", /NOT NULL/], ["row_projection", /_rowid_/], ["stored_values", /column types/]]) {
+    assert.match(rebuildRequirement({ ...denied, details: { rebuild } }), hint);
+  }
   for (const patch of [{ status: 404 }, { code: "snapshot_denied" }, { details: {} }, { details: { rebuild: "private SQL" } }]) {
     assert.equal(rebuildRequirement({ ...denied, ...patch }), undefined);
   }
