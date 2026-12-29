@@ -115,16 +115,27 @@ export function createWorkspaceSession({
     return operation;
   }
 
-  async function loadActiveDesign({ discardPositions = false } = {}) {
+  async function loadActiveDesign({ discardPositions = false, refreshWorkspace = false } = {}) {
     if (!state.activeWorkspace || signal.aborted) return;
     const workspaceId = state.activeWorkspace.id;
     const request = operations.beginRead();
     state.catalogError = null;
     loading(true);
     try {
-      const { design, layout: savedLayout, history } = await api.getDesignSnapshot(workspaceId, { signal: request.signal });
+      // Migration reviews pin the workspace revision independently of the design.
+      const options = { signal: request.signal };
+      const [{ design, layout: savedLayout, history }, workspace] = await Promise.all([
+        api.getDesignSnapshot(workspaceId, options),
+        refreshWorkspace ? api.getWorkspace(workspaceId, options) : null,
+      ]);
       if (!request.isCurrent() || state.activeWorkspace?.id !== workspaceId) return;
-      commitWorkspaceState({ design, designLayout: savedLayout, designHistory: history }, {
+      if (refreshWorkspace && workspace?.id !== workspaceId) throw new Error("The current workspace could not be verified.");
+      const patch = { design, designLayout: savedLayout, designHistory: history };
+      if (workspace && workspace.revision >= state.activeWorkspace.revision) {
+        patch.activeWorkspace = workspace;
+        picker.remember(workspace);
+      }
+      commitWorkspaceState(patch, {
         canvasPositions: layout.restore(design, savedLayout, { discardPositions }),
       });
       const location = readWorkspaceNavigation(browser.location.href);

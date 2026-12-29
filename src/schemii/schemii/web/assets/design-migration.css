@@ -4,7 +4,9 @@
 .migration-dialog #apply-migration-button:disabled:hover { color: #aeb8c4; border-color: #3c4754; background: #1d2630; opacity: 1; }
 .migration-review-body { min-height: 0; overflow-wrap: anywhere; overflow-y: auto; padding: 13px; background: #0b1016; }
 .migration-review-body > * + * { margin-top: 10px; }
-.migration-status { padding: 0 13px; }
+.migration-status { max-height: 40dvh; padding: 0 13px; overflow: auto; overflow-wrap: anywhere; }
+.migration-status > p { margin: 0; color: #8ad3b3; }
+.migration-status > p + .error-panel { margin-top: 8px; }
 .migration-status:not(:empty) { padding-top: 9px; padding-bottom: 9px; border-top: 1px solid var(--line); background: #10161d; }
 .migration-loading { display: grid; min-height: 260px; place-content: center; justify-items: center; gap: 7px; color: #7f8b99; text-align: center; }
 .migration-loading > span { display: grid; width: 44px; height: 44px; place-items: center; border: 1px solid #51477d; border-radius: 9px; color: #b59cff; background: #1d1930; font: 800 15px ui-monospace, monospace; }
@@ -96,6 +98,13 @@
 .migration-message code, .migration-external-change code { min-width: 0; overflow-wrap: anywhere; color: #788696; font: var(--ui-type-caption) var(--font-mono); }
 .migration-external-change > span, .migration-conflict header > span { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .migration-external-change p { margin: 0; color: #87a29c; font-size: var(--ui-type-helper); line-height: 1.45; }
+.migration-adoption { padding: 10px; border: 1px solid #2f4643; border-radius: 6px; background: #0d1319; }
+.migration-adoption h4 { margin: 0 0 8px; color: #dae4e4; font: 600 var(--ui-type-label)/1.45 var(--font-mono); white-space: pre-wrap; }
+.migration-adoption dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.migration-adoption dt { color: #a5b3c2; font-size: var(--ui-type-helper); }
+.migration-adoption dd { margin: 3px 0 0; color: #c8d1db; white-space: pre-wrap; }
+.migration-adoption code { font: var(--ui-type-label)/1.5 var(--font-mono); }
+.migration-adoption dl > div:last-child :is(dt, dd) { color: #86d8c5; }
 .migration-conflict { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding: 10px; border: 1px solid #61323a; border-radius: 7px; background: #120e11; }
 .migration-conflict > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .migration-conflict > header code { min-width: 0; overflow-wrap: anywhere; color: #d4959b; font: var(--ui-type-helper) var(--font-mono); }

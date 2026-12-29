@@ -28,10 +28,10 @@ export function replace(node, ...children) {
   node.replaceChildren(...children.filter(Boolean));
 }
 
-export function errorPanel(error, { retryLabel, onRetry } = {}) {
+export function errorPanel(error, { heading = "Request failed", retryLabel, onRetry } = {}) {
   const message = error instanceof Error ? error.message : "The request could not be completed";
   const panel = element("div", { className: "error-panel", attrs: { role: "alert" } });
-  panel.append(element("strong", { text: "Request failed" }), element("p", { text: message }));
+  panel.append(element("strong", { text: heading }), element("p", { text: message }));
 
   if (error instanceof ApiError) {
     const details = element("details");

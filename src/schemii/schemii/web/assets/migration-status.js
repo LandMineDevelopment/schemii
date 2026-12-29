@@ -79,13 +79,25 @@ export function renderOverview(plan) {
   return overview;
 }
 
+function hasLiveChanges(plan) {
+  return plan.adoption || plan.driftStatus === "compatible" || plan.externalChanges?.length;
+}
+
 export function comparisonStatus(plan, submitting, execution) {
   const count = `${plan.steps.length} ${plan.steps.length === 1 ? "change" : "changes"}`;
   if (plan.status === "claimed" || (execution && execution.planId === plan.id)) {
     return ["Submitted", `${count} submitted for execution`, "active"];
   }
-  if (plan.status === "blocked") return ["Blocked", "Resolve blockers before applying", "warning"];
+  if (plan.status === "blocked" || plan.conflicts?.length || plan.blockingDifferences?.length) {
+    return ["Blocked", "Resolve blockers before applying", "warning"];
+  }
   if (plan.status !== "reviewable") return [sentence(plan.status), "Refresh to review the latest changes", "warning"];
+  if (!plan.steps.length && hasLiveChanges(plan)) {
+    if (submitting) return ["Saving", "Updating the workspace in Schemii", "active"];
+    return plan.adoption
+      ? ["Live changes", "Review changes to this workspace", "external"]
+      : ["Live changes", "PostgreSQL has changes outside Schemii", "warning"];
+  }
   if (submitting) return ["Submitting", `Submitting ${count}`, "active"];
   if (!plan.steps.length && plan.complete) {
     return plan.columnOrderRebuilds?.length
@@ -101,6 +113,43 @@ export function updateOverview(overview, plan, submitting, execution) {
   if (heading.textContent === title) return;
   heading.textContent = title;
   overview.querySelector(".migration-overview-status").replaceChildren(badge(label, tone));
+}
+
+export function renderMessages(title, messages, tone = "") {
+  if (!messages?.length) return null;
+  const items = messages.map(message => {
+    const item = element("article", { className: "migration-message" });
+    item.append(
+      element("strong", { text: message.message }),
+      element("code", { text: message.objectPath || "schema" }),
+    );
+    return item;
+  });
+  return reviewSection(title, String(messages.length), items, tone);
+}
+
+export function renderExternalChanges(plan) {
+  if (plan.adoption || !plan.externalChanges.length) return null;
+  const changes = plan.externalChanges.map(change => {
+    const item = element("article", { className: "migration-external-change" });
+    item.append(
+      element("span", {}, [badge(sentence(change.operation), "external"), element("code", { text: change.objectPath })]),
+      element("p", { text: change.summary }),
+    );
+    return item;
+  });
+  return reviewSection(plan.steps.length ? "External changes preserved" : "Live changes", String(changes.length), changes, "external");
+}
+
+export function renderNoSteps(plan) {
+  let copy = "The saved design already matches the current PostgreSQL target.";
+  if (plan.conflicts.length) copy = "Resolve every conflict above before the server can derive executable PostgreSQL changes.";
+  else if (!plan.complete || plan.blockingDifferences.length) copy = "Address the blocking differences above before the server can derive executable PostgreSQL changes.";
+  else if (hasLiveChanges(plan)) copy = "This review cannot update the workspace. Refresh the review to check again.";
+  else if (plan.columnOrderRebuilds?.length) copy = "No physical reorder is selected. The saved app order remains available without changing PostgreSQL.";
+  return reviewSection("Planned changes", "0", [
+    element("p", { className: "migration-section-copy", text: copy }),
+  ]);
 }
 
 export function renderExecution(execution, receipt, recovery) {

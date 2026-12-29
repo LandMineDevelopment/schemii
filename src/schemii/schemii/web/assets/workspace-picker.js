@@ -494,5 +494,5 @@ export function createWorkspacePicker({
     schema.destroy();
   }, { once: true });
 
-  return { loadWorkspaces, openWorkspaces, deleteWorkspaceRecord, renderWorkspaceConnectionOptions };
+  return { loadWorkspaces, openWorkspaces, remember, deleteWorkspaceRecord, renderWorkspaceConnectionOptions };
 }
