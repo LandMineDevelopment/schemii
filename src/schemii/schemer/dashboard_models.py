@@ -5,6 +5,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, model_validator
 from schemii.schemoo.models import Contract, SelectedField, ScopeSelection, ReportFilter
 
+KPI_GUIDANCE = "For a KPI, aggregate one source field. To show each group, switch to an aggregation report."
+DRILL_LIMIT = "Tile and drill columns together can use at most 64 distinct source fields."
+
 
 class DashboardSummary(Contract):
     id: str
@@ -57,6 +60,11 @@ class DashboardTile(Contract):
     limit: int = Field(default=100, ge=1, le=100)
     time_analysis: TimeAnalysis | None = None
 
+    def drill_sources(self) -> list[SelectedField]:
+        """One raw source per column, including measures used under several aggregates."""
+        fields = [*self.dimensions, *self.measures, *self.detail_fields]
+        return list({(field.table, field.column): field for field in fields}.values())
+
     @model_validator(mode="after")
     def valid_view(self):
         if not self.title.strip():
@@ -87,7 +95,7 @@ class DashboardTile(Contract):
         return self
 
 
-class DashboardCreate(Contract):
+class _DashboardDefinition(Contract):
     name: str = Field(min_length=1, max_length=128)
     model_id: str = Field(pattern=r"^model_[0-9a-f]{32}$")
     model_revision: int = Field(ge=1)
@@ -106,11 +114,24 @@ class DashboardCreate(Contract):
         return self
 
 
+class DashboardCreate(_DashboardDefinition):
+    # Apply new authoring constraints on writes. Older stored definitions
+    # must still open so the owner can repair a tile without losing it.
+    @model_validator(mode="after")
+    def valid_analytics(self):
+        for tile in self.tiles:
+            if tile.kind == "kpi" and tile.measures[0].aggregate == "none":
+                raise ValueError(f"{tile.title}: {KPI_GUIDANCE}")
+            if tile.detail_fields and len(tile.drill_sources()) > 64:
+                raise ValueError(f"{tile.title}: {DRILL_LIMIT}")
+        return self
+
+
 class DashboardUpdate(DashboardCreate):
     expected_revision: int = Field(ge=1)
 
 
-class Dashboard(DashboardCreate):
+class Dashboard(_DashboardDefinition):
     id: str
     owner_id: str
     revision: int = Field(ge=1)

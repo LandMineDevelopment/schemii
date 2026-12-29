@@ -12,9 +12,10 @@ from functools import cached_property
 from sqlglot import exp
 
 from schemii.common.api.errors import ApiProblem
-from schemii.schemoo.models import ExploreState, SelectedField
+from schemii.schemoo.models import ExploreState
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from schemii.schemoo.query import bind
+from .dashboard_models import DRILL_LIMIT, KPI_GUIDANCE
 from .models import ReportQuery
 from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
 
@@ -85,6 +86,19 @@ def tile_report_query(dashboard, tile, selections=None):
                                             reportFilters=tile.report_filters, limit=tile.limit))
 
 
+def plan_tile_output(planner, tile, explore, *, bounded):
+    plan = planner.plan(explore, bounded=bounded)
+    if tile.kind == "kpi":
+        # A grouped summary joined into a detail query is still a column.
+        # Inspect the outer projection before ordering wraps it in a subquery.
+        outputs = plan.select.expressions
+        if (plan.select.args.get("group") or len(outputs) != 1
+                or not isinstance(outputs[0].unalias(), exp.AggFunc)):
+            raise ApiProblem(422, "invalid_kpi", f"{tile.title}: {KPI_GUIDANCE}")
+        plan.metadata["scalar"] = True
+    return plan
+
+
 def _ordered(plan, fields, catalog, definition, page_size):
     # Short nested aliases prevent truncation collisions. Keep complete labels
     # in the response, independent of the order and identifier rules in use.
@@ -141,17 +155,22 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     planner = planning.planner if planning is not None else QueryPlanner(
         catalog, model.definition, model.catalog_fingerprint)
     time_analysis = tile.time_analysis
+    sources = tile.drill_sources() if tile.kind != "detail" and tile.detail_fields else []
+    drill_available = 0 < len(sources) <= 64
+    if selection is not None and not drill_available:
+        _problem(DRILL_LIMIT if sources else "Choose drill-through detail columns in the tile editor first.")
     # The dashboard owns one validated definition and one fresh projection.
     # Cache only exact duplicate requests, including typed input values.
     reuse = selection is None and planning is not None and len(dashboard.tiles) > 1
     if reuse:
-        request_key = (query.explore.model_dump_json(), len(tile.dimensions),
+        request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind == "kpi", drill_available,
                        time_analysis.model_dump_json() if time_analysis else None)
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
-    original = planner.plan(query.explore, bounded=False)
+    original = plan_tile_output(planner, tile, query.explore, bounded=False)
     time_kind = time_source(tile, catalog, model.definition)
     if selection is None:
+        original.metadata["drillAvailable"] = drill_available
         if time_kind is not None:
             compile_time_analysis(tile, original, time_kind)
         rendered = _ordered(original, query.explore.fields, catalog, model.definition, tile.limit)
@@ -161,8 +180,6 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
 
     if hasattr(selection, "model_dump"):
         selection = selection.model_dump(mode="json", by_alias=True)
-    if tile.kind == "detail" or not tile.detail_fields:
-        _problem("Choose drill-through detail columns in the tile editor first.")
     if not isinstance(selection, dict) or set(selection) != {"dimensions", "measureIndex"}:
         _problem("Select the dimensions and measure of a tile result.")
     measure_index = selection["measureIndex"]
@@ -183,12 +200,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         if value is not None and not isinstance(value, (str, int, float, bool)):
             _problem("Select one scalar value for each dimension.")
         selected[key] = value
-    raw_fields: list[SelectedField] = []
-    for field in [*query.explore.fields, *tile.detail_fields]:
-        if _key(field) not in {_key(existing) for existing in raw_fields}:
-            raw_fields.append(field.model_copy(update={"aggregate": "none"}))
-    if len(raw_fields) > 64:
-        _problem("Tile and detail columns together must use at most 64 source fields.")
+    raw_fields = [field.model_copy(update={"aggregate": "none"}) for field in sources]
     raw = query.explore.model_copy(update={"fields": raw_fields})
     plan = planner.plan(raw, bounded=False,
                         participation_fields=[document(field) for field in query.explore.fields],

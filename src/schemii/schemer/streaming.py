@@ -41,7 +41,8 @@ EXPORT_SECONDS = _limit("SCHEMER_EXPORT_SECONDS", 900)
 def viewer_plan(plan):
     """Return result metadata only. Compiler warnings can quote the author's schema."""
     result = {key: plan[key] for key in (
-        "outputLabels", "rowLimit", "grain", "drill", "timeAnalysis", "timeDimensionIndex", "computedOutputs"
+        "outputLabels", "rowLimit", "grain", "scalar", "drillAvailable", "drill",
+        "timeAnalysis", "timeDimensionIndex", "computedOutputs"
     ) if key in plan}
     # Retain the affected measures for the repetition inspector, without join paths.
     result["repetitionDiagnostics"] = [

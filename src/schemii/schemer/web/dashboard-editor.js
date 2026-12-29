@@ -5,7 +5,7 @@ import { requestJson } from '#common/http.js';
 import { createIconButton } from '#common/ui.js';
 import { confirmAction } from '#common/confirmation.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
-import { newTile, dashboardUpdate, modelRevisionPatch } from './dashboard-state.js';
+import { newTile, dashboardUpdate, modelRevisionPatch, needsTileRepair } from './dashboard-state.js';
 import { openTileEditor } from './tile-editor.js';
 
 const $ = id => document.getElementById(id);
@@ -64,15 +64,32 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   }
 
   function editTile(tile) {
-    const { model } = report;
+    const { model, dashboard } = report;
     if (!model || report.saving) return;
-    openTileEditor({ tile, model, catalog: report.catalog, onLoadDomain: report.loadDomainOptions, onSave: async edited => {
-      const current = report.dashboard.tiles;
-      const tiles = current.some(t => t.id === edited.id) ? current.map(t => t.id === edited.id ? edited : t) : [...current, edited];
-      const saved = await update({ tiles });
-      if (saved !== report.dashboard) return;
-      renderTiles({ runId: edited.id });
-    } });
+    // A PUT validates the whole dashboard. Stage any other legacy repairs
+    // locally so two invalid tiles can't prevent each other from being saved.
+    const tiles = new Map(dashboard.tiles.map(item => [item.id, item]));
+    const queue = [tile, ...dashboard.tiles.filter(item => item.id !== tile.id && needsTileRepair(item))];
+    function configure(index) {
+      if (signal.aborted || dashboard !== report.dashboard) return;
+      openTileEditor({
+        tile: queue[index], model, catalog: report.catalog, onLoadDomain: report.loadDomainOptions,
+        step: index + 1, total: queue.length,
+        onNext: edited => {
+          tiles.set(edited.id, edited);
+          configure(index + 1);
+        },
+        onSave: async edited => {
+          if (dashboard !== report.dashboard) throw new Error('The dashboard changed. Reopen the tile to continue.');
+          tiles.set(edited.id, edited);
+          const saved = await update({ tiles: [...tiles.values()] });
+          if (saved !== report.dashboard) return;
+          renderTiles({ runId: queue.length === 1 ? edited.id : null });
+          if (queue.length > 1) void runAll();
+        },
+      });
+    }
+    configure(0);
   }
   async function moveTile(index, offset) {
     try {
