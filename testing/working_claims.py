@@ -24,14 +24,18 @@ import working_reviews
 from working_reviews import COPIES, DIAGRAMS, REVIEWS, Reviews, batch, checkpoint, grant, register, resources, stage
 
 
-def seed_legacy(config, writable):
-    """Seed unknown file identities at 0053 and pre-activation grants at 0061."""
+def migration_history():
     from schemii import main
 
-    history = packaged_migrations((
+    return packaged_migrations((
         main.COMMON_METADATA_MIGRATION_PACKAGE, main.SCHEMII_METADATA_MIGRATION_PACKAGE,
         main.SCHEMOO_METADATA_MIGRATION_PACKAGE, main.SCHEMER_METADATA_MIGRATION_PACKAGE,
     ))
+
+
+def seed_legacy(config, writable):
+    """Seed unknown file identities at 0053 and pre-activation grants at 0061."""
+    history = migration_history()
     profile = "work_" + uuid4().hex
     operations = {uuid4(), uuid4()}
     with closing(MetadataConnectionFactory(config)) as factory:

@@ -9,7 +9,9 @@ if [[ $# != 1 ]]; then
   case "${2-}:$#" in
     --managed:2|--assistant:2) ;;
     --ddl:2)
-      ddl_mount=(--mount "type=bind,src=$ROOT_DIR/testing/ddl_roundtrip.py,dst=/testing/ddl_roundtrip.py,readonly")
+      for module in ddl_roundtrip ddl_transfer; do
+        ddl_mount+=(--mount "type=bind,src=$ROOT_DIR/testing/$module.py,dst=/testing/$module.py,readonly")
+      done
       target_setup='CREATE SCHEMA ddl_source AUTHORIZATION writer;
 CREATE SCHEMA "A1.New" AUTHORIZATION writer;
 CREATE SCHEMA "A1.Live" AUTHORIZATION writer;

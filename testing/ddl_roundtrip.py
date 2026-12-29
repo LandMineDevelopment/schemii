@@ -14,7 +14,7 @@ import psycopg
 from psycopg import sql
 
 import adapter_fixtures as inputs
-from working_claims import application, claim_settings
+from ddl_transfer import WORKSPACES, reopen, upgraded_store
 from working_reviews import stage
 
 from schemii.common.backends import BackendUnavailableError, TargetOperation, registry
@@ -31,7 +31,6 @@ from schemii.schemii.migrations.repository import MigrationStorageUnavailableErr
 from schemii.schemii.migrations.review import verified_design
 
 raises = TestCase().assertRaises
-WORKSPACES = "/schemii/workspaces"
 EMPTY, EXISTING = "A1.New", "A1.Live"
 # This connection owns setup and independent observations only. The migration
 # itself must go through a saved design, reviewed digest and execution worker.
@@ -360,6 +359,7 @@ def exercise(db, request, connections, actor, profile, timings):
         assert not initial["content"]["tables"]
         desired = desired_from(initial["content"], EMPTY)
         revision = save(path, initial["revision"], desired)
+        reopen(request, path, revision, check_deletion=True)
         body = dict(expectedDesignRevision=revision)
         script = request("POST", path + "/design/exports", body)["content"]
         db.execute("SET search_path TO public")
@@ -469,7 +469,7 @@ def exercise(db, request, connections, actor, profile, timings):
 def check(api, origin, timings):
     with stage(timings, "capabilities"):
         capabilities()
-    with claim_settings() as (env, root, login), application(origin, env) as (admin, user, _):
+    with upgraded_store(origin) as (admin, user, root, login):
         user.portal = admin.portal
         inputs.setup_admin(api, admin, root)
         password = Path("/run/logins").read_text().splitlines()[0]

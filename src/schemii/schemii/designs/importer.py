@@ -23,7 +23,7 @@ class ImportedDesign:
     summary: WorkspaceImportSummary
 
 
-def _layout(content: SchemiiDesignContent) -> SchemiiDesignLayoutContent:
+def initial_layout(content: SchemiiDesignContent) -> SchemiiDesignLayoutContent:
     tables = content.tables
     table_width = max(1, math.ceil(math.sqrt(len(tables))))
     objects = [
@@ -48,6 +48,21 @@ def _layout(content: SchemiiDesignContent) -> SchemiiDesignLayoutContent:
     return SchemiiDesignLayoutContent(objects=objects)
 
 
+def object_counts(content: SchemiiDesignContent) -> dict[str, int]:
+    return {
+        "tables": len(content.tables),
+        "columns": sum(len(table.columns) for table in content.tables),
+        "keys": sum(len(table.keys) for table in content.tables),
+        "checks": sum(len(table.checks) for table in content.tables),
+        "indexes": sum(len(table.indexes) for table in content.tables),
+        "relationships": len(content.relationships),
+        "functions": len(content.functions),
+        "views": len(content.views),
+        "triggers": len(content.triggers),
+        "types": len(content.types),
+    }
+
+
 def import_catalog(catalog: SchemaModel) -> ImportedDesign:
     """Only editable, structured designs can seed an authored workspace."""
     dialect = design_dialect({"engine": catalog.engine, "version": catalog.version})
@@ -64,27 +79,15 @@ def import_catalog(catalog: SchemaModel) -> ImportedDesign:
         WorkspaceImportIssue.model_validate(issue, from_attributes=True)
         for issue in imported.issues
     ]
-    imported_objects = {
-        "tables": len(content.tables),
-        "columns": sum(len(table.columns) for table in content.tables),
-        "keys": sum(len(table.keys) for table in content.tables),
-        "checks": sum(len(table.checks) for table in content.tables),
-        "indexes": sum(len(table.indexes) for table in content.tables),
-        "relationships": len(content.relationships),
-        "functions": len(content.functions),
-        "views": len(content.views),
-        "triggers": len(content.triggers),
-        "types": len(content.types),
-    }
     summary = WorkspaceImportSummary(
         catalog_fingerprint=catalog.fingerprint,
         catalog_captured_at=catalog.captured_at,
         complete=not issues,
-        imported_objects=imported_objects,
+        imported_objects=object_counts(content),
         issues=issues,
     )
     return ImportedDesign(
         content=content,
-        layout=_layout(content),
+        layout=initial_layout(content),
         summary=summary,
     )

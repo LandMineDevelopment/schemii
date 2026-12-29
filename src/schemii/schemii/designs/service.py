@@ -30,6 +30,7 @@ from .models import (
 )
 
 if TYPE_CHECKING:
+    from schemii.schemii.workspaces.models import SchemiiWorkspace
     from schemii.schemii.workspaces.snapshot_models import SnapshotWorkspace
 
 
@@ -130,6 +131,7 @@ def export_design(
     request: SchemiiDesignExportRequest,
     *,
     namespace: str | None = None,
+    workspace: SchemiiWorkspace | None = None,
 ) -> SchemiiDesignExport:
     """Render a saved authored design in its versioned download envelope."""
     media_type: Literal["application/json", "application/sql"]
@@ -145,6 +147,14 @@ def export_design(
             json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         )
         extension = "json"
+        media_type = "application/json"
+    elif request.format == "schemii_portable":
+        from .portable import export_document
+
+        if workspace is None or workspace.id != design.workspace_id:
+            raise DesignValidationError("Portable export requires the saved workspace")
+        content = export_document(workspace, design)
+        extension = "schemii.json"
         media_type = "application/json"
     else:
         service = DesignService.authored(design.content)
