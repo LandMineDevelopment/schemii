@@ -899,8 +899,10 @@ export function createMigrationReviewController({
   });
 
   return {
-    open,
-    close: () => {
+    open, refresh, render,
+    close(event) {
+      // A queued close can arrive after reopening. Direct page teardown still applies.
+      if (event?.type === "close" && elements.dialog.open) return;
       closeRebuildHelp({ restoreFocus: false });
       invalidate();
       clearAppliedMigrationReview(state);
@@ -908,8 +910,6 @@ export function createMigrationReviewController({
       renderedPlan = executionSection = null;
       replace(elements.body);
     },
-    refresh,
-    render,
     available: () => Boolean(context()),
   };
 }
