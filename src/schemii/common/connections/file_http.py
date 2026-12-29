@@ -9,7 +9,12 @@ from fastapi import Depends, Request
 
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.budgets import ReadBudget
-from schemii.common.backends.files import SnapshotError, SnapshotReadError, WorkingError
+from schemii.common.backends.files import (
+    RebuildBlocker,
+    SnapshotError,
+    SnapshotReadError,
+    WorkingError,
+)
 from schemii.common.connections.models import is_file_id
 
 _SNAPSHOT_ERRORS = {
@@ -66,8 +71,15 @@ _WORKING_ERRORS = {
 
 def working_problem(error: WorkingError) -> ApiProblem:
     status, message = _WORKING_ERRORS[error.code]
+    details = {}
+    if error.code == "working_denied" and isinstance(error.rebuild, RebuildBlocker):
+        details["rebuild"] = error.rebuild.value
     return ApiProblem(
-        status, error.code, message, retryable=error.code == "working_busy"
+        status,
+        error.code,
+        message,
+        retryable=error.code == "working_busy",
+        details=details,
     )
 
 

@@ -7,6 +7,7 @@ evidence is private to the provider and the connection metadata store.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 import math
 import re
 from sys import getsizeof
@@ -62,11 +63,24 @@ class ManagedFiles(Protocol):
     def refresh(self) -> None: ...
 
 
+class RebuildBlocker(Enum):
+    """Public policy hints only. Never include catalog identifiers or row data."""
+
+    OBJECTS = "objects"
+    PLAIN = "plain_table"
+    KEY = "primary_key"
+    INDEX = "index"
+    REFERENCE = "foreign_key"
+    COLUMNS = "columns"
+    SCHEMA = "schema"
+
+
 class WorkingError(RuntimeError):
     """The HTTP layer supplies user-facing copy for these stable codes."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, rebuild: RebuildBlocker | None = None) -> None:
         self.code = code
+        self.rebuild = rebuild
         super().__init__(code)
 
 
