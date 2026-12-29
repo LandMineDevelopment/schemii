@@ -30,14 +30,20 @@ async function mount(t, viewport = desktop) {
     assert.deepEqual(errors, []);
   });
   const server = {
+    workspaces: [],
+    list: route => route.fulfill({ json: { workspaces: server.workspaces } }),
     review: (route, body) => route.fulfill({ json: body.name ? { ...preview, name: body.name, reviewDigest: "renamed" } : preview }),
-    confirm: (route, body) => route.fulfill({ status: 201, json: { ...saved, name: body.name } }),
+    confirm(route, body) {
+      const workspace = { ...saved, name: body.name };
+      server.workspaces.push(workspace);
+      return route.fulfill({ status: 201, json: workspace });
+    },
   };
   await page.route("**/*", route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path === "/") return route.fulfill({ contentType: "text/html", body: template });
-    if (path === root && request.method() === "GET") return route.fulfill({ json: { workspaces: [saved] } });
+    if (path === root && request.method() === "GET") return server.list(route);
     for (const [action, log] of [["review", reviews], ["confirm", confirms]]) {
       if (path !== root + "/design-import/" + action || request.method() !== "POST") continue;
       const body = request.postDataJSON();
@@ -184,6 +190,13 @@ test("refuses unsafe reads before review, clears the file and distinguishes an e
   await choose();
   await expect(status).toContainText("Could not read");
   assert.deepEqual(reviews, []);
+  const limit = "Choose a smaller design. Portable files support 4 MiB and 5,000 objects including columns.";
+  server.review = route => route.fulfill({ status: 413, json: { error: { code: "design_file_limit", message: limit } } });
+  await choose(JSON.stringify({ content: { tables: Array(5005).fill({}) } }));
+  await expect(status).toHaveText(limit);
+  await expect(file).toHaveValue("");
+  await expect(file).toBeFocused();
+  await expect(create).toBeHidden();
   const unsafe = '<img src=x onerror="alert(0)">';
   server.review = route => route.fulfill({ json: {
     ...preview, name: unsafe, warnings: [unsafe], counts: Object.fromEntries(Object.keys(counts).map(key => [key, 0])),
@@ -221,11 +234,20 @@ test("denied and incomplete reviews cannot create a workspace or silently reuse 
   assert.deepEqual(confirms, []);
 });
 
-test("draft and layout guards block creation, declined navigation finds the saved copy", async t => {
-  const { page, confirms, start, choose, create, status, dialog } = await mount(t);
+test("draft and layout guards block creation, declined navigation finds only the confirmed ID", async t => {
+  const { page, server, confirms, start, choose, create, status, dialog, capture } = await mount(t);
+  server.workspaces.push({ ...saved, id: "previous-copy" });
   await start();
   await choose();
-  await page.evaluate(() => { window.duringFlush = true; });
+  const list = server.list;
+  server.list = async route => {
+    await page.evaluate(() => { state.activeWorkspace = { id: "changed" }; });
+    return list(route);
+  };
+  await create.press("Enter");
+  await expect(status).toContainText("Your workspace changed");
+  server.list = list;
+  await page.evaluate(() => { state.activeWorkspace = state.workspaces[0]; window.duringFlush = true; });
   await create.press("Enter");
   await expect(status).toHaveText("Table draft pending");
   await page.evaluate(() => { window.block = null; window.duringFlush = false; window.layoutConflict = true; });
@@ -236,9 +258,16 @@ test("draft and layout guards block creation, declined navigation finds the save
   await create.press("Enter");
   await expect(status).toContainText("Saved “Inventory draft”");
   await expect(create).toBeHidden();
+  server.workspaces.push({ ...saved, id: "another-copy" });
   await dialog.getByRole("button", { name: "Show saved designs" }).press("Enter");
   await expect(page.locator("#saved-workspaces")).toBeFocused();
-  await expect(page.getByRole("button", { name: "Open Inventory draft" })).toBeVisible();
+  const open = page.getByRole("button", { name: "Open Inventory draft" });
+  await expect(open).toBeVisible();
+  await expect(page.locator("#workspaces-count")).toContainText("Saved import");
+  await capture("confirmed");
+  await page.evaluate(() => { window.keepEditing = false; });
+  await open.press("Enter");
+  assert.deepEqual(await page.evaluate(() => window.opened.map(item => item.id)), [saved.id, saved.id]);
   assert.equal(confirms.length, 1);
 });
 
@@ -251,7 +280,10 @@ test("rejected confirmation requires review, uncertain confirmation only offers 
   await expect(status).toContainText("Review changed");
   await expect(review).toBeFocused();
   await expect(create).toBeHidden();
-  server.confirm = route => route.abort();
+  server.confirm = route => {
+    server.workspaces.push(saved);
+    return route.abort();
+  };
   await review.press("Enter");
   await create.press("Enter");
   await expect(status).toContainText("Check Saved designs");
@@ -261,14 +293,83 @@ test("rejected confirmation requires review, uncertain confirmation only offers 
   await page.keyboard.press("Enter");
   await expect(page.locator("#workspace-filter")).toHaveValue(preview.name);
   await expect(page.getByRole("button", { name: "Open Inventory draft" })).toBeVisible();
+  await expect(page.locator("#workspaces-count")).toContainText("Import unconfirmed");
   assert.equal(reviews.length, 2);
   assert.equal(confirms.length, 2);
   assert.deepEqual(await page.evaluate(() => window.opened), []);
 });
 
+test("a limit at confirmation resets the file and a used review offers lookup only", async t => {
+  const { server, start, choose, create, status, dialog, file, review, confirms } = await mount(t);
+  const message = "Portable files support 4 MiB and 5,000 objects including columns.";
+  server.confirm = route => route.fulfill({ status: 413, json: { error: { code: "design_file_limit", message } } });
+  await start();
+  await choose();
+  await create.press("Enter");
+  await expect(status).toHaveText(message);
+  await expect(file).toHaveValue("");
+  await expect(file).toBeFocused();
+  server.confirm = route => route.fulfill({ status: 409, json: {
+    error: { code: "design_already_imported", message: "This review has already been used." },
+  } });
+  await choose();
+  await create.press("Enter");
+  await expect(dialog.getByRole("button", { name: "Show saved designs" })).toBeFocused();
+  await expect(review).toBeHidden();
+  await expect(create).toBeHidden();
+  assert.equal(confirms.length, 2);
+});
+
+test("a lost response excludes older namesakes, checks again without replay and leaves ordinary search intact", async t => {
+  const { page, server, confirms, start, choose, create, status, dialog, capture } = await mount(t, { width: 390, height: 844 });
+  const cached = { ...saved, id: "cached" };
+  await page.evaluate(item => { state.workspaces.push(item); }, cached);
+  server.workspaces.push({ ...saved, id: "missing-from-cache" });
+  const list = server.list;
+  server.list = route => route.fulfill({ json: {} });
+  await start();
+  await choose();
+  await create.press("Enter");
+  await expect(status).toContainText("Could not check saved designs");
+  assert.deepEqual(confirms, []);
+  server.list = list;
+  server.confirm = route => {
+    server.workspaces.push(cached, { ...saved, id: "similar", name: "Inventory draft 2" },
+      { ...saved, id: "case", name: "inventory draft" }, { ...saved, id: "connected", connectionId: "db" },
+      { ...saved, id: "source", name: "Customer", connectionId: "db", database: preview.name });
+    server.list = request => request.abort();
+    return route.abort();
+  };
+  await create.press("Enter");
+  await dialog.getByRole("button", { name: "Show saved designs" }).press("Enter");
+  const retry = page.locator("#workspaces-list").getByRole("button", { name: "Try again" });
+  await expect(retry).toBeVisible();
+  server.list = list;
+  await retry.press("Enter");
+  await expect(page.locator("#workspaces-list .workspace-empty")).toContainText("No new local match yet");
+  const match = page.locator("#workspaces-list .workspace-row:visible");
+  await expect(match).toHaveCount(0);
+  await expect(page.locator("#workspaces-count")).toContainText("Import unconfirmed");
+  await capture("no-new-copy");
+  server.workspaces.push(saved);
+  await page.locator("#reload-workspaces-button").press("Enter");
+  await expect(match).toHaveCount(1);
+  await expect(match).toContainText("Possible match");
+  await capture("possible-copy");
+  await page.locator("#workspace-filter").fill("Inventory");
+  await expect(match).toHaveCount(server.workspaces.length);
+  await expect(page.locator("#workspaces-count")).not.toContainText("Import");
+  await expect(match.getByText("Possible match", { exact: false })).toHaveCount(0);
+  assert.equal(confirms.length, 1);
+  assert.deepEqual(await page.evaluate(() => window.opened), []);
+});
+
 test("an existing identity cannot replace the original, and navigation during confirmation wins", async t => {
   const { page, server, start, choose, create, status, dialog, confirms } = await mount(t);
-  server.confirm = route => route.fulfill({ status: 201, json: { ...saved, id: "original" } });
+  server.confirm = route => {
+    server.workspaces.push(saved);
+    return route.fulfill({ status: 201, json: { ...saved, id: "original" } });
+  };
   await start();
   await choose();
   await create.press("Enter");

@@ -53,9 +53,24 @@ function validateReview(review) {
 }
 
 function rejection(error) {
-  if (error.status === 413) return tooLarge;
+  if (error.status === 413 && error.code !== "design_file_limit") return tooLarge;
   if (error.status === 422) return `${error.message} Choose another file or re-export the design as JSON.`;
   return error.message;
+}
+
+function localDesign(workspace) {
+  return typeof workspace?.id === "string" && workspace.id
+    && !workspace.connectionId && !workspace.database && !workspace.namespace;
+}
+
+function importLookup(name, existing, savedId) {
+  return {
+    name,
+    matches: item => localDesign(item) && (savedId ? item.id === savedId : item.name === name && !existing.has(item.id)),
+    status: savedId ? "Saved import" : "Import unconfirmed",
+    description: savedId ? "Imported local design" : "Possible match · Local design",
+    empty: savedId ? "Saved design not listed yet" : "No new local match yet",
+  };
 }
 
 function button(text, primary = false) {
@@ -159,7 +174,7 @@ export function bindDesignImport({
         status.textContent = "";
       } catch (error) {
         if (!live()) return;
-        if (!content || ([413, 422].includes(error.status) && label.hidden)) {
+        if (!content || error.status === 413 || (error.status === 422 && label.hidden)) {
           reset();
           status.textContent = rejection(error);
           file.focus();
@@ -182,61 +197,81 @@ export function bindDesignImport({
       needsReview("Review the new name before creating this design.");
     }
 
-    // Once a write might have succeeded, the only next step is a read.
-    function locate(workspaceName, message) {
-      reset();
-      find = workspaceName;
-      files.hidden = true;
-      cancel.textContent = "Show saved designs";
-      status.textContent = message;
-    }
-
     async function create() {
       if (!reviewed || confirm.disabled || !current()) return;
       if (name.value.trim() !== reviewed.name) return updateName();
       const { name: workspaceName, reviewDigest } = reviewed;
+      const existing = new Set(state.workspaces.map(item => item.id));
+      existing.add(originalId);
+      let sent = false, savedId;
+
+      // Once a write might have succeeded, the only next step is a read.
+      function locate(message) {
+        reset();
+        find = importLookup(workspaceName, existing, savedId);
+        files.hidden = true;
+        cancel.textContent = "Show saved designs";
+        status.textContent = message;
+      }
+
+      function blocked() {
+        const issue = navigationIssue()
+          || (navigated() && "Your workspace changed. Cancel and review the file in the current workspace.");
+        if (issue) status.textContent = issue;
+        return issue;
+      }
+
       file.disabled = clear.disabled = name.disabled = cancel.disabled = confirm.disabled = true;
-      status.textContent = "Checking current workspace…";
+      status.textContent = "Checking saved designs…";
       status.focus();
-      let sent = false, saved = false;
       const request = requests.begin();
       try {
-        const issue = navigationIssue() || (await flushLayoutBeforeTransition()
-          ? navigationIssue() : "Save or reload the current layout first.");
-        if (!current()) return;
-        if (navigated() || issue) {
-          status.textContent = issue || "Your workspace changed. Cancel and review the file in the current workspace.";
+        if (blocked()) return;
+        // The picker's startup list can be stale, incomplete or still loading.
+        const before = await api.listWorkspaces({ signal: request.signal });
+        if (!current() || blocked()) return;
+        if (!Array.isArray(before) || before.some(item => typeof item?.id !== "string" || !item.id)) {
+          status.textContent = "Could not check saved designs. Try again before importing.";
+          return;
+        }
+        for (const item of before) existing.add(item.id);
+        status.textContent = "Checking current workspace…";
+        const flushed = await flushLayoutBeforeTransition();
+        if (!current() || blocked()) return;
+        if (!flushed) {
+          status.textContent = "Save or reload the current layout first.";
           return;
         }
         status.textContent = "Creating local design…";
-        const existing = new Set(state.workspaces.map(item => item.id));
         sent = true;
         const workspace = await api.confirmDesignImport({
           content, name: workspaceName, reviewDigest, confirm: true,
         }, { signal: request.signal });
         if (!current()) return;
-        if (typeof workspace?.id !== "string" || !workspace.id || workspace.name !== workspaceName
-            || existing.has(workspace.id) || workspace.id === originalId
-            || workspace.connectionId || workspace.database || workspace.namespace) {
-          return locate(workspaceName, `Could not verify a new local design. Check Saved designs for “${workspaceName}” before importing again.`);
+        if (!localDesign(workspace) || workspace.name !== workspaceName || existing.has(workspace.id)) {
+          return locate(`Could not verify a new local design. Check Saved designs for “${workspaceName}” before importing again.`);
         }
-        saved = true;
+        savedId = workspace.id;
         remember(workspace);
         status.textContent = "Opening design…";
         if (!navigated() && await openWorkspace(workspace)) {
           if (current()) { dialog.close(); manager.close(); }
-        } else if (current()) locate(workspaceName, `Saved “${workspaceName}”. Open it from Saved designs when you’re ready.`);
+        } else if (current()) locate(`Saved “${workspaceName}”. Open it from Saved designs when you’re ready.`);
       } catch (error) {
         if (!current()) return;
-        if (saved) locate(workspaceName, `Saved “${workspaceName}”, but it could not open. Find it in Saved designs.`);
+        if (savedId) locate(`Saved “${workspaceName}”, but it could not open. Find it in Saved designs.`);
         else if (!sent) status.textContent = error.message;
-        else if ([401, 403, 409, 413, 422].includes(error.status)) needsReview(rejection(error));
-        else locate(workspaceName, `Import could not be confirmed. Check Saved designs for “${workspaceName}” before importing again.`);
+        else if (error.code === "design_already_imported") locate(error.message);
+        else if (error.status === 413) {
+          reset();
+          status.textContent = rejection(error);
+        } else if ([401, 403, 409, 422].includes(error.status)) needsReview(rejection(error));
+        else locate(`Import could not be confirmed. Check Saved designs for “${workspaceName}” before importing again.`);
       } finally {
         request.finish();
         if (current()) {
           file.disabled = clear.disabled = name.disabled = cancel.disabled = confirm.disabled = false;
-          (find ? cancel : reviewed ? confirm : review).focus();
+          (find ? cancel : reviewed ? confirm : review.hidden ? file : review).focus();
         }
       }
     }

@@ -28,13 +28,11 @@ export function createWorkspacePicker({
   openWorkspace, flushLayoutBeforeTransition, navigationIssue, clearActiveWorkspace, onRename, snapshots, working, loadConnections,
 }) {
   const dialog = byId("workspaces-dialog");
-  const filter = byId("workspace-filter");
+  const filter = byId("workspace-filter"), search = filter.closest("label");
   const list = byId("workspaces-list");
-  const search = filter.closest("label");
   const manage = byId("workspace-manage-connections");
   const rows = new Map();
-  const count = byId("workspaces-count");
-  const reload = byId("reload-workspaces-button");
+  const count = byId("workspaces-count"), reload = byId("reload-workspaces-button");
   const form = byId("workspace-form");
   const submit = byId("create-workspace-button");
   const status = byId("workspace-form-status");
@@ -58,7 +56,7 @@ export function createWorkspacePicker({
   const schemas = createLatestRequestController();
   const profile = id => state.connections.find(item => item.id === id);
   let generation = 0;
-  let loadError = null;
+  let loadError = null, lookup = null;
   let submitting = false;
   let sources = { loading: true };
   let labels = new Map();
@@ -72,7 +70,7 @@ export function createWorkspacePicker({
   }
 
   async function loadWorkspaces({ find } = {}) {
-    if (find) { filter.value = find; byId("saved-workspaces").focus(); }
+    if (find) { lookup = find; filter.value = find.name; byId("saved-workspaces").focus(); }
     const request = lists.begin();
     reload.disabled = true;
     loadError = null;
@@ -80,6 +78,7 @@ export function createWorkspacePicker({
     try {
       const workspaces = await api.listWorkspaces({ signal: request.signal });
       if (!request.isCurrent()) return;
+      if (!Array.isArray(workspaces)) throw new Error("Could not read saved designs.");
       state.workspaces = workspaces;
       state.workspacesLoaded = true;
     } catch (error) {
@@ -107,7 +106,7 @@ export function createWorkspacePicker({
   function renderWorkspaces() {
     if (!dialog.open) return;
     rows.clear();
-    search.hidden = !state.workspaces.length;
+    search.hidden = !lookup && !state.workspaces.length;
     if (reload.disabled || loadError) {
       count.textContent = "";
       replace(list, loadError
@@ -115,7 +114,7 @@ export function createWorkspacePicker({
         : element("p", { text: "Loading workspaces…" }));
       return;
     }
-    if (!state.workspaces.length) filter.value = "";
+    if (search.hidden) filter.value = "";
     replace(list, ...state.workspaces.map(workspaceRow));
     filterWorkspaces();
   }
@@ -127,22 +126,22 @@ export function createWorkspacePicker({
     const query = filter.value.trim().toLowerCase();
     let matches = 0;
     for (const [workspace, { card, description }] of rows) {
-      const source = describe(workspace);
+      const source = lookup ? lookup.description : describe(workspace);
       if (description.textContent !== source) description.textContent = source;
-      card.hidden = Boolean(query && !card.querySelector("form") &&
+      card.hidden = lookup ? !lookup.matches(workspace) : Boolean(query && !card.querySelector("form") &&
         ![workspace.name, source].some(text => text.toLowerCase().includes(query)));
       if (!card.hidden) matches++;
     }
-    count.textContent = query ? `${matches} of ${rows.size}` : `(${rows.size})`;
+    count.textContent = lookup ? `· ${lookup.status}` : query ? `${matches} of ${rows.size}` : `(${rows.size})`;
     list.querySelector(".workspace-empty")?.remove();
     if (matches) return;
     const empty = element("div", { className: "workspace-empty" }, [
       pickerIcon(query ? "search" : "workspaces"),
-      element("strong", { text: query ? "No matching workspaces" : "Your designs will appear here" }),
+      element("strong", { text: lookup?.empty ?? (query ? "No matching workspaces" : "Your designs will appear here") }),
     ]);
     if (query) {
       const clear = element("button", { className: "ui-button compact", type: "button", text: "Clear search" });
-      clear.addEventListener("click", () => { filter.value = ""; filterWorkspaces(); filter.focus(); });
+      clear.addEventListener("click", () => { lookup = null; filter.value = ""; filterWorkspaces(); filter.focus(); });
       empty.append(clear);
     }
     list.append(empty);
@@ -458,6 +457,7 @@ export function createWorkspacePicker({
     closeImport();
     generation++;
     closeDetailsMenus();
+    lookup = null;
     filter.value = "";
     showSources();
     openDialog(dialog);
@@ -479,7 +479,7 @@ export function createWorkspacePicker({
   }
   document.addEventListener("visibilitychange", resume, { signal });
   window.addEventListener("pageshow", event => { if (event.persisted) resume(); }, { signal });
-  filter.addEventListener("input", filterWorkspaces, { signal });
+  filter.addEventListener("input", () => { lookup = null; filterWorkspaces(); }, { signal });
   manage.addEventListener("click", openConnections, { signal });
   refresh.addEventListener("click", refreshSources, { signal });
   localDesign.addEventListener("click", () => chooseSource(null), { signal });
