@@ -4,6 +4,9 @@ adapter_seconds=27
 extra_setup=
 target_setup=
 ddl_mount=()
+metric_options=()
+seed_options=()
+reader_tables='notes, pages, links'
 if [[ $# != 1 ]]; then
   [[ $1 == --test-adapters ]] || fail "$1 takes no options"
   case "${2-}:$#" in
@@ -19,11 +22,17 @@ CREATE SCHEMA "Transfer.New" AUTHORIZATION writer;
 CREATE SCHEMA ddl_refusal AUTHORIZATION writer;'
       ;;
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
+    --metrics:2)
+      metric_options=(--env SCHEMER_PREVIEW_ROWS=1
+        --mount "type=bind,src=$ROOT_DIR/testing/metric_roundtrip.py,dst=/testing/metric_roundtrip.py,readonly")
+      seed_options=(--metrics)
+      reader_tables+=', conversions'
+      ;;
     --owners:3|--owners:4)
       [[ $3 =~ ^[1-9][0-9]*$ ]] || fail "--owners needs a positive process count"
       [[ $# == 3 || ${4-} =~ ^--(files|bulk|bulk-recovery|controls|turns|credentials|pi|upgrades)$ ]] || fail "unknown owner verification mode"
       ;;
-    *) fail "use --test-adapters with --ddl, --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi | --upgrades]" ;;
+    *) fail "use --test-adapters with --ddl, --metrics, --managed, --recovery, --assistant or --owners N [--files | --bulk | --bulk-recovery | --controls | --turns | --credentials | --pi | --upgrades]" ;;
   esac
 fi
 set +x
@@ -112,7 +121,7 @@ exercise() {
     --mount "type=bind,src=$root/managed,dst=/run/schemii/managed" \
     --mount "type=bind,src=$ROOT_DIR/src,dst=/src,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/adapter_fixtures.py,dst=/testing/adapter_fixtures.py,readonly" \
-    "$runner" python /testing/adapter_fixtures.py)
+    "$runner" python /testing/adapter_fixtures.py "${seed_options[@]}")
   SCHEMII_PRIMARY_WORKTREE_ROOT=$root
   snapshot_operator --snapshot-add "$root/managed/sqlite" Notes >&2
   writable_operator --writable-add "$root/managed/sqlite" Notes >&2
@@ -185,7 +194,7 @@ $seed
 CREATE TABLE bookstore.orders(id INTEGER PRIMARY KEY);
 CREATE TABLE bookstore.books(id INTEGER PRIMARY KEY);
 CREATE TABLE bookstore.customers(id INTEGER PRIMARY KEY);
-GRANT SELECT ON notes, pages, links TO reader;
+GRANT SELECT ON $reader_tables TO reader;
 \connect postgres postgres /tmp 55432
 CREATE ROLE metadata_login LOGIN PASSWORD '$metadata';
 CREATE DATABASE claims OWNER metadata_login;
@@ -233,7 +242,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
-    "${ddl_mount[@]}" \
+    "${ddl_mount[@]}" "${metric_options[@]}" \
     "$runner" timeout -k 1 "$adapter_seconds" sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
       (cd /run/schemii/managed && sha256sum --strict --quiet -c /run/inputs)

@@ -6,7 +6,6 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from functools import partial
-from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic
 from unittest import TestCase
@@ -45,20 +44,6 @@ def api(client, method, path, body=None, status=200, *, params=None):
     response = client.request(method, "/api/v1" + path, json=body, params=params)
     assert response.status_code == status, (method, path, response.status_code)
     return response.json() if status != 204 else None
-
-
-def fixtures(admin, state):
-    def server(role, password):
-        body = dict(name=role, host="127.0.0.1", database="conformance", username=role,
-                    password=password, sslMode="disable")
-        return api(admin, "POST", "/admin/schemii-connections", body, 201)
-
-    writer, reader = Path("/run/logins").read_text().splitlines()
-    inputs.check_demo(state, writer)
-    remote, = (f for f in inputs.FIXTURES if not f.seed)
-    yield remote, server("reader", reader), server("writer", writer)
-    for fixture in inputs.mounted_files():
-        yield fixture, *inputs.register(api, admin, fixture, working=Op.UPDATE_ROW in fixture.writes)
 
 
 @contextmanager
@@ -459,6 +444,11 @@ if __name__ == "__main__":
         ("--assistant",): ("working-assistant", working_claims.check_assistant),
     }
     evidence = [__file__, bulk.__file__]
+    if sys.argv[1:] == ["--metrics"]:
+        import metric_roundtrip
+
+        suites[("--metrics",)] = ("metric-roundtrip", metric_roundtrip.check)
+        evidence.append(metric_roundtrip.__file__)
     if sys.argv[1:] == ["--ddl"]:
         import ddl_roundtrip
         import ddl_transfer
@@ -485,7 +475,7 @@ if __name__ == "__main__":
                 # A single ASGI event loop serves all clients. Each keeps its own cookies.
                 user.portal = admin.portal
                 inputs.setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
-                for fixture, reader, writer in fixtures(admin, app.state):
+                for fixture, reader, writer in inputs.fixtures(api, admin, writers=True):
                     engine = fixture.engine
                     assert engine not in report["timings_ms"]
                     timings = report["timings_ms"][engine] = {}

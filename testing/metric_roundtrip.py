@@ -1,0 +1,353 @@
+"""One saved rate through Explore, shared dashboard delivery and contributor CSV."""
+
+import csv
+import json
+from contextlib import closing
+from functools import partial
+from math import isclose
+from secrets import token_urlsafe
+
+from fastapi.testclient import TestClient
+
+import adapter_fixtures as inputs
+from model_relationships import explore_rows
+from schemii.common.backends.placement import Locality
+from working_claims import application, claim_settings, stage
+
+MODELS = "/schemoo/models"
+DASHBOARDS = "/schemer/dashboards"
+REGION = dict(table="fact", column="region")
+DETAIL = [
+    REGION,
+    dict(table="fact", column="units"),
+    dict(table="fact", column="visits"),
+]
+FILTERS = [dict(conditions=[dict(table="fact", column="item", operator="lt", value=5)])]
+WEIGHTED = 10 / 92
+STAGES = ("save", "explore", "preview", "export", "contributors", "refusals")
+
+
+def model_request(catalog):
+    (table,) = (t for t in catalog["tables"] if t["name"] == "conversions")
+    assert table["primaryKey"] == ["tenant", "item"]
+    # An optional scope is forced by both leaves even without a viewer selection.
+    scope = dict(
+        id="eligible",
+        kind="required",
+        requirement="optional",
+        rowBehavior="require_matching",
+        alternatives=[
+            dict(
+                id="included",
+                conditions=[dict(table="fact", column="eligible", value=1)],
+            )
+        ],
+    )
+    measures = [
+        dict(
+            id=key,
+            label=key.title(),
+            visibility="visible",
+            aggregate="sum",
+            additivity="additive",
+            input=dict(table="fact", column=key, family="integer"),
+            factKey=["tenant", "item"],
+            dimensions=[REGION],
+            requiredScopeIds=["eligible"],
+        )
+        for key in ("units", "visits")
+    ]
+    rate = dict(
+        id="rate",
+        label="Rate",
+        visibility="visible",
+        operation="ratio",
+        numeratorId="units",
+        denominatorId="visits",
+        denominatorGrain="group",
+        filterScope="filtered",
+        displayFormat="percent",
+    )
+    relative = dict(
+        rate,
+        id="relative",
+        label="Relative",
+        operation="percent_of_total",
+        numeratorId="rate",
+        denominatorId="rate",
+        denominatorGrain="total",
+    )
+    node = dict(id="fact", table="conversions", label="Fact")
+    definition = dict(
+        root="fact",
+        nodes=[node],
+        scopes=[scope],
+        measures=measures,
+        calculations=[rate, relative],
+    )
+    binding = {
+        k: catalog[k] for k in ("connectionId", "database", "namespace", "sourceToken")
+    }
+    return dict(
+        **binding,
+        name="Conversions",
+        catalogFingerprint=catalog["fingerprint"],
+        definition=definition,
+    )
+
+
+def save(api, author, fixture, reader):
+    source = dict(connection_id=reader["id"], namespace=fixture.namespace)
+    catalog = api(author, "GET", "/schemoo/catalog", params=source)
+    created = api(author, "POST", MODELS, model_request(catalog), 201)
+    model = api(author, "GET", MODELS + "/" + created["id"])
+    revision = model["revision"]
+    rate = dict(id="rate", modelRevision=revision)
+    relative = dict(id="relative", modelRevision=revision)
+    kpi = dict(
+        id="kpi",
+        title="Conversion rate",
+        kind="kpi",
+        measure=rate,
+        reportFilters=FILTERS,
+    )
+    grouped = dict(
+        kpi, id="grouped", title="By region", kind="bar", dimensions=[REGION], limit=1
+    )
+    comparison = dict(
+        grouped,
+        id="relative",
+        title="Relative rate",
+        measure=relative,
+        detailFields=DETAIL,
+    )
+    request = dict(
+        name="Rates",
+        modelId=model["id"],
+        modelRevision=revision,
+        tiles=[kpi, grouped, comparison],
+    )
+    saved = api(author, "POST", DASHBOARDS, request, 201)
+    dashboard = api(author, "GET", DASHBOARDS + "/" + saved["id"])
+    assert (
+        dashboard["modelId"] == model["id"] and dashboard["modelRevision"] == revision
+    )
+    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, relative]
+    return model, dashboard
+
+
+def ratio(value, expected):
+    # Exact decimal results may arrive as text. Require binary64 agreement.
+    assert type(value) in (str, float) and isclose(
+        float(value), expected, rel_tol=1e-14
+    )
+
+
+def groups(rows, *, divisor=1, empty=None):
+    east, west, zero = sorted(rows)
+    assert [east[0], west[0]] == ["East", "West"] and zero == ["Zero", empty]
+    assert len(east) == len(west) == 2
+    ratio(east[1], (1 / 2) / divisor)
+    ratio(west[1], (9 / 90) / divisor)
+
+
+def explore(api, author, model, pin, engine):
+    path = MODELS + "/" + model["id"]
+    query = dict(expectedRevision=model["revision"])
+    selection = dict(measure=pin, reportFilters=FILTERS)
+    plan, rows = explore_rows(api, author, path, dict(query, explore=selection))
+    ((value,),) = rows
+    ratio(value, WEIGHTED)
+    assert plan["engine"] == engine and plan["activeScopes"] == ["eligible"]
+    info = plan["measure"]
+    assert info["id"] == pin["id"] and info["modelRevision"] == pin["modelRevision"]
+    assert info["grain"] == dict(table="fact", keyCount=2)
+    assert info["componentIds"] == ["units", "visits"]
+    assert info["effectiveScopes"] == [
+        dict(id="eligible", alternativeId="included", requiredByMeasure=True)
+    ]
+    _, rows = explore_rows(
+        api, author, path, dict(query, explore=dict(selection, fields=[REGION]))
+    )
+    groups(rows)
+
+
+def preview(viewer, path, body):
+    response = viewer.post("/api/v1" + path + "/executions/stream", json=body)
+    assert response.status_code == 200 and response.headers["content-type"].startswith(
+        "application/x-ndjson"
+    )
+    start, execution, *events, end = map(json.loads, response.iter_lines())
+    assert (
+        start["type"] == "start"
+        and not start["tileErrors"]
+        and start["limits"]["rows"] == 1
+    )
+    assert (
+        execution["type"] == "execution"
+        and execution["executionId"]
+        and end == {"type": "end"}
+    )
+    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "relative"]
+    assert len(events) == 6
+    for index, tile in enumerate(start["tiles"]):
+        page, done = events[2 * index : 2 * index + 2]
+        assert (
+            page["type"] == "rows"
+            and done["type"] == "complete"
+            and done["rowCount"] == 1
+        )
+        assert page["tileId"] == done["tileId"] == tile["tileId"]
+        assert done["snapshotAt"] == start["snapshotAt"]
+        assert done["limitReached"] is (index != 0) and done["reason"] == (
+            "row_limit" if index else None
+        )
+        plan = tile["plan"]
+        assert "sql" not in plan and "measure" not in plan
+        (row,) = page["rows"]
+        if tile["tileId"] == "kpi":
+            assert plan["scalar"] and len(row) == 1
+            ratio(row[0], WEIGHTED)
+        else:
+            assert plan["rowLimit"] == 1 and row[:-1] == ["East"]
+            ratio(row[-1], 1 / 2 if tile["tileId"] == "grouped" else (1 / 2) / WEIGHTED)
+    return start["tiles"][-1]["plan"]["drillComponents"]
+
+
+def download(viewer, path, body, labels):
+    response = viewer.post("/api/v1" + path + "/export", json=body)
+    assert (
+        response.status_code == 200
+        and response.headers["x-schemer-snapshot"] == "fresh"
+    )
+    assert response.headers["content-type"].startswith("text/csv")
+    header, *rows = csv.reader(response.iter_lines(), strict=True)
+    assert header == labels
+    return rows
+
+
+def contributors(viewer, path, body, components):
+    # The clicked group contributes a different pair of rows to each SUM.
+    # Both total components must also return the off-preview West and Zero facts.
+    east = [["East", "1", "2"]]
+    units = east + [["East", "0", ""]]
+    visits = east + [["East", "", "0"]]
+    other = [
+        ["West", "4", "40"],
+        ["West", "4", "40"],
+        ["West", "1", "10"],
+        ["Zero", "0", "0"],
+    ]
+    expected = [
+        ("Units", "Numerator / Numerator", "group", units),
+        ("Visits", "Numerator / Denominator", "group", visits),
+        ("Units", "Denominator / Numerator", "total", units + other),
+        ("Visits", "Denominator / Denominator", "total", visits + other),
+    ]
+    point = dict(measureIndex=0, dimensions=[dict(REGION, value="East")])
+    assert len(components) == len(expected)
+    for index, (label, role, grain, facts) in enumerate(expected):
+        component = components[index]
+        assert component == dict(
+            componentIndex=index, label=label, role=role, grain=grain
+        )
+        drill = dict(
+            body, selection=dict(point, componentIndex=component["componentIndex"])
+        )
+        rows = download(
+            viewer, path, drill, ["Fact.region", "Fact.units", "Fact.visits"]
+        )
+        assert sorted(rows) == sorted(facts)
+    return drill
+
+
+def exercise(api, admin, author, viewer, fixture, reader, timings):
+    with stage(timings, "save"):
+        login = dict(username=fixture.engine + "-author", password=token_urlsafe())
+        account = dict(
+            **login,
+            display_name="Author",
+            **inputs.access(reader, managed=fixture.seed is not None),
+        )
+        api(admin, "POST", "/admin/accounts", account, 201)
+        api(author, "POST", "/auth/login", login)
+        model, dashboard = save(api, author, fixture, reader)
+        access = partial(
+            inputs.dashboard_access, reader, dashboard, fixture, can_export=True
+        )
+        login = dict(username=fixture.engine + "-viewer", password=token_urlsafe())
+        account = api(
+            admin,
+            "POST",
+            "/admin/accounts",
+            dict(**login, display_name="Viewer", **access(can_drill=True)),
+            201,
+        )
+        assert api(viewer, "POST", "/auth/login", login)["capabilities"] == [
+            "schemer:access"
+        ]
+        path = DASHBOARDS + "/" + dashboard["id"]
+        body = dict(expectedRevision=dashboard["revision"])
+        grouped, relative = path + "/tiles/grouped", path + "/tiles/relative"
+    with stage(timings, "explore"):
+        explore(api, author, model, dashboard["tiles"][0]["measure"], fixture.engine)
+    with stage(timings, "preview"):
+        components = preview(viewer, path, body)
+    with stage(timings, "export"):
+        ((value,),) = download(viewer, path + "/tiles/kpi", body, ["Rate"])
+        ratio(value, WEIGHTED)
+        groups(download(viewer, grouped, body, ["Fact.region", "Rate"]), empty="")
+        groups(
+            download(viewer, relative, body, ["Fact.region", "Relative"]),
+            divisor=WEIGHTED,
+            empty="",
+        )
+    with stage(timings, "contributors"):
+        drill = contributors(viewer, relative, body, components)
+    with stage(timings, "refusals"):
+        api(admin, "PATCH", "/admin/accounts/" + account["id"], access(can_drill=False))
+        denied = api(viewer, "POST", relative + "/export", drill, 403)
+        assert denied["error"]["code"] == "report_action_forbidden"
+        update = dict(
+            name="Revised",
+            expectedRevision=model["revision"],
+            definition=model["definition"],
+        )
+        model_path = MODELS + "/" + model["id"]
+        changed = api(author, "PUT", model_path, update)
+        assert changed["revision"] == model["revision"] + 1
+        stale = api(viewer, "POST", grouped + "/export", body, 409)
+        assert stale["error"]["code"] == "model_revision_conflict"
+        # Even a caller using the new model revision cannot reuse the old measure pin.
+        old = dict(measure=dashboard["tiles"][0]["measure"], reportFilters=FILTERS)
+        query = dict(expectedRevision=changed["revision"], explore=old)
+        stale = api(author, "POST", model_path + "/plan", query, 409)
+        assert stale["error"]["code"] == "measure_revision_conflict"
+        api(viewer, "POST", "/auth/logout")
+        api(author, "POST", "/auth/logout")
+
+
+def check(api, origin, timings):
+    with (
+        claim_settings() as (env, root, _),
+        application(origin, env) as (admin, author, _),
+    ):
+        inputs.setup_admin(api, admin, root)
+        registry = admin.app.state.services.backends
+        registered = {
+            item.backend
+            for locality in Locality
+            for item in registry.for_locality(locality)
+        }
+        assert registered and registered == {f.engine for f in inputs.FIXTURES}
+        options = dict(
+            base_url=origin, headers={"Origin": origin}, follow_redirects=False
+        )
+        with closing(TestClient(admin.app, **options)) as viewer:
+            viewer.portal = author.portal = admin.portal
+            for fixture, reader, _ in inputs.fixtures(api, admin, writers=False):
+                assert fixture.engine not in timings
+                cases = timings[fixture.engine] = {}
+                exercise(api, admin, author, viewer, fixture, reader, cases)
+                assert tuple(cases) == STAGES
+    assert timings.keys() == registered

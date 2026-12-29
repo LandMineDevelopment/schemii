@@ -5,6 +5,7 @@ import json
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from secrets import token_hex, token_urlsafe
 from urllib.parse import quote
 from unittest import TestCase
@@ -204,6 +205,12 @@ def check_model(api, user, fixture, reader, sources, step=nullcontext):
 
 
 def check_rows(api, user, path, query, expected, assistant_source=None):
+    plan, rows = explore_rows(api, user, path, query, assistant_source)
+    assert rows == expected
+    return plan
+
+
+def explore_rows(api, user, path, query, assistant_source=None):
     run = api(user, "POST", path + "/executions", dict(**query, consoleId="con_" + token_hex(16)), 201)
     execution = "/common/query-executions/" + run["execution"]["id"]
     receipt = api(user, "GET", execution)
@@ -212,7 +219,7 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
     page = execution + "/results/" + result["id"]
     try:
         data = api(user, "GET", page)
-        assert data["rows"] == expected and not data["truncated"] and data["nextCursor"] is None
+        assert not data["truncated"] and data["nextCursor"] is None
         if assistant_source:
             from schemii.common.ai.targets import check_target
             services = user.app.state.services
@@ -227,7 +234,7 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
             assert refused.exception.code == "console_execution_not_found"
     finally:
         api(user, "DELETE", page, status=204)
-    return run["plan"]
+    return run["plan"], data["rows"]
 
 
 def check_saved_measure(api, user, catalog):
@@ -333,14 +340,7 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
         request = dict(expectedRevision=dashboard["revision"])
         drill = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="link", column="book", value=7)]))
 
-        def access(*, can_drill=False, can_export=False):
-            connection = dict(owner_id=reader["ownerId"], connection_id=reader["id"],
-                              allow_authoring=False, allow_analytics=fixture.seed is not None)
-            grant = dict(dashboard_id=dashboard["id"], owner_id=dashboard["ownerId"],
-                         connection_id=reader["id"], connection_owner_id=reader["ownerId"],
-                         can_drill=can_drill, can_export=can_export)
-            return dict(direct_access=dict(capabilities=["schemer:access"], connections=[connection], dashboards=[grant]))
-
+        access = partial(inputs.dashboard_access, reader, dashboard, fixture)
         login = dict(username="viewer-" + dashboard["id"], password=token_urlsafe())
         saved = api(admin, "POST", "/admin/accounts", dict(**login, display_name="Viewer", **access()), 201)
         account = "/admin/accounts/" + saved["id"]
