@@ -1,6 +1,38 @@
 """Durable handoff checks on the DDL lane's authenticated, disposable store."""
 
+from contextlib import closing, contextmanager
+from uuid import uuid4
+
+from schemii.common.metadata.config import MetadataConfig
+from schemii.common.metadata.database import MetadataConnectionFactory, MetadataMigrator
+
+from working_claims import application, claim_settings, migration_history
+
 WORKSPACES = "/schemii/workspaces"
+
+
+@contextmanager
+def upgraded_store(origin):
+    """Make the real DDL workflow start from a populated pre-portable database."""
+    with claim_settings() as (env, root, login):
+        existing = "ws_" + uuid4().hex
+        with closing(MetadataConnectionFactory(MetadataConfig.from_env(env))) as factory:
+            with factory() as db:
+                assert MetadataMigrator(migration_history()[:80]).migrate(db) == 80
+            with factory() as db, db.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO schemii.workspaces (id, owner_id, name, revision)
+                       VALUES (%s, 'user_schemii_connection_pool', 'Prior design', 7)""",
+                    (existing,),
+                )
+        with application(origin, env) as (admin, user, factory):
+            with factory() as db, db.cursor() as cursor:
+                cursor.execute(
+                    "SELECT name, revision, portable_warnings FROM schemii.workspaces WHERE id = %s",
+                    (existing,),
+                )
+                assert cursor.fetchone() == dict(name="Prior design", revision=7, portable_warnings=[])
+            yield admin, user, root, login
 
 
 def reopen(request, source, revision):
