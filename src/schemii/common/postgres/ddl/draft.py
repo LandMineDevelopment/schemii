@@ -33,6 +33,7 @@ class PendingStep:
     requires_lock: bool = True
     data_movement: bool = False
     order: int = 0
+    owner: str | None = None
 
 
 @dataclass(slots=True)

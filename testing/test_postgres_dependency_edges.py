@@ -1,0 +1,265 @@
+"""Cross-object dependencies exercised through offline export and DDL review."""
+
+from unittest import TestCase
+
+from schemii.common.backends.design import (
+    DesignColumn,
+    DesignTrigger,
+    DesignValidationError,
+    SchemiiDesignContent,
+)
+from testing.test_migration_sources import COLUMN, DIALECT, EMPTY, table_design
+from testing.test_postgres_dependencies import design_type, export, review, view
+
+
+def two_columns():
+    design = table_design()
+    design.tables[0].columns.append(
+        DesignColumn(id="column_" + "2" * 32, name="id", data_type="integer")
+    )
+    return design
+
+
+def expression_table(kind, target="books.d"):
+    expr = f"CAST(label AS {target})"
+    if kind == "checks":
+        return table_design(
+            checks=[
+                dict(
+                    id="check_" + "1" * 32,
+                    name="valid",
+                    expression=expr + " IS NOT NULL",
+                )
+            ]
+        )
+    if kind == "generated":
+        design = table_design()
+        design.tables[0].columns.append(
+            DesignColumn(
+                id="column_" + "3" * 32,
+                name="computed",
+                data_type="text",
+                generated_expression=expr + "::text",
+                generated_source_column_ids=[COLUMN],
+            )
+        )
+        return design
+    index: dict[str, object] = dict(id="index_" + "1" * 32, name="by_label")
+    if kind == "predicate":
+        index.update(
+            columnIds=[COLUMN],
+            predicate=f"label IS DISTINCT FROM CAST(NULL AS {target})",
+        )
+    else:
+        index.update(expression=f"({expr})")
+    return table_design(indexes=[index])
+
+
+class PostgreSQLDependencyEdges(TestCase):
+    def blocked(self, desired, live, *owners):
+        plan = review(desired, live)
+        self.assertFalse(plan.steps)
+        self.assertTrue(plan.blockers)
+        for owner in owners:
+            self.assertIn(owner, plan.blockers[0].message)
+
+    def refused(self, design, *owners):
+        saved = DIALECT.export_design(design, "json")
+        with self.assertRaises(DesignValidationError) as error:
+            export(design)
+        for owner in owners:
+            self.assertIn(owner, str(error.exception))
+        self.blocked(design, EMPTY, *owners)
+        self.assertEqual(DIALECT.export_design(design, "json"), saved)
+
+    def test_table_row_types_order_both_directions_including_arrays(self):
+        design = table_design('books."z_items"[]')
+        other = two_columns().tables[0]
+        other.name = "z_items"
+        other.id = "table_" + "3" * 32
+        other.columns.pop(0)
+        design.tables.append(other)
+        for _ in range(2):
+            sql = export(design, True)
+            self.assertLess(
+                sql.index('CREATE TABLE "z_items"'), sql.index('CREATE TABLE "items"')
+            )
+            self.assertLess(
+                sql.index('DROP TABLE IF EXISTS "items"'),
+                sql.index('DROP TABLE IF EXISTS "z_items"'),
+            )
+            order = ["tables.z_items", "tables.items"]
+            for plan, expected in [
+                (review(design), order),
+                (review(EMPTY, design), order[::-1]),
+            ]:
+                self.assertFalse(plan.blockers)
+                self.assertEqual([s.object_path for s in plan.steps], expected)
+            design.tables.reverse()
+        other.columns[0].data_type = "items"
+        self.refused(design, "items", "z_items")
+
+    def test_unavailable_view_row_type_names_the_column_and_view(self):
+        for sql in ("SELECT 1 AS n", "SELECT label FROM items"):
+            with self.subTest(sql=sql):
+                design = table_design("books.z")
+                design.views = [view(1, "z", sql)]
+                self.refused(design, "items.label", "z")
+
+    def test_new_and_replaced_views_cannot_read_a_removed_column(self):
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                live = two_columns()
+                if not fresh:
+                    live.views = [view(1, "v", "SELECT id FROM items")]
+                desired = live.model_copy(deep=True)
+                desired.tables[0].columns.pop(0)
+                desired.views = [
+                    view(1, "v", "SELECT t.LABEL::integer AS id FROM books.items t")
+                ]
+                self.blocked(desired, live, "items.label", "views.v")
+                desired.views = [view(1, "v", "SELECT id FROM items")]
+                self.assertFalse(review(desired, live).blockers)
+                if fresh:
+                    desired.views = [view(1, "v", "SELECT * FROM items")]
+                    self.assertFalse(review(desired, live).blockers)
+
+    def test_changed_check_or_index_releases_the_old_domain_before_drop(self):
+        for kind in ("checks", "predicate", "expression"):
+            with self.subTest(kind=kind):
+                live = expression_table(kind)
+                live.types = [design_type(1, "CREATE DOMAIN d AS text")]
+                plan = review(expression_table(kind, "text"), live)
+                self.assertFalse(plan.blockers)
+                self.assertEqual(
+                    [s.operation for s in plan.steps], ["drop", "drop", "create"]
+                )
+                self.assertEqual(plan.steps[1].object_path, "types.d")
+
+    def test_retained_expression_dependencies_block_drops_and_externals_are_listed(
+        self,
+    ):
+        for kind in ("checks", "predicate", "generated", "expression"):
+            with self.subTest(kind=kind, action="drop"):
+                live = expression_table(kind)
+                live.types = [design_type(1, "CREATE DOMAIN d AS text")]
+                self.blocked(live.model_copy(update={"types": []}), live, "items", "d")
+                self.assertFalse(review(EMPTY, live).blockers)
+            with self.subTest(kind=kind, action="create"):
+                design = expression_table(kind, 'other."D"')
+                note = '-- External prerequisite: type "other"."D"'
+                self.assertIn(note, export(design))
+                for plan in (review(design), review(design, table_design())):
+                    self.assertFalse(plan.blockers)
+                    self.assertIn(note, plan.steps[-1].sql)
+
+    def test_default_and_rebuild_steps_retain_their_own_prerequisites(self):
+        before = two_columns()
+        after = before.model_copy(deep=True)
+        after.tables[0].columns[0].default_expression = "'x'::other.t::text"
+        note = '-- External prerequisite: type "other"."t"'
+        with self.subTest(action="default"):
+            self.assertIn(note, export(after))
+            self.assertIn(note, review(after, before).steps[0].sql)
+        after.tables[0].checks = (
+            expression_table("checks", "other.check_type").tables[0].checks
+        )
+        after.tables[0].indexes = (
+            expression_table("predicate", "other.index_type").tables[0].indexes
+        )
+        reordered = after.model_copy(deep=True)
+        reordered.tables[0].columns.reverse()
+        plan = review(reordered, after)
+        self.assertFalse(plan.blockers)
+        restored = {
+            step.object_path: step.sql
+            for step in plan.steps
+            if step.operation.startswith("restore")
+        }
+        for path, kind in [
+            ("columns.label", "t"),
+            ("constraints.valid", "check_type"),
+            ("indexes.by_label", "index_type"),
+        ]:
+            with self.subTest(path=path):
+                self.assertIn(
+                    f'type "other"."{kind}"', restored["tables.items." + path]
+                )
+
+    def test_replaced_table_cannot_silently_lose_a_retained_trigger(self):
+        live = table_design()
+        live.triggers = [
+            DesignTrigger.model_validate(
+                dict(
+                    id="trigger_" + "1" * 32,
+                    definition="CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION log_row()",
+                )
+            )
+        ]
+        desired = live.model_copy(deep=True)
+        desired.tables[0].id = "table_" + "4" * 32
+        desired.tables[0].columns[0].id = "column_" + "4" * 32
+        self.blocked(desired, live, "items", "audit")
+
+    def test_early_bound_relation_and_type_names_respect_sql_quoting(self):
+        for cast, name in (
+            ("'books.z'::regclass", "z"),
+            ("CAST('books.z' AS pg_catalog.regtype)", "z"),
+            ("regclass 'BOOKS.Z'", "z"),
+            ("'books.z[]'::regtype", "z"),
+            ("""'books."Z.dot"'::pg_catalog.regclass""", "Z.dot"),
+        ):
+            with self.subTest(cast=cast):
+                design = SchemiiDesignContent(
+                    views=[
+                        view(1, "a", f"SELECT {cast} AS ref"),
+                        view(2, name, "SELECT 1 AS n"),
+                    ]
+                )
+                sql = export(design, True)
+                self.assertLess(
+                    sql.index(f'CREATE VIEW "{name}"'), sql.index('CREATE VIEW "a"')
+                )
+                self.assertLess(
+                    sql.index('DROP VIEW IF EXISTS "a"'),
+                    sql.index(f'DROP VIEW IF EXISTS "{name}"'),
+                )
+                self.assertEqual(
+                    [s.object_path for s in review(design).steps],
+                    [f"views.{name}", "views.a"],
+                )
+                self.assertEqual(
+                    [s.object_path for s in review(EMPTY, design).steps],
+                    ["views.a", f"views.{name}"],
+                )
+                self.blocked(
+                    design.model_copy(update={"views": design.views[:1]}),
+                    design,
+                    "views.a",
+                    name,
+                )
+        external = view(
+            1,
+            "z",
+            """SELECT 'other.z'::regclass AS x, 'books."Z"'::regtype AS y, '::regclass' AS s""",
+        )
+        design = SchemiiDesignContent(views=[external])
+        for sql in [export(design), review(design).steps[0].sql]:
+            self.assertIn('relation "other"."z"', sql)
+            self.assertIn('type "books"."Z"', sql)
+            self.assertIn(external.definition, sql)
+
+    def test_unknown_object_id_is_refused_and_ordinary_literals_are_untouched(self):
+        design = SchemiiDesignContent(
+            views=[view(1, "a", "SELECT '12345'::regclass AS ref")]
+        )
+        self.refused(design, "a", "regclass")
+        design.views[0].definition = "SELECT 'books.a'::text AS ref, 'regclass' AS kind"
+        self.assertNotIn("prerequisite", export(design))
+        self.assertFalse(review(design).blockers)
+
+    def test_index_binding_cannot_survive_an_early_index_drop(self):
+        design = expression_table("expression", "text")
+        design.views = [view(1, "refs", "SELECT 'books.by_label'::regclass AS ref")]
+        self.refused(design, "refs", "by_label")
+        self.blocked(table_design(), design, "refs", "by_label")

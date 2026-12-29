@@ -24,8 +24,9 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 
-from ..dependencies import Dependencies, check_drops
-from ..designs.validation import validate_relation_names, validate_table_sources
+from ..dependencies import Dependencies
+from ..dependency_checks import prepare_migration
+from ..designs.validation import validate_relation_names
 from ..gateway import quote_identifier
 from ..rendering import create_view, qualified, replace_routine, statement, table_maps
 from ..statements import checked_script
@@ -113,9 +114,8 @@ def _plan_type_changes(plan: Draft) -> None:
                     "type",
                     f"types.{after.name}",
                     "create",
-                    plan.desired_dependencies.sql(
-                        after.id, statement(after.definition)
-                    ),
+                    statement(after.definition),
+                    owner=after.id,
                     order=plan.desired_dependencies.type_order[after.name],
                 )
             )
@@ -275,10 +275,8 @@ def _plan_view_changes(plan: Draft) -> None:
                     after.kind,
                     f"views.{after.name}",
                     "replace" if before else "create",
-                    plan.desired_dependencies.sql(
-                        after.id,
-                        create_view(plan.namespace, after, replace=before is not None),
-                    ),
+                    create_view(plan.namespace, after, replace=before is not None),
+                    owner=after.id,
                     order=plan.desired_dependencies.view_order[after.name],
                 )
             )
@@ -343,7 +341,9 @@ def _finalize_migration_plan(
             object_kind=item.kind,
             object_path=item.path,
             operation=item.operation,
-            sql=item.sql,
+            sql=plan.desired_dependencies.sql(item.owner, item.sql)
+            if item.owner
+            else item.sql,
             destructive=item.destructive,
             requires_lock=item.requires_lock,
             data_movement=item.data_movement,
@@ -390,15 +390,13 @@ def compile_migration_steps(
         validate_relation_names(desired)
         live_dependencies = Dependencies(live, namespace)
         desired_dependencies = Dependencies(desired, namespace)
-        live_dependencies.prepare_sql()
-        desired_dependencies.prepare_sql(live_dependencies)
         for table in desired.tables:
             before = live_tables.get(table.id)
             if table == before:
                 continue
             blockers.extend(named_not_null_changes(before, table))
-            validate_table_sources(table, desired_dependencies)
-        check_drops(live_dependencies, desired_dependencies)
+            desired_dependencies.table_sources(table)
+        prepare_migration(live_dependencies, desired_dependencies, live_tables)
     except DesignValidationError as error:
         return [], [_invalid_sql(error)]
     if blockers:

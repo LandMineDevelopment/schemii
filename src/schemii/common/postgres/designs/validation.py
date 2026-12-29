@@ -14,7 +14,6 @@ from schemii.common.backends.design import (
 
 from ..dependencies import Dependencies
 from ..query_analysis import parse_query_definition
-from ..schema_source import SchemaSourceError, expression_column_names
 
 
 def _valid_identifier(value: str, *, category: str) -> None:
@@ -75,39 +74,6 @@ def validate_relation_names(content: SchemiiDesignContent) -> None:
         source = tables.get(fk.source_table_id)
         if source is not None:
             reserve(fk.name, f"tables.{source.name}.relationships.{fk.name}", source)
-
-
-def validate_table_sources(table: DesignTable, dependencies: Dependencies) -> set[str]:
-    """Verify authored SQL independently of the editor's dependency hints."""
-    available = {column.name for column in table.columns}
-
-    def check(value: str | None, label: str, *, index_keys: bool = False) -> None:
-        if value is None:
-            return
-        try:
-            expression_column_names(value, table.name, available, index_keys=index_keys)
-        except SchemaSourceError as error:
-            raise DesignValidationError(
-                f"Cannot generate SQL for {table.name}. {error} in {label}",
-                details={
-                    "table": table.name,
-                    "category": label,
-                    "object": f"tables.{table.name}",
-                },
-            ) from error
-
-    for column in table.columns:
-        dependencies.column_types(table, column)
-        check(
-            column.generated_expression,
-            f"generated expression for {table.name}.{column.name}",
-        )
-    for constraint in table.checks:
-        check(constraint.expression, f"check constraint {constraint.name}")
-    for index in table.indexes:
-        check(index.expression, f"index expression {index.name}", index_keys=True)
-        check(index.predicate, f"index predicate {index.name}")
-    return available
 
 
 def validate_content(
@@ -301,7 +267,7 @@ def validate_content(
                     details={"table": table.name, "index": index.name},
                 )
             all_ids.append(index.id)
-        names_by_table[table.id] = validate_table_sources(table, dependencies)
+        names_by_table[table.id] = dependencies.table_sources(table)
 
     for relationship in content.relationships:
         source = table_by_id.get(relationship.source_table_id)

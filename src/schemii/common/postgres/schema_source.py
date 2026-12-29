@@ -81,21 +81,73 @@ def is_cte_reference(ancestors, node: ast.RangeVar) -> bool:
     return False
 
 
-class TypeReferences(Visitor):
+def _bound_name(kind: str, literal: str | None) -> tuple[str, ...] | None:
+    """Accept parsed names only. Numeric OIDs and computed names are not portable."""
+    if not literal or len(literal) > 512:
+        return None
+    try:
+        tokens = [t.name for t in scan(literal)]
+        if kind == "regtype":
+            while tokens[-2:] == ["ASCII_91", "ASCII_93"]:
+                del tokens[-2:]
+        # Forbid extra clauses, aliases, comments and casts inside the literal.
+        if len(tokens) not in (1, 3, 5) or any(t != "ASCII_46" for t in tokens[1::2]):
+            return None
+        if kind == "regtype":
+            column = parse_sql(f"CREATE TABLE t (c {literal})")[0].stmt.tableElts[0]
+            return tuple(part.sval for part in column.typeName.names)
+        relation = parse_sql(f"SELECT * FROM {literal}")[0].stmt.fromClause[0]
+        if isinstance(relation, ast.RangeVar):
+            parts = relation.catalogname, relation.schemaname, relation.relname
+            return tuple(part for part in parts if part is not None)
+    except (ParseError, RecursionError):
+        pass
+    return None
+
+
+class SourceReferences(Visitor):
     def __init__(self) -> None:
         self.types: set[tuple[str, ...]] = set()
+        self.relations: set[tuple[str, ...]] = set()
+        self.unsupported: set[str] = set()
+
+    def _binding(self, names, arg):
+        parts = tuple(part.sval for part in names or ())
+        if not parts or parts[:-1] not in ((), ("pg_catalog",)):
+            return
+        kind = parts[-1]
+        if kind not in {"regclass", "regtype"}:
+            return
+        if isinstance(arg, ast.A_Const) and arg.isnull:
+            return
+        value = arg.val if isinstance(arg, ast.A_Const) else None
+        name = _bound_name(kind, value.sval if isinstance(value, ast.String) else None)
+        if name is None:
+            self.unsupported.add(kind)
+        elif kind == "regclass":
+            self.relations.add(name)
+        else:
+            self.types.add(name)
+
+    def visit_TypeCast(self, ancestors, node):
+        self._binding(
+            node.typeName.names, None if node.typeName.arrayBounds else node.arg
+        )
+
+    def visit_FuncCall(self, ancestors, node):
+        if len(node.args or ()) == 1:
+            self._binding(node.funcname, node.args[0])
 
     def visit_TypeName(self, ancestors, node):
         if node.names:
             self.types.add(tuple(part.sval for part in node.names))
 
 
-class ViewReads(TypeReferences):
+class ViewReads(SourceReferences):
     """Find possible reads, including implicit join keys and whole rows."""
 
     def __init__(self, namespace: str | None) -> None:
         super().__init__()
-        self.relations: set[tuple[str, ...]] = set()
         self.namespace = namespace
         self.sources: set[tuple[str, str]] = set()
         self.columns: dict[str, set[str]] = {}
@@ -126,14 +178,12 @@ class ViewReads(TypeReferences):
         for field in node.usingClause or ():
             self.columns.setdefault("", set()).add(field.sval)
 
-    def reads(self, alias: str, column: str) -> bool:
+    def reads(self, alias: str, column: str, *, whole_rows: bool = True) -> bool:
         # Unqualified reads may resolve to any matching source. A reference
         # to the source alias itself can consume the whole composite row.
         bare = self.columns.get("", set())
         return (
-            "" in self.whole
-            or alias in self.whole
-            or alias in bare
+            (whole_rows and ("" in self.whole or alias in self.whole or alias in bare))
             or column in bare
             or column in self.columns.get(alias, set())
         )
@@ -189,7 +239,7 @@ class _DefaultExpression(Visitor):
 
 def validate_column_source(
     declaration: str, default: str | None, identity: bool
-) -> set[tuple[str, ...]]:
+) -> SourceReferences:
     """Require exactly the authored type and optional DEFAULT in column grammar."""
     _fragment(declaration)
     suffix = ""
@@ -230,13 +280,14 @@ def validate_column_source(
             or kind.typmods
         ):
             raise SchemaSourceError("Identity requires smallint, integer or bigint")
-    references = TypeReferences()
+    references = SourceReferences()
     references(column)
-    return references.types
+    return references
 
 
-class _ExpressionColumns(Visitor):
+class _ExpressionColumns(SourceReferences):
     def __init__(self, table: str, available: set[str]) -> None:
+        super().__init__()
         self.table = table
         self.available = available
         self.names: set[str] = set()
@@ -273,7 +324,12 @@ class _ExpressionColumns(Visitor):
 
 
 def expression_column_names(
-    expression: str, table: str, available: set[str], *, index_keys: bool = False
+    expression: str,
+    table: str,
+    available: set[str],
+    *,
+    index_keys: bool = False,
+    references: SourceReferences | None = None,
 ) -> set[str]:
     """Resolve source columns, including ordered keys and operator classes."""
     _fragment(expression)
@@ -290,6 +346,10 @@ def expression_column_names(
         raise SchemaSourceError("Enter a single PostgreSQL expression")
     columns = _ExpressionColumns(table, available)
     columns(statements)
+    if references is not None:
+        references.types.update(columns.types)
+        references.relations.update(columns.relations)
+        references.unsupported.update(columns.unsupported)
     return columns.names
 
 

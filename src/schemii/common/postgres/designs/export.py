@@ -43,6 +43,9 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
     dependencies.prepare_sql()
     statements: list[Statement] = []
     types = sorted(content.types, key=lambda item: dependencies.type_order[item.name])
+    ordered_tables = sorted(
+        content.tables, key=lambda item: dependencies.table_order[item.name]
+    )
     views = sorted(content.views, key=lambda item: dependencies.view_order[item.name])
     if include_drops:
         for trigger in reversed(content.triggers):
@@ -74,7 +77,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
                     "drop",
                 )
             )
-        for table in reversed(content.tables):
+        for table in reversed(ordered_tables):
             statements.append(
                 Statement(
                     "table",
@@ -105,7 +108,7 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
         )
 
     tables, columns = table_maps(content)
-    for table in content.tables:
+    for table in ordered_tables:
         for column in table.columns:
             _require_standalone_default(
                 f"{table.name}.{column.name}", column.default_expression
@@ -129,13 +132,15 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             )
         )
 
-    for table in content.tables:
+    for table in ordered_tables:
         for index in table.indexes:
             statements.append(
                 Statement(
                     "index",
                     f"tables.{table.name}.indexes.{index.name}",
-                    create_index(None, table, index, columns),
+                    dependencies.sql(
+                        index.id, create_index(None, table, index, columns)
+                    ),
                 )
             )
 

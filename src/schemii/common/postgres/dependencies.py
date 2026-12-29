@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
 
-from pglast import parse_sql
 from pglast.parser import ParseError
 
 from schemii.common.backends.design import (
-    DesignColumn,
     DesignTable,
     DesignValidationError,
     SchemiiDesignContent,
@@ -17,8 +16,9 @@ from schemii.common.backends.design import (
 
 from .schema_source import (
     SchemaSourceError,
-    TypeReferences,
+    SourceReferences,
     ViewReads,
+    expression_column_names,
     physical_relations,
     validate_column_source,
 )
@@ -59,21 +59,31 @@ def _order(graph: dict[str, set[str]], category: str) -> dict[str, int]:
         ) from error
 
 
+@dataclass(slots=True)
+class ObjectDependencies:
+    path: str
+    types: set[str] = field(default_factory=set)
+    relations: set[str] = field(default_factory=set)
+    external: set[str] = field(default_factory=set)
+    unsupported: str | None = None
+
+
 class Dependencies:
-    """One schema version. Resolve unqualified sources against the design first."""
+    """Resolve each SQL owner against one schema version, retaining missing names."""
 
     def __init__(self, content: SchemiiDesignContent, namespace: str | None):
         self.content = content
         self.namespace = namespace
         self.types = {item.name for item in content.types}
         self.views = {view.name for view in content.views}
-        self.relations = self.views | {table.name for table in content.tables}
+        self.tables = {table.name for table in content.tables}
+        self.relations = self.views | self.tables
+        self.indexes = {i.name for table in content.tables for i in table.indexes}
+        self.indexes.update(k.name for table in content.tables for k in table.keys)
         self.reads: dict[str, ViewReads] = {}
-        self.external: dict[str, set[str]] = {}
-        self.type_uses: dict[str, set[str]] = {}
-        self._columns: dict[
-            tuple[str, str | None, bool], tuple[set[str], set[str]]
-        ] = {}
+        self.objects: dict[str, ObjectDependencies] = {}
+        self._columns: dict[tuple[str, str | None, bool], SourceReferences] = {}
+        self._table_owners: dict[str, list[ObjectDependencies]] = {}
         graph: dict[str, set[str]] = {}
         for item in content.types:
             try:
@@ -81,81 +91,147 @@ class Dependencies:
                 contract = analyze_type_definition(statement)
                 if (contract.name, contract.kind) != (item.name, item.kind):
                     raise ValueError("The declared type identity changed")
-                refs = TypeReferences()
+                refs = SourceReferences()
                 refs(statement)
             except (ValueError, RecursionError) as error:
                 raise DesignValidationError(
                     f"Cannot generate SQL for types.{item.name}. {error}",
                     details={"object": f"types.{item.name}"},
                 ) from error
-            uses = self.type_uses[item.id] = self._resolve_types(item.id, refs.types)
-            graph[item.name] = uses & self.types
+            uses = self.record(item.id, f"types.{item.name}", refs)
+            graph[item.name] = uses.types & self.types
         self.type_order = _order(graph, "types")
 
-    def _local(self, parts: tuple[str, ...]) -> bool:
-        return len(parts) == 1 or parts[-2] == self.namespace
+    def record(
+        self, owner: str, path: str, refs: SourceReferences
+    ) -> ObjectDependencies:
+        uses = self.objects.setdefault(owner, ObjectDependencies(path))
 
-    def _prerequisite(self, owner: str, kind: str, parts: tuple[str, ...]) -> None:
-        # A parsed identifier may contain a newline or a psql command. Keep
-        # each note on one line, with escaped, separately delimited name parts.
-        name = ".".join(json.dumps(part) for part in parts)
-        suffix = " on search_path" if len(parts) == 1 else ""
-        self.external.setdefault(owner, set()).add(f"{kind} {name}{suffix}")
-
-    def _resolve_types(self, owner: str, references: set[tuple[str, ...]]) -> set[str]:
-        uses: set[str] = set()
-        for parts in references:
+        def resolve(kind: str, parts: tuple[str, ...]) -> None:
             name = parts[-1]
-            if self._local(parts):
-                uses.add(name)
-                if name in self.types or name in self.relations:
-                    continue
-            if (len(parts) == 1 and is_catalog_type(name)) or (
-                len(parts) > 1 and parts[-2] == "pg_catalog"
+            if len(parts) == 1 or parts[-2] == self.namespace:
+                if kind == "relation":
+                    uses.relations.add(name)
+                    if name in self.relations:
+                        return
+                else:
+                    uses.types.add(name)
+                    if name in self.types or name in self.relations:
+                        return
+            if kind == "type" and (
+                (len(parts) == 1 and is_catalog_type(name))
+                or (len(parts) > 1 and parts[-2] == "pg_catalog")
             ):
-                continue
-            self._prerequisite(owner, "type", parts)
+                return
+            # Escape newlines and delimit name parts separately in SQL comments.
+            label = ".".join(json.dumps(part) for part in parts)
+            suffix = " on search_path" if len(parts) == 1 else ""
+            uses.external.add(f"{kind} {label}{suffix}")
+
+        for parts in refs.types:
+            resolve("type", parts)
+        for parts in refs.relations:
+            resolve("relation", parts)
+        if refs.unsupported:
+            uses.unsupported = min(refs.unsupported)
         return uses
 
-    def column_types(self, table: DesignTable, column: DesignColumn) -> set[str]:
-        """Validate each distinct column source once and retain its type references."""
-        source = (column.data_type, column.default_expression, bool(column.identity))
-        if source not in self._columns:
+    def table_sources(self, table: DesignTable) -> set[str]:
+        """Resolve types, object bindings and column reads in the validation pass."""
+        available = {column.name for column in table.columns}
+        path = f"tables.{table.name}"
+        inline = self.objects[table.id] = ObjectDependencies(path)
+        owners = self._table_owners[table.name] = []
+
+        def expression(
+            owner: str, label: str, value: str | None, *, keys: bool = False
+        ) -> None:
+            if value is None:
+                return
+            refs = SourceReferences()
             try:
-                refs = validate_column_source(*source)
+                expression_column_names(
+                    value, table.name, available, index_keys=keys, references=refs
+                )
             except SchemaSourceError as error:
                 raise DesignValidationError(
-                    f"Cannot generate SQL for {table.name}.{column.name}. {error}.",
-                    details={
-                        "table": table.name,
-                        "column": column.name,
-                        "object": f"tables.{table.name}.columns.{column.name}",
-                    },
+                    f"Cannot generate SQL for {label}. {error}.",
+                    details={"table": table.name, "category": label, "object": label},
                 ) from error
-            uses = self._resolve_types(column.id, refs)
-            self._columns[source] = (uses, self.external.get(column.id, set()))
-        uses, notes = self._columns[source]
-        if notes:
-            self.external[column.id] = notes
-            self.external.setdefault(table.id, set()).update(notes)
-        return uses
+            self.record(owner, label, refs)
+
+        for column in table.columns:
+            label = f"{path}.columns.{column.name}"
+            source = (
+                column.data_type,
+                column.default_expression,
+                bool(column.identity),
+            )
+            if source not in self._columns:
+                try:
+                    self._columns[source] = validate_column_source(*source)
+                except SchemaSourceError as error:
+                    raise DesignValidationError(
+                        f"Cannot generate SQL for {table.name}.{column.name}. {error}.",
+                        details={
+                            "table": table.name,
+                            "column": column.name,
+                            "object": label,
+                        },
+                    ) from error
+            owners.append(self.record(column.id, label, self._columns[source]))
+            expression(column.id, label, column.generated_expression)
+        for check in table.checks:
+            expression(check.id, f"{path}.checks.{check.name}", check.expression)
+            owners.append(self.objects[check.id])
+        for owner in owners:
+            inline.external.update(owner.external)
+        for index in table.indexes:
+            label = f"{path}.indexes.{index.name}"
+            expression(index.id, label, index.expression, keys=True)
+            expression(index.id, label, index.predicate)
+            if index.id in self.objects:
+                owners.append(self.objects[index.id])
+        return available
 
     def prepare_sql(self, previous: Dependencies | None = None) -> None:
-        """Enforce phase constraints and physical cycles only when generating SQL."""
+        """Check phase boundaries and order only physical, non-deferred references."""
         for item in self.content.types:
-            composite = self.type_uses[item.id] & self.relations
+            uses = self.objects[item.id]
+            composite = (uses.types | uses.relations) & self.relations
             if composite:
                 raise DesignValidationError(
-                    f"Cannot create domain {item.name} before its row type "
+                    f"Cannot create domain {item.name} before its prerequisite "
                     f"{min(composite)}. Domains over designed relations are unsupported.",
-                    details={"object": f"types.{item.name}"},
+                    details={"object": uses.path},
                 )
+
+        graph: dict[str, set[str]] = {name: set() for name in self.tables}
+        for table, owners in self._table_owners.items():
+            for owner in owners:
+                required = owner.types | owner.relations
+                unavailable = required & self.views
+                if unavailable:
+                    label = owner.path.removeprefix("tables.").replace(".columns.", ".")
+                    raise DesignValidationError(
+                        f"Cannot generate SQL for {label}. It requires view {min(unavailable)} "
+                        "before tables and indexes can be created.",
+                        details={
+                            "object": owner.path,
+                            "code": "unsupported_dependency",
+                        },
+                    )
+                graph[table].update(required & self.tables)
+        self.table_order = (
+            _order(graph, "tables") if any(graph.values()) else dict.fromkeys(graph, 0)
+        )
+
         cache = (
             {v.definition: previous.reads[v.name] for v in previous.content.views}
             if previous
             else {}
         )
-        graph: dict[str, set[str]] = {}
+        graph = {}
         for view in self.content.views:
             try:
                 if view.definition not in cache:
@@ -171,107 +247,29 @@ class Dependencies:
                     },
                 ) from error
             reads = self.reads[view.name] = cache[view.definition]
-            for parts in reads.relations:
-                if not self._local(parts) or parts[-1] not in self.relations:
-                    self._prerequisite(view.id, "relation", parts)
-            types = self.type_uses[view.id] = self._resolve_types(view.id, reads.types)
-            graph[view.name] = self.views & (
-                types | {name for name, _ in reads.sources}
-            )
+            uses = self.record(view.id, f"views.{view.name}", reads)
+            graph[view.name] = self.views & (uses.types | uses.relations)
         self.view_order = _order(graph, "views")
+        for owner in self.objects.values():
+            index_refs = owner.relations & self.indexes
+            if index_refs:
+                raise DesignValidationError(
+                    f"Cannot generate SQL for {owner.path}. A dependency on index "
+                    f"{min(index_refs)} cannot be scheduled across index rebuilds.",
+                    details={"object": owner.path, "code": "unsupported_dependency"},
+                )
+            if owner.unsupported:
+                raise DesignValidationError(
+                    f"Cannot generate SQL for {owner.path}. Use a literal object name for "
+                    f"{owner.unsupported} so its dependency can be verified.",
+                    details={"object": owner.path, "code": "unsupported_dependency"},
+                )
 
     def sql(self, owner: str, statement: str) -> str:
-        notes = sorted(self.external.get(owner, ()))
-        header = "".join(f"-- External prerequisite: {note}\n" for note in notes)
-        return header + statement
-
-
-def check_drops(live: Dependencies, desired: Dependencies) -> None:
-    """A late replacement cannot release a dependency before an early drop."""
-    before, after = live.content, desired.content
-    kept_views = {v.id for v in after.views}
-    kept_types = {t.id for t in after.types}
-    kept_tables = {table.id for table in after.tables}
-    removed_tables = {
-        table.id: table.name for table in before.tables if table.id not in kept_tables
-    }
-    removed_relations = set(removed_tables.values()) | {
-        v.name for v in before.views if v.id not in kept_views
-    }
-    removed_types = {t.name for t in before.types if t.id not in kept_types}
-    missing_relations = removed_relations - desired.relations
-    missing_types = removed_types - desired.types
-
-    def check(path: str, blocked: set[str]) -> None:
-        if blocked:
-            name = min(blocked)
-            raise DesignValidationError(
-                f"Cannot drop {name}. {path} depends on it. Remove that dependency "
-                "in a separate migration first.",
-                details={"object": path, "code": "dependent_object"},
-            )
-
-    if not removed_relations and not removed_types and not (live.reads and kept_views):
-        return
-    kept_columns = {c.id for table in after.tables for c in table.columns}
-    if live.reads and kept_views:
-        dropped = {
-            table.name: {c.name for c in table.columns if c.id not in kept_columns}
-            for table in before.tables
-            if table.id in kept_tables
-        }
-        for view in before.views:
-            if view.id not in kept_views:
-                continue
-            reads = live.reads[view.name]
-            for name, alias in sorted(reads.sources):
-                for missing in sorted(dropped.get(name, ())):
-                    if reads.reads(alias, missing):
-                        check(f"views.{view.name}", {f"{name}.{missing}"})
-
-    if not removed_relations and not removed_types:
-        return
-    for fk in after.relationships:
-        for key in (fk.source_table_id, fk.target_table_id):
-            if key in removed_tables:
-                check(f"relationships.{fk.name}", {removed_tables[key]})
-    for trigger in after.triggers:
-        check(
-            f"triggers.{trigger.relation_name}.{trigger.name}",
-            {trigger.relation_name} & missing_relations,
+        uses = self.objects.get(owner)
+        if not uses or not uses.external:
+            return statement
+        header = "".join(
+            f"-- External prerequisite: {note}\n" for note in sorted(uses.external)
         )
-
-    kept_routines = {routine.id for routine in after.functions}
-    for facts in (live, desired):
-        relations = removed_relations if facts is live else missing_relations
-        types = (removed_types if facts is live else missing_types) | relations
-        for view in facts.content.views:
-            if view.id in kept_views:
-                sources = {name for name, _ in facts.reads[view.name].sources}
-                check(f"views.{view.name}", sources & relations)
-                check(f"views.{view.name}", facts.type_uses[view.id] & types)
-        for item in facts.content.types:
-            if item.id in kept_types:
-                check(f"types.{item.name}", facts.type_uses[item.id] & types)
-        for table in facts.content.tables:
-            for column in table.columns:
-                if column.id in kept_columns:
-                    check(
-                        f"tables.{table.name}.columns.{column.name}",
-                        facts.column_types(table, column) & types,
-                    )
-        for routine in facts.content.functions:
-            if routine.id in kept_routines:
-                path = f"functions.{routine.name}"
-                try:
-                    refs = TypeReferences()
-                    refs(parse_sql(routine.definition))
-                except (ParseError, RecursionError) as error:
-                    raise DesignValidationError(
-                        f"Cannot verify type dependencies for {path}.",
-                        details={"object": path},
-                    ) from error
-                check(
-                    path,
-                    {parts[-1] for parts in refs.types if facts._local(parts)} & types,
-                )
+        return header + statement

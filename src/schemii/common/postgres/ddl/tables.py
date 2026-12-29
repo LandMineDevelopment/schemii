@@ -154,10 +154,8 @@ def _plan_table_column_changes(
                     "column",
                     path,
                     "add",
-                    plan.desired_dependencies.sql(
-                        new.id,
-                        f"ALTER TABLE {qualified(plan.namespace, active_name)} ADD COLUMN {column_definition(new)};",
-                    ),
+                    f"ALTER TABLE {qualified(plan.namespace, active_name)} ADD COLUMN {column_definition(new)};",
+                    owner=new.id,
                     data_movement=bool(
                         new.default_expression is not None
                         or new.identity is not None
@@ -264,6 +262,7 @@ def _plan_table_column_changes(
                             + (f" USING {conversion.expression}" if conversion else "")
                             + ";"
                         ),
+                        owner=new.id,
                         destructive=bool(
                             conversion and conversion.review.strategy == "custom"
                         ),
@@ -312,6 +311,7 @@ def _plan_table_column_changes(
                     path,
                     "alter_default",
                     f"ALTER TABLE {qualified(plan.namespace, active_name)} ALTER COLUMN {quote_identifier(current_column_name)} {action};",
+                    owner=new.id if new.default_expression is not None else None,
                 )
             )
         if old.nullable != new.nullable:
@@ -380,6 +380,7 @@ def _plan_table_constraint_changes(
                         constraint_sql(
                             plan.namespace, after, new, plan.desired_columns
                         ),
+                        owner=new.id,
                     )
                 )
 
@@ -415,6 +416,7 @@ def _plan_table_index_changes(
                     f"tables.{after.name}.indexes.{new.name}",
                     "create",
                     create_index(plan.namespace, after, new, plan.desired_columns),
+                    owner=new.id,
                 )
             )
 
@@ -430,10 +432,9 @@ def plan_table_changes(plan: Draft) -> None:
                     "table",
                     f"tables.{after.name}",
                     "create",
-                    plan.desired_dependencies.sql(
-                        after.id,
-                        create_table(plan.namespace, after, plan.desired_columns),
-                    ),
+                    create_table(plan.namespace, after, plan.desired_columns),
+                    owner=after.id,
+                    order=plan.desired_dependencies.table_order[after.name],
                 )
             )
             for index in after.indexes:
@@ -446,6 +447,7 @@ def plan_table_changes(plan: Draft) -> None:
                         create_index(
                             plan.namespace, after, index, plan.desired_columns
                         ),
+                        owner=index.id,
                     )
                 )
             continue
@@ -457,6 +459,7 @@ def plan_table_changes(plan: Draft) -> None:
                     f"tables.{before.name}",
                     "drop",
                     f"DROP TABLE {qualified(plan.namespace, before.name)};",
+                    order=-plan.live_dependencies.table_order[before.name],
                     destructive=True,
                     data_movement=True,
                 )

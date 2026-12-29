@@ -278,6 +278,7 @@ def _append_column_order_rebuild(
                 f"tables.{after.name}.columns.{column.name}",
                 "restore_in_physical_order",
                 f"ALTER TABLE {qualified_table} ADD COLUMN {column_definition(column)};",
+                owner=column.id,
                 data_movement=contains_data,
                 order=ordinal,
             )
@@ -334,6 +335,7 @@ def _append_column_order_rebuild(
                 f"tables.{after.name}.constraints.{item.name}",
                 "restore_after_physical_reorder",
                 constraint_sql(namespace, after, item, desired_columns),
+                owner=item.id,
             )
         )
     for index in after.indexes:
@@ -344,6 +346,7 @@ def _append_column_order_rebuild(
                 f"tables.{after.name}.indexes.{index.name}",
                 "restore_after_physical_reorder",
                 create_index(namespace, after, index, desired_columns),
+                owner=index.id,
             )
         )
 
