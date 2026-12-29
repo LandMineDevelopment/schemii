@@ -24,10 +24,10 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 
+from ..dependencies import Dependencies, check_drops
 from ..designs.validation import validate_relation_names, validate_table_sources
 from ..gateway import quote_identifier
 from ..rendering import create_view, qualified, replace_routine, statement, table_maps
-from ..schema_source import physical_relations
 from ..statements import checked_script
 from .conversions import CompiledConversion
 from .draft import (
@@ -113,7 +113,10 @@ def _plan_type_changes(plan: Draft) -> None:
                     "type",
                     f"types.{after.name}",
                     "create",
-                    statement(after.definition),
+                    plan.desired_dependencies.sql(
+                        after.id, statement(after.definition)
+                    ),
+                    order=plan.desired_dependencies.type_order[after.name],
                 )
             )
         elif before is not None and after is None:
@@ -125,6 +128,7 @@ def _plan_type_changes(plan: Draft) -> None:
                     "drop",
                     f"DROP {'DOMAIN' if before.kind == 'domain' else 'TYPE'} {qualified(plan.namespace, before.name)};",
                     destructive=True,
+                    order=-plan.live_dependencies.type_order[before.name],
                 )
             )
         elif after is not None:
@@ -252,6 +256,7 @@ def _plan_view_changes(plan: Draft) -> None:
                     "drop",
                     f"DROP {kind} {qualified(plan.namespace, before.name)};",
                     destructive=True,
+                    order=-plan.live_dependencies.view_order[before.name],
                 )
             )
         if after is not None:
@@ -264,55 +269,38 @@ def _plan_view_changes(plan: Draft) -> None:
                     )
                 )
                 continue
-            try:
-                sources = physical_relations(after.definition, plan.namespace)
-            except ParseError:
-                plan.blocking.append(
-                    MigrationWarning(
-                        code="invalid_view_definition",
-                        message=f"PostgreSQL could not parse the query for {after.name}.",
-                        object_path=f"views.{after.name}",
-                    )
-                )
-                continue
-            if (plan.namespace, after.name) in sources:
-                plan.blocking.append(
-                    MigrationWarning(
-                        code="recursive_reference",
-                        message=(
-                            f"View {after.name} refers to itself. Choose a different "
-                            "source table or view before applying this migration."
-                        ),
-                        object_path=f"views.{after.name}",
-                    )
-                )
-                continue
             plan.pending.append(
                 PendingStep(
                     75,
                     after.kind,
                     f"views.{after.name}",
                     "replace" if before else "create",
-                    create_view(plan.namespace, after, replace=before is not None),
+                    plan.desired_dependencies.sql(
+                        after.id,
+                        create_view(plan.namespace, after, replace=before is not None),
+                    ),
+                    order=plan.desired_dependencies.view_order[after.name],
                 )
             )
 
 
 def _plan_trigger_changes(plan: Draft) -> None:
+    rebuilt = {plan.live_tables[key].name for key in plan.rebuilt_ids}
     live_triggers = by_id(plan.live.triggers)
     desired_triggers = by_id(plan.desired.triggers)
     for identifier in sorted(set(live_triggers) | set(desired_triggers)):
         before: DesignTrigger | None = live_triggers.get(identifier)
         after: DesignTrigger | None = desired_triggers.get(identifier)
-        if before == after:
+        rebuild = before is not None and before.relation_name in rebuilt
+        if before == after and not rebuild:
             continue
         if before is not None:
             plan.pending.append(
                 PendingStep(
-                    11,
+                    6 if rebuild else 11,
                     "trigger",
                     f"triggers.{before.relation_name}.{before.name}",
-                    "drop",
+                    "drop_for_physical_reorder" if rebuild else "drop",
                     f"DROP TRIGGER {quote_identifier(before.name)} ON {qualified(plan.namespace, before.relation_name)};",
                     destructive=after is None,
                 )
@@ -323,7 +311,7 @@ def _plan_trigger_changes(plan: Draft) -> None:
                     80,
                     "trigger",
                     f"triggers.{after.relation_name}.{after.name}",
-                    "create",
+                    "restore_after_physical_reorder" if rebuild else "create",
                     statement(after.definition),
                 )
             )
@@ -338,8 +326,8 @@ def _finalize_migration_plan(
     detachment; 11–35 for removing or renaming existing objects; 38–45 for
     creating types, tables, and columns; 46–52 for conversion checks and column
     alterations; 55–65 for routines, constraints, and indexes; and 70–80 for
-    recreating relationships, views, and triggers. Within a phase, stable paths
-    and operation names make output deterministic.
+    recreating relationships, views, and triggers. Within a phase, dependency
+    rank or physical column order precedes stable paths and operations.
     """
 
     unique_pending: dict[tuple[int, str], PendingStep] = {}
@@ -370,7 +358,7 @@ def _invalid_sql(error: DesignValidationError) -> MigrationWarning:
     return MigrationWarning(
         code="invalid_table_definition"
         if "table" in error.details
-        else "invalid_postgres_sql",
+        else error.details.get("code", "invalid_postgres_sql"),
         message=str(error),
         object_path=error.details.get("object"),
     )
@@ -390,9 +378,8 @@ def compile_migration_steps(
     """Compile a conservative exact delta from reviewed live to merged desired.
 
     The passes are grouped by object kind for review. Their phase numbers define
-    execution order; equal-phase ties retain the historical path/operation order
-    during finalization. Physical column rebuilds are collected first because
-    they share those same phase numbers with ordinary changes.
+    execution order. Select physical rebuilds first so ordinary FK and trigger
+    planning can detach and restore shared dependencies exactly once.
     """
 
     live_tables = by_id(live.tables)
@@ -401,12 +388,17 @@ def compile_migration_steps(
     blockers: list[MigrationWarning] = []
     try:
         validate_relation_names(desired)
+        live_dependencies = Dependencies(live, namespace)
+        desired_dependencies = Dependencies(desired, namespace)
+        live_dependencies.prepare_sql()
+        desired_dependencies.prepare_sql(live_dependencies)
         for table in desired.tables:
             before = live_tables.get(table.id)
             if table == before:
                 continue
             blockers.extend(named_not_null_changes(before, table))
-            validate_table_sources(table)
+            validate_table_sources(table, desired_dependencies)
+        check_drops(live_dependencies, desired_dependencies)
     except DesignValidationError as error:
         return [], [_invalid_sql(error)]
     if blockers:
@@ -428,13 +420,16 @@ def compile_migration_steps(
         desired_tables=desired_tables,
         desired_columns=desired_columns,
         type_changes=type_changes,
+        live_dependencies=live_dependencies,
+        desired_dependencies=desired_dependencies,
         column_views=dependent_views_by_column(
-            namespace, live, desired, safe_type_change_ids
+            live_dependencies, desired_dependencies, safe_type_change_ids
         )
         if safe_type_change_ids
         else {},
         safe_type_change_ids=safe_type_change_ids,
         conversions=conversions,
+        rebuilt_ids=set(),
         pending=[],
         blocking=[],
     )

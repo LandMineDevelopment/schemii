@@ -81,17 +81,72 @@ def is_cte_reference(ancestors, node: ast.RangeVar) -> bool:
     return False
 
 
-def physical_relations(definition: str, namespace: str) -> list[tuple[str, str]]:
-    """Resolve parsed identifiers without flattening query-local names."""
-    relations: dict[tuple[str, str], None] = {}
+class TypeReferences(Visitor):
+    def __init__(self) -> None:
+        self.types: set[tuple[str, ...]] = set()
 
-    class Relations(Visitor):
-        def visit_RangeVar(self, ancestors, node):
-            if not is_cte_reference(ancestors, node):
-                relations[node.schemaname or namespace, node.relname] = None
+    def visit_TypeName(self, ancestors, node):
+        if node.names:
+            self.types.add(tuple(part.sval for part in node.names))
 
-    Relations()(parse_sql(definition))
-    return list(relations)
+
+class ViewReads(TypeReferences):
+    """Find possible reads, including implicit join keys and whole rows."""
+
+    def __init__(self, namespace: str | None) -> None:
+        super().__init__()
+        self.relations: set[tuple[str, ...]] = set()
+        self.namespace = namespace
+        self.sources: set[tuple[str, str]] = set()
+        self.columns: dict[str, set[str]] = {}
+        self.whole: set[str] = set()
+
+    def visit_RangeVar(self, ancestors, node):
+        if is_cte_reference(ancestors, node):
+            return
+        parts = (node.catalogname, node.schemaname, node.relname)
+        self.relations.add(tuple(part for part in parts if part is not None))
+        if node.schemaname in (None, self.namespace):
+            alias = node.alias.aliasname if node.alias else node.relname
+            self.sources.add((node.relname, alias))
+            if node.alias and node.alias.colnames:
+                self.whole.add(alias)
+
+    def visit_ColumnRef(self, ancestors, node):
+        *prefix, field = node.fields
+        owner = prefix[-1].sval if prefix else ""
+        if isinstance(field, ast.A_Star):
+            self.whole.add(owner)
+        else:
+            self.columns.setdefault(owner, set()).add(field.sval)
+
+    def visit_JoinExpr(self, ancestors, node):
+        if node.isNatural or node.alias:
+            self.whole.add("")
+        for field in node.usingClause or ():
+            self.columns.setdefault("", set()).add(field.sval)
+
+    def reads(self, alias: str, column: str) -> bool:
+        # Unqualified reads may resolve to any matching source. A reference
+        # to the source alias itself can consume the whole composite row.
+        bare = self.columns.get("", set())
+        return (
+            "" in self.whole
+            or alias in self.whole
+            or alias in bare
+            or column in bare
+            or column in self.columns.get(alias, set())
+        )
+
+
+def physical_relations(definition: str, namespace: str | None) -> ViewReads:
+    """Collect physical sources, aliases, columns and casts in the same scope."""
+    statements = parse_sql(definition)
+    if len(statements) != 1 or not isinstance(statements[0].stmt, ast.SelectStmt):
+        raise SchemaSourceError("Expected one PostgreSQL SELECT query")
+    reads = ViewReads(namespace)
+    reads(statements)
+    return reads
 
 
 def _fragment(source: str, *, default: bool = False) -> None:
@@ -134,7 +189,7 @@ class _DefaultExpression(Visitor):
 
 def validate_column_source(
     declaration: str, default: str | None, identity: bool
-) -> None:
+) -> set[tuple[str, ...]]:
     """Require exactly the authored type and optional DEFAULT in column grammar."""
     _fragment(declaration)
     suffix = ""
@@ -175,6 +230,9 @@ def validate_column_source(
             or kind.typmods
         ):
             raise SchemaSourceError("Identity requires smallint, integer or bigint")
+    references = TypeReferences()
+    references(column)
+    return references.types
 
 
 class _ExpressionColumns(Visitor):

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
+from schemii.common.backends.design import DesignValidationError
 
 from ..ddl.expressions import uses_sequence
+from ..dependencies import Dependencies
 from ..gateway import quote_identifier
 from ..rendering import (
     create_index,
@@ -15,7 +16,6 @@ from ..rendering import (
     table_maps,
 )
 from ..statements import Statement, checked_script
-from .validation import design_types_in_dependency_order
 
 
 def _require_standalone_default(path: str, default: str | None) -> None:
@@ -38,9 +38,12 @@ def _require_standalone_default(path: str, default: str | None) -> None:
         )
 
 
-def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
+def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
+    content = dependencies.content
+    dependencies.prepare_sql()
     statements: list[Statement] = []
-    types = design_types_in_dependency_order(content)
+    types = sorted(content.types, key=lambda item: dependencies.type_order[item.name])
+    views = sorted(content.views, key=lambda item: dependencies.view_order[item.name])
     if include_drops:
         for trigger in reversed(content.triggers):
             statements.append(
@@ -51,7 +54,7 @@ def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
                     "drop",
                 )
             )
-        for view in reversed(content.views):
+        for view in reversed(views):
             kind = "MATERIALIZED VIEW" if view.kind == "materialized_view" else "VIEW"
             statements.append(
                 Statement(
@@ -95,7 +98,9 @@ def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
         _require_standalone_default(design_type.name, design_type.default_expression)
         statements.append(
             Statement(
-                "type", f"types.{design_type.name}", statement(design_type.definition)
+                "type",
+                f"types.{design_type.name}",
+                dependencies.sql(design_type.id, statement(design_type.definition)),
             )
         )
 
@@ -109,7 +114,9 @@ def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
             Statement(
                 "table",
                 f"tables.{table.name}",
-                create_table(None, table, columns, indent="    "),
+                dependencies.sql(
+                    table.id, create_table(None, table, columns, indent="    ")
+                ),
             )
         )
 
@@ -138,9 +145,13 @@ def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
                 routine.kind, f"functions.{routine.name}", statement(routine.definition)
             )
         )
-    for view in content.views:
+    for view in views:
         statements.append(
-            Statement(view.kind, f"views.{view.name}", create_view(None, view))
+            Statement(
+                view.kind,
+                f"views.{view.name}",
+                dependencies.sql(view.id, create_view(None, view)),
+            )
         )
     for trigger in content.triggers:
         statements.append(

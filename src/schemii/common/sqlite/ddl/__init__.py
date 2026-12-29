@@ -90,6 +90,7 @@ class Designs:
         format: str,
         *,
         include_drops: bool = False,
+        namespace: str | None = None,
         budget: ReadBudget | None = None,
     ) -> str:
         if include_drops or format not in {"sql", "json"}:
