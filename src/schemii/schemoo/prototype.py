@@ -8,7 +8,7 @@ from sqlglot import exp
 
 from .catalog import ModelCatalog
 from .join_types import validate_join_types
-from .joins import multiplying_relationships, resolve_edges
+from .joins import multiplying_relationships, refuse_repetition, resolve_edges, validate_summary_grain
 from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, validate_scalar
 from .models import Condition
 
@@ -303,14 +303,14 @@ class PreparedPreview:
         nodes = [node for key, node in self.model.nodes.items() if key not in self.model.derived]
         return PreparedPreview(self.catalog, {"nodes": nodes, **self._relationships})
 
-    def compile(self, request, *, outputs=None, output_labels=None, bounded=True, today=None,
+    def compile(self, request, *, summary=None, bounded=True, today=None,
                 participation_fields=None, scope_outer_nodes=None, parameters=None):
         validated = _validate_preview_request(
             self, request, today=today, participation_fields=participation_fields,
             scope_outer_nodes=scope_outer_nodes,
         )
         return _PreviewCompiler(
-            _plan_preview(validated), parameters=parameters, outputs=outputs, output_labels=output_labels, bounded=bounded,
+            _plan_preview(validated, summary=summary), parameters=parameters, bounded=bounded,
         ).compile()
 
 
@@ -333,12 +333,13 @@ class _ValidatedPreview:
 @dataclass
 class _PreviewPlan:
     validated: _ValidatedPreview
+    summary: dict | None
     parents: dict[str, tuple[str, str] | None]
     participating: set[str]
     active_scopes: list[str]
     parameter_values: dict
     source_filters: dict[str, list[dict]]
-    preserved_required_nodes: set[str]
+    scope_joins: set[str]
     existence: list[tuple[str, list[dict]]]
     outer: set[str]
     aliases: dict[str, str]
@@ -602,7 +603,7 @@ def _resolve_scope_participation(
     )
 
 
-def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
+def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
     """Plan relation participation, active scopes, and stable aliases."""
     model, root = validated.prepared.model, validated.root
     parents = validated.prepared.paths_from(root)
@@ -625,28 +626,41 @@ def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
     scope_participation = _resolve_scope_participation(
         validated, participating, active_scope_ids
     )
-    outer = _path_nodes(
-        model,
-        parents,
-        root,
-        {
-            *scope_participation.preserved_required_nodes,
-            *(field["table"] for field in validated.fields),
-            *(item["table"] for item in validated.row_filters),
-        },
-    )
+    selected = _path_nodes(model, parents, root, {
+        item["table"] for item in (*validated.fields, *validated.row_filters)
+    })
+    scope_joins = _path_nodes(model, parents, root, scope_participation.preserved_required_nodes) - selected
+    # A drill uses the original measures for participation, plus any detail
+    # columns explicitly selected above.
+    if scope_joins and (summary or any(
+        field.get("aggregate", "none") != "none"
+        or model.derived.get(field["table"], {}).get("kind") == "aggregate"
+        for field in validated.participation_fields
+    )):
+        # A LEFT branch used only to prefilter its own rows cannot qualify a
+        # fact. Keep shared aliases when a matching rule tests those same rows.
+        matching = _path_nodes(model, parents, root, {
+            item["table"] for mode, items in scope_participation.existence if mode == "required"
+            for item in items
+        })
+        for node in scope_joins - matching:
+            for item in scope_participation.source_filters[node]:
+                predicate(item, None, [], model.dialect)  # Validate without adding unused binds.
+        scope_joins &= matching
+    outer = selected | scope_joins
     aliases = {node: f"t{index}" for index, node in enumerate(node for node in parents if node in outer)}
     for node in outer:
         if node in model.derived and model.derived[node]["kind"] == "row":
             aliases[node] = aliases[model.derived[node]["source"]]
     return _PreviewPlan(
         validated=validated,
+        summary=summary,
         parents=parents,
         participating=participating,
         active_scopes=scope_participation.active_scopes,
         parameter_values=scope_participation.parameter_values,
         source_filters=scope_participation.source_filters,
-        preserved_required_nodes=scope_participation.preserved_required_nodes,
+        scope_joins=scope_joins,
         existence=scope_participation.existence,
         outer=outer,
         aliases=aliases,
@@ -656,13 +670,11 @@ def _plan_preview(validated: _ValidatedPreview) -> _PreviewPlan:
 class _PreviewCompiler:
     """Compile a planned query into SQL and its user-facing diagnostics."""
 
-    def __init__(self, plan: _PreviewPlan, *, parameters, outputs=None, output_labels=None, bounded=True):
+    def __init__(self, plan: _PreviewPlan, *, parameters, bounded=True):
         self.plan = plan
         self.parameters = [] if parameters is None else parameters
         self.validated = plan.validated
         self.model = self.validated.prepared.model
-        self.outputs = outputs
-        self.output_labels = output_labels
         self.bounded = bounded
         self.aggregate_relations = {}
         self.aggregate_plans = []
@@ -699,13 +711,8 @@ class _PreviewCompiler:
         needed = {field["column"] for field in self.validated.fields if field["table"] == node}
         outputs = [output for output in definition["outputs"] if output["id"] in needed]
         inner_fields = [{"table": owner, "column": name} for name in definition["groupBy"]]
-        labels = {index: name for index, name in enumerate(definition["groupBy"])}
-        operations = {}
         for output in outputs:
-            index = len(inner_fields)
             inner_fields.append({"table": output.get("nodeId", owner), "column": output["column"]})
-            operations[index] = output
-            labels[index] = output["id"]
         inner_request = {
             **request,
             "root": owner,
@@ -713,34 +720,9 @@ class _PreviewCompiler:
             "filters": [],
             "reportFilters": [],
         }
-        # A single summary may follow a chain (owner -> facts -> lookup), but
-        # two independent contributing branches would multiply its inputs.
         physical = self.validated.prepared.physical
-        routes = physical.paths_from(owner)
-        contributor_paths = []
-        for output in outputs:
-            contributor = output.get("nodeId", owner)
-            if contributor not in routes:
-                raise ValueError("A calculated output is disconnected from its owning source.")
-            route = set()
-            while contributor != owner:
-                route.add(contributor)
-                previous, edge_id = routes[contributor]
-                if definition.get("connection") and contributor not in physical.model.edges[edge_id].unique:
-                    raise ValueError("Summary lookups must not multiply source records. Summarize the many-side source separately before connecting its result.")
-                contributor = previous
-            contributor_paths.append(route)
-        if any(not (a <= b or b <= a) for a in contributor_paths for b in contributor_paths):
-            raise ValueError("Outputs from independent relationship branches need separate aggregate sources to avoid multiplying their values.")
-        longest = max(contributor_paths, key=len, default=set())
-        for output, contributor_path in zip(outputs, contributor_paths):
-            for extra in longest - contributor_path:
-                previous, edge_id = routes[extra]
-                edge = physical.model.edges[edge_id]
-                if extra not in edge.unique and output["operation"] not in {"min", "max", "count_distinct"} and not output.get("distinct"):
-                    raise ValueError("These outputs summarize different record grains. Use separate aggregate sources so related rows cannot multiply a count, total, or list.")
         inner = physical.compile(
-            inner_request, outputs=operations, output_labels=labels,
+            inner_request, summary={**definition, "outputs": outputs},
             bounded=False, today=self.validated.today, parameters=self.parameters,
         )
         self.aggregate_plans.append(inner.metadata)
@@ -765,7 +747,12 @@ class _PreviewCompiler:
         expressions: list[exp.Expression] = []
         grouping: list[exp.Expression] = []
         labels: set[str] = set()
-        aggregated = self.output_labels is not None
+        summary = self.plan.summary
+        aggregated = summary is not None
+        operations = {}
+        if summary:
+            validate_summary_grain(self.model, self.outer_graph, self.plan.parents, summary)
+            operations = dict(enumerate(summary["outputs"], start=len(summary["groupBy"])))
         warnings, repetition_diagnostics = [], []
         for field_index, field in enumerate(self.validated.fields):
             node, name = field["table"], field["column"]
@@ -793,16 +780,16 @@ class _PreviewCompiler:
                         clause = self.compile_output_predicates(output, self.plan.aliases)
                         if clause is not None:
                             expression = exp.Case(ifs=[exp.If(this=clause, true=expression)])
-            if self.outputs and field_index in self.outputs:
-                operation = self.outputs[field_index]
+            if field_index in operations:
+                operation = operations[field_index]
                 expression = calculated(operation, expression, None, self.model.dialect, self.parameters)
                 clause = self.compile_output_predicates(operation, self.plan.aliases)
                 if clause is not None:
                     expression = exp.Filter(this=expression, expression=exp.Where(this=clause))
                 aggregate = "derived"
-                aggregated = True
-            if self.output_labels is not None:
-                label = self.output_labels[field_index]
+                label = operation["id"]
+            elif summary:
+                label = name
             if aggregate == "none":
                 if expression not in grouping:
                     grouping.append(expression)
@@ -812,6 +799,9 @@ class _PreviewCompiler:
                     if aggregate in {"count", "sum", "avg"} else []
                 )
                 if relationships:
+                    for relationship in relationships:
+                        if relationship["toNode"] in self.plan.scope_joins:
+                            refuse_repetition(aggregate, label, relationship)
                     message = (
                         f"{aggregate.upper()} of {label} may be affected by repeated rows from joins. "
                         "The selected aggregation runs as configured. Consider a separate aggregate source "
@@ -828,7 +818,7 @@ class _PreviewCompiler:
                 aggregated = True
                 label = f"{aggregate}({label})"
                 expression = aggregate_field(expression, aggregate)
-            elif aggregate != "derived" or not self.outputs:
+            elif aggregate != "derived" or not summary:
                 raise ValueError("Unsupported aggregation.")
             if label in labels:
                 raise ValueError(f"Field selected twice: {label}.")

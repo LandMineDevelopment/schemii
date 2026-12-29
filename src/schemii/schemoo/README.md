@@ -76,8 +76,8 @@ The **Model** inspector authors scopes with named OR alternatives containing
 AND conditions, typed parameters, and defaults. **Explore** supplies values and
 report filters:
 
-- Required scopes force their paths into every query, even when their fields
-  are not selected. Conditional scopes activate only for participating sources,
+- Required scopes always participate, even when their fields are unselected.
+  Conditional scopes activate only for participating sources,
   including intermediate paths and report-filter dependencies.
 - Matching rows is independent: require matching returned records or prefilter
   sources while keeping unmatched parents. Existing required scopes require
@@ -135,8 +135,11 @@ This is an interaction prototype, not a published semantic engine:
 - These editable private model rules are modeling behavior, not an access-control
   system. PostgreSQL permissions remain authoritative. Value browsing queries
   the chosen physical source rather than enforcing unpublished draft scopes.
-- Direct `COUNT`, `SUM`, and `AVG` measures warn when joins may repeat their
-  source records, but the requested aggregate still runs and is not repaired.
+- Direct `COUNT`, `SUM`, and `AVG` measures warn when explicitly selected joins
+  may repeat their source records. An aggregate omits a `keep_unmatched` branch
+  that only prefilters its own unselected rows. If another scope needs that
+  alias and the join could multiply the measure, planning stops and identifies
+  the path. A summary selected alongside detail can still repeat once per detail.
   `MIN`, `MAX`, and `COUNT DISTINCT` are invariant to repeated input values.
   Grouped summaries reject multiplying lookups and incompatible grains using
   catalog-proven uniqueness, but these safeguards do not validate business
