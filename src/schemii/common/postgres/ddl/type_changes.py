@@ -103,7 +103,7 @@ def _builtin(kind: ast.TypeName | None, source: str) -> _ParsedType | None:
         and len(modifiers) <= 1
         and (not modifiers or 0 <= modifiers[0] <= 6)
     ):
-        return _ParsedType(name.removesuffix("tz"), name, tuple(modifiers) or (6,))
+        return _ParsedType(name.removesuffix("tz"), name, tuple(modifiers))
     return None
 
 
@@ -173,8 +173,12 @@ def classify_type_change(before: str, after: str) -> TypeChangeDecision:
                     "The target preserves both integral digits and fractional scale",
                 )
     elif old.family == new.family and old.family in {"timestamp", "time"}:
-        if old.variant == new.variant and new.modifiers[0] > old.modifiers[0]:
-            return TypeChangeDecision("safe", "The temporal precision only increases")
+        # The catalog distinguishes an omitted typmod from an explicit (6).
+        # Both retain six fractional digits when converting existing values.
+        if old.variant == new.variant and (new.modifiers or (6,)) >= (
+            old.modifiers or (6,)
+        ):
+            return TypeChangeDecision("safe", "The target preserves temporal precision")
 
     return TypeChangeDecision(
         "blocked",

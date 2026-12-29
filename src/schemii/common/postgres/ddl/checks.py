@@ -13,7 +13,10 @@ from .type_changes import literal_type
 
 
 def _normalize(
-    node: object, column_type: Callable[[object], str | None], depth: int = 0
+    node: object,
+    source: str,
+    column_type: Callable[[object], str | None],
+    depth: int = 0,
 ) -> None:
     # The parser already removes redundant parentheses. Walk its fresh tree
     # bottom-up, visiting every node once without copying its descendants.
@@ -21,11 +24,11 @@ def _normalize(
         raise ValueError("CHECK expression is too deeply nested to compare")
     if isinstance(node, tuple):
         for item in node:
-            _normalize(item, column_type, depth + 1)
+            _normalize(item, source, column_type, depth + 1)
     if not isinstance(node, ast.Node):
         return
     for field in node:
-        _normalize(getattr(node, field), column_type, depth + 1)
+        _normalize(getattr(node, field), source, column_type, depth + 1)
 
     if not isinstance(node, ast.A_Expr) or len(node.name or ()) != 1:
         return
@@ -41,11 +44,11 @@ def _normalize(
         ">=",
     }:
         if declared:
-            node.rexpr = typed_literal(right, declared)
+            node.rexpr = typed_literal(right, declared, source)
         elif other := column_type(right):
-            node.lexpr = typed_literal(left, other)
+            node.lexpr = typed_literal(left, other, source)
     elif declared and node.kind == A_Expr_Kind.AEXPR_IN:
-        node.rexpr = tuple(typed_literal(item, declared) for item in right)
+        node.rexpr = tuple(typed_literal(item, declared, source) for item in right)
     elif (
         declared
         and node.kind == A_Expr_Kind.AEXPR_OP_ANY
@@ -53,7 +56,7 @@ def _normalize(
         and isinstance(right, ast.A_ArrayExpr)
         and right.elements
     ):
-        values = tuple(typed_literal(item, declared) for item in right.elements)
+        values = tuple(typed_literal(item, declared, source) for item in right.elements)
         if all(matching_literal(item, declared) for item in values):
             node.kind = A_Expr_Kind.AEXPR_IN
             node.rexpr = values
@@ -84,8 +87,8 @@ def equivalent_check_expressions(
 
     try:
         a, b = parse_expression(left), parse_expression(right)
-        _normalize(a, column_type)
-        _normalize(b, column_type)
+        _normalize(a, left, column_type)
+        _normalize(b, right, column_type)
         return a == b
     except (ValueError, RecursionError):
         return False
