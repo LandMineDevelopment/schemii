@@ -31,7 +31,7 @@ export function measurePicker(tile, model, catalog, selected, render) {
     const required = model.definition.scopes.filter(scope => selected.requiredScopeIds?.includes(scope.id));
     if (required.length) note(`Required filters · ${required.map(scope => scope.label || scope.id).join(', ')}`);
     if (required.some(scope => scope.requirement === 'optional')) {
-      note('This tile uses required filters even when they are off for the dashboard. Use Choose filters to offer their inputs to viewers.');
+      note('This tile applies its required filters even when they are off elsewhere. Offer them in the dashboard filters so viewers can enter values.');
     }
   }
   return section;
