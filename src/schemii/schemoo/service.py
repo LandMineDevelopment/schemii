@@ -181,7 +181,13 @@ def with_source_contract(catalog, definition, previous=None):
     if definition.root and not any(n.id == definition.root and not n.derivation for n in definition.nodes):
         raise ApiProblem(422, "invalid_model_source", "Choose an available physical starting object.")
     try:
-        contract = model_contract(catalog.document, document(definition), document(previous) if previous else {})
+        # Defaults complete draft rules, but omitted evidence cannot approve
+        # a dropped key or a column that became nullable.
+        rules = definition.model_dump(mode="json", by_alias=True, exclude_none=True, exclude={"sourceContract"})
+        if definition.sourceContract:
+            rules["sourceContract"] = definition.sourceContract.model_dump(
+                mode="json", by_alias=True, exclude_unset=True, exclude_none=True)
+        contract = model_contract(catalog.document, rules, document(previous) if previous else {})
     except ValidationError as error:
         raise ApiProblem(422, "model_source_limit",
                          "The selection and its required keys and lookups exceed the model limits. "

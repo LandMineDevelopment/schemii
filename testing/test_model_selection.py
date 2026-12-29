@@ -189,6 +189,24 @@ class SelectionTest(TestCase):
         repaired["scopes"][1] = scope("parent", domain=dict(table="people", column="id"))
         self.assertEqual(columns(self.save(model, repaired))["people"], ["id"])
 
+    def test_partial_evidence_cannot_acknowledge_defaults_on_source_changes(self):
+        orders = self.live["tables"][0]
+        orders["uniqueKeys"] = [["amount"]]
+        model = self.create()
+        orders.update(primaryKey=[], uniqueKeys=[])
+        next(c for c in orders["columns"] if c["name"] == "amount")["nullable"] = True
+        proposal = dict(name="orders", columns=[dict(name="amount", dataType="integer")])
+        update = dict(self.rules, sourceContract=dict(tables=[proposal]))
+        with self.assertRaisesRegex(ApiProblem, "primary key"):
+            self.save(model, update)
+        proposal["primaryKey"] = []
+        partial = self.save(model, update)
+        issues = source_issues(self.live, document(partial.definition))
+        self.assertEqual({i["kind"] for i in issues}, {"changed_unique_key", "changed_column"})
+        proposal["uniqueKeys"] = []
+        proposal["columns"][0]["nullable"] = True
+        self.assertFalse(source_issues(self.live, document(self.save(partial, update).definition)))
+
     def test_unreviewed_key_changes_cannot_replace_hidden_dependencies(self):
         self.live["relationships"] = [self.fk]
         self.rules["nodes"].append(node("buyer", "people"))
