@@ -8,6 +8,7 @@ from datetime import datetime
 
 from schemii.common.backends import BackendUnavailableError
 from schemii.common.backends.ddl import AdoptionSession
+from schemii.common.backends.design import SchemiiDesignContent, design_fingerprint
 from schemii.common.backends.errors import GatewayError, MigrationStaleError
 from schemii.common.backends.schema import SchemaModel
 from schemii.common.connections.operations import (
@@ -19,8 +20,13 @@ from schemii.common.connections.operations import (
 from schemii.common.connections.service import LockedConnection, ProductConnectionAccess
 from schemii.common.connections.store import WriteCheck
 from schemii.schemii.ai.source_decision import ApprovedSource
-from schemii.schemii.designs.store import DesignConflictError
-from schemii.schemii.workspaces.store import WorkspaceNotFoundError, WorkspaceRepository
+from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignReplace
+from schemii.schemii.designs.postgres_store import PostgresDesignRepository
+from schemii.schemii.designs.store import DesignConflictError, DesignRepository, InMemoryDesignRepository
+from schemii.schemii.workspaces.postgres_store import PostgresWorkspaceRepository
+from schemii.schemii.workspaces.store import (
+    InMemoryWorkspaceRepository, WorkspaceNotFoundError, WorkspaceRepository, WorkspaceTarget,
+)
 
 from .adoption import check_grant, require_adoption
 from .errors import MigrationServiceError, migration_repository_conflict, migration_storage_error
@@ -39,14 +45,20 @@ from .models import (
 )
 from .planner import reconcile_designs
 from .repository import (
+    InMemoryMigrationRepository,
     MigrationConflictError,
     MigrationNotFoundError,
     MigrationRepository,
     MigrationStorageUnavailableError,
     PlanRecord,
+    PostgresMigrationRepository,
+    TargetCheck,
+    _memory_checkpoint,
+    lock_migration_target,
     writer_authorization,
 )
 from .review import require_review, reviewed_plan
+from .transfer_models import TransferInputs
 
 
 def _choices(plan: MigrationPlan, request: MigrationDriftResolutionRequest) -> dict[str, str]:
@@ -274,3 +286,87 @@ def reconcile_review(
         raise migration_repository_conflict(error) from error
     except MigrationStorageUnavailableError as error:
         raise migration_storage_error(error) from error
+
+
+def publish_transfer(
+    repository: MigrationRepository, workspaces: WorkspaceRepository, designs: DesignRepository,
+    inputs: TransferInputs, content: SchemiiDesignContent, authorize: TargetCheck,
+) -> SchemiiDesign:
+    """Write one history entry on the current baseline. Inspect live after all metadata waits."""
+    baseline = inputs.baseline
+    owner = baseline.owner_id
+    key = owner, inputs.target.id
+    pair = ((inputs.source, inputs.original), (inputs.target, inputs.current))
+    edit = SchemiiDesignReplace(expected_design_revision=inputs.current.revision, content=content)
+
+    def stale() -> MigrationServiceError:
+        return MigrationServiceError(
+            409, "design_transfer_changed", "The source or destination changed. Review the copy again.",
+        )
+
+    def verify(saved: SchemiiDesign, locked: LockedConnection | None) -> SchemiiDesign:
+        if saved.revision != inputs.current.revision + 1 or saved.fingerprint != design_fingerprint(content):
+            raise stale()
+        authorize(locked)
+        return saved
+
+    if (
+        isinstance(repository, InMemoryMigrationRepository)
+        and isinstance(workspaces, InMemoryWorkspaceRepository)
+        and isinstance(designs, InMemoryDesignRepository)
+    ):
+        with workspaces.execution_claim_guard(*key), designs._lock, repository._lock:
+            if (
+                repository.blocks_workspace_lifecycle(*key)
+                or repository.current_baseline(*key) != baseline
+                or any(workspaces.get(owner, w.id) != w or designs.get(owner, w.id) != d for w, d in pair)
+            ):
+                raise stale()
+            with _memory_checkpoint(designs, key, repository._baselines[key]):
+                return verify(designs.replace(*key, edit), None)
+
+    if not (
+        isinstance(repository, PostgresMigrationRepository)
+        and isinstance(workspaces, PostgresWorkspaceRepository)
+        and isinstance(designs, PostgresDesignRepository)
+    ):
+        raise MigrationStorageUnavailableError()
+
+    with repository._transaction() as connection, connection.cursor() as cursor:
+        locked = lock_migration_target(cursor, baseline.connection_owner_id or owner, baseline.connection_id)
+        # Take the same profile -> workspace -> design -> head order as adoption.
+        # Lock both parents before checking even the absence of a source target.
+        ids = [inputs.source.id, inputs.target.id]
+        cursor.execute(
+            "SELECT id FROM schemii.workspaces WHERE owner_id=%s AND id=ANY(%s) ORDER BY id FOR UPDATE",
+            (owner, ids),
+        )
+        if len(cursor.fetchall()) != 2:
+            raise stale()
+        cursor.execute(
+            "SELECT workspace_id FROM schemii.workspace_targets WHERE owner_id=%s AND workspace_id=ANY(%s) FOR UPDATE",
+            (owner, ids),
+        )
+        if [row["workspace_id"] for row in cursor.fetchall()] != [inputs.target.id]:
+            raise stale()
+        for workspace, design in pair:
+            row = workspaces._select_workspace(cursor, owner, workspace.id)
+            if (
+                not row or workspaces._workspace_target(row) != WorkspaceTarget.from_workspace(workspace)
+                or row.get("portable_warnings", []) != getattr(workspace, "portable_warnings", [])
+                or workspaces._workspace_import_summary(cursor, owner, workspace.id) != workspace.import_summary
+            ):
+                raise stale()
+            current = designs._locked_design_row(cursor, owner, workspace.id)
+            if not current or designs._design(workspace.id, current) != design:
+                raise stale()
+        cursor.execute(
+            """SELECT b.* FROM schemii.workspace_schema_baseline_heads h
+               JOIN schemii.workspace_schema_baselines b ON b.id=h.baseline_id
+                 AND b.revision=h.baseline_revision AND b.owner_id=h.owner_id AND b.workspace_id=h.workspace_id
+               WHERE h.owner_id=%s AND h.workspace_id=%s FOR UPDATE OF h, b""", key,
+        )
+        head = cursor.fetchone()
+        if not head or repository._baseline(head) != baseline or repository._workspace_lifecycle_blocked(cursor, *key):
+            raise stale()
+        return verify(designs.replace_on_cursor(cursor, *key, edit), locked)
