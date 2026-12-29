@@ -27,6 +27,7 @@ import {
   createWorkspaceState, createWorkspaceStateCommitter, selectedCatalogTable, selectedCatalogView,
 } from "./workspace-state.js";
 import { createMigrationReviewController } from "./migration-review.js";
+import { bindDesignTransfer } from "./design-transfer.js";
 import { adaptWorkspaceActions, bindWorkspaceIdentity, bindToolScrolling } from "./workspace-toolbar.js";
 import { createDesignEditorControllers } from "./design-editors.js";
 import { bindWorkspaceCamera } from "./canvas-controls.js";
@@ -314,10 +315,17 @@ const designControls = bindDesignControls({
   inspectorPane, canvas, camera, isDesignWorkspace, selectedDesignTable, openDialog,
   updateHeader, showToast, fileDialogOpen: () => snapshots.isOpen || working.isOpen,
 });
+const designTransfer = bindDesignTransfer({
+  api, state, signal, openDialog, showToast, openWorkspace, migrationReview,
+  remember: picker.remember, loadConnections: connections.loadConnections,
+  navigationIssue: () => session.navigationIssue()
+    || ((designEditors.hasDraft || authoring.active) && "Finish editing the design before copying it.")
+    || (workspaceLayout.hasDraft() && "Save or resolve the current layout before copying the design."),
+});
 const display = bindWorkspaceDisplay({
   api, elements, signal, state, commitWorkspaceState, canvas, camera, inspectorPane, inspectorData, tableEditor,
   tableBrowser, views, browsers, relationPreview, identity, workspaceLayout, layoutControls, migrationReview,
-  authoring, designEditors, designControls, renderSqlTarget: sqlConsole.renderSqlTarget,
+  authoring, designEditors, designControls, designTransfer, renderSqlTarget: sqlConsole.renderSqlTarget,
   openConnections: connections.openConnections, openWorkspaces: picker.openWorkspaces,
   showToast, errorToast, syncWorkspaceNavigation, setLayer, refreshCatalog,
   bootstrap: () => session.bootstrap(), isMutating: () => session.isMutating(),

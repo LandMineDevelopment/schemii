@@ -27,7 +27,7 @@ export function stateCard(mark, title, copy, actionLabel, onAction, loading = fa
 export function bindWorkspaceDisplay({
   api, elements, signal, state, commitWorkspaceState, canvas, camera, inspectorPane, inspectorData, tableEditor,
   tableBrowser, views, browsers, relationPreview, identity, workspaceLayout, layoutControls, migrationReview,
-  authoring, designEditors, designControls, renderSqlTarget, openConnections, openWorkspaces,
+  authoring, designEditors, designControls, designTransfer, renderSqlTarget, openConnections, openWorkspaces,
   showToast, errorToast, syncWorkspaceNavigation, setLayer, refreshCatalog, bootstrap, isMutating,
 }) {
   let frame = null;
@@ -74,6 +74,7 @@ export function bindWorkspaceDisplay({
 
   function updateHeader() {
     camera.updateFit();
+    designTransfer.update();
     const designWorkspace = Boolean(state.activeWorkspace);
     identity.update({ ...state, ...workspaceLayout.status });
     layoutControls.update();

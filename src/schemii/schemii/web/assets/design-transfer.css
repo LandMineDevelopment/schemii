@@ -1,0 +1,48 @@
+.tool-rail #design-transfer-button:enabled {
+  border-color: var(--control-line);
+  color: var(--text);
+  background: var(--panel-2);
+}
+.tool-rail #design-transfer-button:enabled:hover {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+.design-transfer { width: min(780px, calc(100vw - 14px)); }
+.design-transfer h2:focus { outline: none; box-shadow: none; }
+.design-transfer .ui-dialog__head p { max-width: none; }
+.design-transfer .migration-review-body { line-height: 1.5; }
+.design-transfer .migration-review-body > p { margin-bottom: 0; color: var(--muted); }
+.design-transfer .migration-overview h3,
+.design-transfer .migration-confirmation small { white-space: pre-wrap; }
+.design-transfer .migration-overview dd { font-size: var(--ui-type-helper); }
+.design-transfer .migration-overview dt,
+.design-transfer .migration-external-change code,
+.design-transfer .migration-message code { font-size: var(--ui-type-helper); color: var(--muted); }
+.design-transfer .migration-status { line-height: 1.5; color: var(--warning); }
+.design-transfer .migration-confirmation { border-color: var(--accent-line); background: var(--accent-bg); }
+.design-transfer .migration-confirmation strong { color: var(--text); }
+.design-transfer .migration-confirmation input { accent-color: var(--accent); }
+.design-transfer .ui-button.primary:disabled {
+  border-color: var(--control-line);
+  opacity: 1;
+  background: var(--panel-3);
+  color: var(--muted);
+}
+.transfer-fields { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; }
+.transfer-fields label { margin: 0; }
+.transfer-fields select {
+  width: 100%;
+  min-height: var(--control-size);
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--canvas);
+  color: var(--text);
+  font-size: var(--ui-type-control);
+}
+.transfer-fields select:disabled { color: var(--muted); border-color: var(--line); }
+@media (max-width: 680px) {
+  .transfer-fields { grid-template-columns: minmax(0, 1fr); }
+  .design-transfer .ui-dialog__actions { padding-inline: 8px; gap: 6px; }
+  .design-transfer .ui-button.compact { padding-inline: 8px; }
+}
