@@ -11,7 +11,7 @@ import { conditionSummary } from "./derived-conditions.js";
 import { createIconButton } from "#common/ui.js";
 import { filtersAffectingNode } from "./model-filter-links.js";
 import { exposedFields, setFieldExposure, inheritAliasExposure } from "./model-state.js";
-import { acceptSourceIssue, ensureSourceConnections } from "./source-reconciliation.js";
+import { acceptSourceIssue, ensureSourceConnections, reconcileSourceCatalog } from "./source-reconciliation.js";
 
 const $ = id => document.getElementById(id);
 
@@ -157,7 +157,13 @@ export function createModelInspector({ draft, catalog, canvas, outline, validati
       if (!catalog.tables.some(t => t.name === node.table)) {
         host.append(element("p", { className:"warning", text:"This source table is unavailable. Choose its intended replacement; columns and relationships will be validated, not guessed." }),
           modelSelect("Replacement source table", [["", "Choose replacement source"], ...catalog.tables.map(t => [t.name,t.name])], "", value => {
-            if (!value) return; node.table=value; ensureAliasConnections(draft,catalog); refreshForms(); changed();
+            if (!value) return;
+            node.table = value;
+            const notice = reconcileSourceCatalog(draft, catalog, node.id);
+            ensureAliasConnections(draft, catalog, node.id);
+            refreshForms();
+            changed();
+            showError(notice);
           }));
       }
       const label = element("input", { attrs: { "aria-label": "Object label", maxlength: 100 } }); label.value = node.label;
@@ -247,7 +253,7 @@ export function createModelInspector({ draft, catalog, canvas, outline, validati
   function addAlias(table, label, source = draft.nodes.find(n => n.table === table)) {
     const copy = { id: `alias_${crypto.randomUUID().replaceAll("-","").slice(0,12)}`, table, label };
     canvas?.placeNode(copy, source);
-    draft.nodes.push(copy); inheritAliasExposure(draft, source?.id, copy.id); ensureAliasConnections(draft,catalog); selected={node:copy.id}; refreshForms(); changed();
+    draft.nodes.push(copy); inheritAliasExposure(draft, source?.id, copy.id); ensureAliasConnections(draft,catalog,copy.id); selected={node:copy.id}; refreshForms(); changed();
     $("table-pane").scrollTop=0;
   }
   function addTable(table) {
@@ -262,7 +268,7 @@ export function createModelInspector({ draft, catalog, canvas, outline, validati
     draft.nodes.push(node);
     const canonical = new Map(draft.nodes.filter(candidate => !candidate.derivation && candidate.id === candidate.table)
       .map(candidate => [candidate.table, candidate.id]));
-    ensureSourceConnections(draft, catalog, canonical);
+    ensureSourceConnections(draft, catalog, canonical, node.id);
     selected = { node: node.id }; validation.clear(); refreshForms(); changed();
     $("table-pane").scrollTop = 0;
   }

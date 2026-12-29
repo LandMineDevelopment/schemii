@@ -25,7 +25,7 @@ function stableHash(value) {
   return (hash >>> 0).toString(36);
 }
 
-export function ensureAliasConnections(draft, catalog) {
+export function ensureAliasConnections(draft, catalog, addedId) {
   const nodes = draft.nodes || [];
   const canonical = new Map(nodes.filter(node => !node.derivation && !isAlias(node)).map(node => [node.table, node.id]));
   const edges = draft.edges ||= [];
@@ -41,7 +41,7 @@ export function ensureAliasConnections(draft, catalog) {
       // cross-role connection. The author can redirect its endpoints explicitly.
       const source = outgoing ? alias.id : canonical.get(relationship.sourceTable);
       const target = incoming ? alias.id : canonical.get(relationship.targetTable);
-      if (!source || !target) continue;
+      if (!source || !target || (addedId && addedId !== source && addedId !== target)) continue;
       const tuple = edgeKey(relationship.id, source, target);
       if (tuples.has(tuple)) continue;
       const stem = `alias_fk_${alias.id.slice(0, 70)}_${String(relationship.id).slice(0, 70)}_${stableHash(tuple)}`;

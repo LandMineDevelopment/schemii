@@ -1,39 +1,59 @@
 import { splitDraft } from "./model-state.js";
-import { columnPairs, needsRole, relationshipContract } from "./relationships.js";
+import { columnPairs, needsRole } from "./relationships.js";
 
-export function modelFromCatalog(name, connectionId, namespace, catalog) {
+// The picker and the import/reset action enforce the same bounds before
+// allocating nodes, layout or an exposure list. The server derives key evidence.
+export function inspectSelection(catalog, selection) {
+  const tables = [];
+  let fields = 0;
+  for (const table of catalog.tables) {
+    const selected = selection?.get(table.name);
+    if (selection && !selected) continue;
+    const columns = selected ? table.columns.filter(c => selected.has(c.name)) : table.columns;
+    if (selected && (!columns.length || columns.length !== selected.size)) {
+      throw new Error("A selected field is unavailable. Inspect the source again.");
+    }
+    if (!columns.length) continue;
+    fields += columns.length;
+    tables.push({ ...table, columns });
+  }
+  if (selection && selection.size !== tables.length) throw new Error("A selected table is unavailable. Inspect the source again.");
+  const chosen = new Set(tables.map(t => t.name));
+  const relationships = catalog.relationships.filter(r => chosen.has(r.sourceTable) && chosen.has(r.targetTable));
+  const problem = !tables.length ? "Choose a table or at least one field."
+    : tables.length > 100 ? "Choose at most 100 tables or views."
+    : fields > 1000 ? "Choose at most 1,000 fields. Open a table to narrow its fields."
+    : relationships.length > 200 ? "Choose fewer tables to stay within 200 connections." : "";
+  return { tables, relationships, fields, problem };
+}
+
+export function modelFromCatalog(name, connectionId, namespace, catalog, selection) {
   if (connectionId !== catalog.connectionId || namespace !== catalog.namespace || !catalog.sourceToken || !catalog.fingerprint) {
     throw new Error("The source changed. Choose the connection and schema again.");
   }
   return { name, connectionId, namespace,
     catalogFingerprint: catalog.fingerprint, sourceToken: catalog.sourceToken,
-    ...splitDraft(importedDraft(catalog)) };
+    ...splitDraft(importedDraft(catalog, selection)) };
 }
 
 // Prototype examples describe model metadata only; every edge still references a live FK.
-export function importedDraft(catalog) {
+export function importedDraft(catalog, selection) {
+  const { tables, relationships, problem } = inspectSelection(catalog, selection);
+  if (problem) throw new Error(problem);
   const positions = new Map((catalog.positions || []).map(position => [position.name, position]));
-  const nodes = catalog.tables.map(t => {
+  const nodes = tables.map(t => {
     const position = positions.get(t.name);
-    return { id: t.name, table: t.name, label: t.name,
+    return { id: t.name, table: t.name, label: Array.from(t.name).slice(0, 100).join(""),
       ...(Number.isFinite(position?.x) && Number.isFinite(position?.y) ? { x: position.x, y: position.y } : {}) };
   });
   const root = nodes[0].id;
-  const columns = catalog.tables.find(t => t.name === root).columns;
-  const edges = catalog.relationships.map(r => ({ id: r.id, relationshipId: r.id, source: r.sourceTable, target: r.targetTable }));
+  const columns = tables[0].columns;
+  const edges = relationships.map(r => ({ id: r.id, relationshipId: r.id, source: r.sourceTable, target: r.targetTable }));
   for (const edge of edges) edge.enabled = !needsRole(edge, edges);
   return { root, nodes, edges,
-    sourceContract: catalogContract(catalog),
-    exposedFields: catalog.tables.flatMap(table => table.columns.map(column => ({ table: table.name, column: column.name, aggregate: "none" }))),
+    exposedFields: tables.flatMap(table => table.columns.map(column => ({ table: table.name, column: column.name, aggregate: "none" }))),
     fields: columns.length ? [{ table: root, column: (columns.find(c => c.name === "name") || columns[0]).name, aggregate: "none" }] : [],
     scopes: [], selections: {}, reportFilters: [], limit: 100 };
-}
-
-export function catalogContract(catalog) {
-  return {
-    tables:(catalog.tables || []).map(table=>({name:table.name,primaryKey:[...(table.primaryKey || [])],columns:(table.columns || []).map(column=>({name:column.name,dataType:column.dataType || "",nullable:column.nullable ?? true}))})),
-    relationships: (catalog.relationships || []).map(relation => relationshipContract(relation, catalog.namespace)),
-  };
 }
 
 export function staffingDraft(catalog) {

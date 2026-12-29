@@ -243,6 +243,24 @@ h3 { margin: 8px 0; font-size: 13px; }
 .model-list-row .ui-icon-button { --icon-size: 44px; }
 .model-list-row .model-option { min-width: 0; overflow-wrap: anywhere; }
 .model-create-form { display: grid; gap: 12px; margin-top: 20px; }
+.source-selection { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.source-selection p { margin: 0; }
+.source-heading, .source-choice, .source-choice label { display: flex; align-items: center; gap: 10px; }
+.source-heading h3, .source-choice label { flex: 1; min-width: 0; }
+.source-heading h3 { text-align: center; }
+.source-selection input[type=search] { min-height: 42px; font-size: 16px; }
+.source-choices { max-height: 40dvh; min-height: 96px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
+.source-choices > .hint { padding: 14px; }
+.source-choice { padding: 3px 10px; }
+.source-choice + .source-choice { border-top: 1px solid var(--line); }
+.source-choice:focus-within, .source-choice:hover { background: var(--panel-2); }
+.source-choice:has(:checked, :indeterminate) { background: var(--model-bg); }
+.source-choice label { min-height: 42px; cursor: pointer; }
+.source-choice small { max-width: 45%; text-align: right; }
+.source-choice button { padding-inline: 8px; font-size: 12px; min-height: 38px; }
+.source-choice svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.5; }
+.source-choices > button { width: 100%; }
+.source-choices button:focus-visible { outline-offset: -2px; }
 .model-deletion { overflow: hidden; }
 .model-deletion[open] { display: flex; flex-direction: column; }
 .model-deletion .ui-confirmation__body { overflow-y: auto; min-height: 0; }

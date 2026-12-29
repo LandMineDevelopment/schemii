@@ -30,7 +30,7 @@ function showError(message = "") { $("error").textContent = message; $("error").
 
 resetEditor();
 const validation = createPreviewValidation(result => {
-  graph.showValidation(result, session.additions);
+  graph.showValidation(result);
   query.enable(context().ready);
 });
 const query = createQueryPreview({
@@ -150,6 +150,8 @@ async function loadModel(id) {
 
 async function loadConfirmedModel(id, options = {}) {
   const pending = session.open(id, options);
+  $("graph-status").classList.remove("has-cycles");
+  $("graph-status").textContent = "Opening model…";
   refreshModelLibraryActions();
   validation.cancel();
   showError();
@@ -161,8 +163,13 @@ async function loadConfirmedModel(id, options = {}) {
     if (signal.aborted) return false;
     refreshModelLibraryActions();
     setEditorAvailable(Boolean(session.model));
-    if (session.model) changed({ immediate: true });
-    else $("graph-status").textContent = "Open models to choose another model.";
+    if (session.model) {
+      $("graph-status").textContent = "Checking relationships…";
+      changed({ immediate: true });
+    } else if (options.signal?.aborted) resetEditor();
+    else $("graph-status").textContent = error.status === 403
+      ? "Model access denied. Use Open models to choose another source."
+      : "Model unavailable. Use Open models to try again.";
     if (options.signal?.aborted) return false;
     throw error;
   }
@@ -184,7 +191,8 @@ async function loadConfirmedModel(id, options = {}) {
   setEditorAvailable(true);
   void previewLibrary.load(model.id);
   void assistant.modelChanged();
-  if (model.catalogFingerprint !== catalog.fingerprint && !session.additions) showError("The source schema changed. Your model is preserved. Review the labeled source changes before saving. Reload never replaces your model with a fresh import.");
+  if (session.sourceNotice) showError(session.sourceNotice);
+  else if (model.definition.sourceContract?.scope !== "model" && model.catalogFingerprint !== catalog.fingerprint) showError("The source schema changed. Your model is preserved. Review the labeled source changes before saving. Reload never replaces your model with a fresh import.");
   return true;
 }
 
@@ -229,7 +237,7 @@ function openLibrary() {
   return openModelLibrary(loadConfirmedModel, {
     confirmOpen: confirmModelOpen,
     onAssistant: () => assistant.open(),
-    canDelete: () => !busy && !saving && !session.opening && !previewLibrary.isPending(),
+    canWrite: () => !busy && !saving && !session.opening && !previewLibrary.isPending(),
     onDeleted: deleted => { if (deleted.id === session.model?.id) clearDeletedModel(); },
   });
 }

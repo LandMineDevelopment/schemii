@@ -12,12 +12,12 @@ from schemii.common.connections.service import LockedConnection, ProductConnecti
 from pydantic import ValidationError
 from sqlglot import exp
 from .query import GeneratedQuery, QueryPlan, bind, contains
-from .catalog import catalog_contract, source_issues
+from .catalog import source_issues
+from .source_contract import model_contract
 from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
 from .store import ModelConflictError
 from .prototype import PreparedPreview, validate_connections, validate_definition
-from .domain import domain_table
-from .relationships import lookup_parent, signature
+from .domain import domain_table, parameter_domains
 
 
 def document(value):
@@ -176,16 +176,31 @@ def model_catalog(services, owner, model, *, fresh=False, expected=None):
     return catalog
 
 
-def with_source_contract(catalog, definition):
-    """Validate only the new schema projection. Authored records are already typed."""
+def with_source_contract(catalog, definition, previous=None):
+    """Save the dependencies of the draft, including hidden inputs, without running it."""
+    if definition.root and not any(n.id == definition.root and not n.derivation for n in definition.nodes):
+        raise ApiProblem(422, "invalid_model_source", "Choose an available physical starting object.")
     try:
-        contract = SourceContract.model_validate(catalog_contract(catalog.document))
+        # Defaults complete draft rules, but omitted evidence cannot approve
+        # a dropped key or a column that became nullable.
+        rules = definition.model_dump(mode="json", by_alias=True, exclude_none=True, exclude={"sourceContract"})
+        if definition.sourceContract:
+            rules["sourceContract"] = definition.sourceContract.model_dump(
+                mode="json", by_alias=True, exclude_unset=True, exclude_none=True)
+        contract = model_contract(catalog.document, rules, document(previous) if previous else {})
     except ValidationError as error:
-        raise ApiProblem(422, "invalid_model_definition", "The source schema exceeds the model's bounds.") from error
+        raise ApiProblem(422, "model_source_limit",
+                         "The selection and its required keys and lookups exceed the model limits. "
+                         "Choose fewer tables or fields.") from error
+    except ValueError as error:
+        message = "Review unavailable sources in the model editor." if catalog.assistant else str(error)
+        raise ApiProblem(422, "invalid_model_source", message) from error
     return definition.model_copy(update={"sourceContract": contract})
 
 
 def validate_draft_connections(catalog, definition):
+    if not any(edge.kind == "logical" for edge in definition.edges) and not any(n.derivation for n in definition.nodes):
+        return
     try:
         graph = definition.model_dump(mode="json", by_alias=True, exclude_none=True, include={"nodes", "edges"})
         validate_connections(catalog, graph)
@@ -210,53 +225,32 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     definition = body.definition
     # Offline assistant reads cannot disclose the original catalog projection.
     # Preserve both the baseline and any field restrictions across a rebuild.
-    contract = current.definition.sourceContract if assistant else definition.sourceContract
     if assistant and current.definition.exposedFields is not None:
         restricted = current.definition.exposedFields
         if definition.exposedFields is not None and definition.exposedFields != restricted:
             raise ApiProblem(422, "invalid_model_definition",
                              "Use a targeted model patch to change field restrictions.")
         definition = definition.model_copy(update={"exposedFields": restricted})
-    # The editor may keep an old FK for repair or explicitly accept its live
-    # replacement. It cannot invent a third version or drop a used baseline.
-    changed = {}
-    if contract is not None and not assistant and contract != current.definition.sourceContract:
-        previous = current.definition.sourceContract
-        original = {r.id: signature(document(r), current.namespace)
-                    for r in previous.relationships} if previous else {}
-        submitted = {r.id: signature(document(r), current.namespace) for r in contract.relationships}
-        if any(edge.relationshipId in original and edge.relationshipId not in submitted
-               for edge in definition.edges):
-            raise ApiProblem(422, "invalid_model_definition", "Keep the source keys for model connections.")
-        changed = {key: value for key, value in submitted.items() if original.get(key) != value}
-    logical = any(edge.kind == "logical" for edge in definition.edges)
-    if assistant or logical or contract is None or changed:
-        catalog = services.model_catalogs.get(
-            services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
-            expected=approval.binding if approval else None)
-        _check_database(current, catalog.document["database"])
-        if changed:
-            live = {r["id"]: signature(r, current.namespace) for r in catalog.document["relationships"]}
-            if any(live.get(key) != value for key, value in changed.items()):
-                raise ApiProblem(422, "invalid_model_definition", "Reload the live source before accepting a changed foreign key.")
-        if assistant:
-            validate_model_definition(catalog, definition)
-        elif logical:
-            validate_draft_connections(catalog, definition)
-        if contract is None:
-            definition = with_source_contract(catalog, definition)
-        elif assistant:
-            definition = definition.model_copy(update={"sourceContract": contract})
-
-        # The grant or profile can change during target I/O. Recheck metadata
-        # only. The repository still compares the model revision under its lock.
-        latest = _source_profile(services, owner, current)
-        _check_database(current, latest.database)
-        if latest.revision != catalog.document["connectionRevision"]:
-            raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
+    catalog = services.model_catalogs.get(
+        services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
+        expected=approval.binding if approval else None)
+    _check_database(current, catalog.document["database"])
+    if assistant:
+        validate_model_definition(catalog, definition)
+        # Assistant edits cannot acknowledge any change to the author's evidence.
+        definition = definition.model_copy(update={"sourceContract": None})
+    else:
+        validate_draft_connections(catalog, definition)
+    definition = with_source_contract(catalog, definition, current.definition)
+    # Recheck the profile after target I/O. The repository still compares the
+    # original model revision under its lock.
+    latest = _source_profile(services, owner, current)
+    _check_database(current, latest.database)
+    if latest.revision != catalog.document["connectionRevision"]:
+        raise ApiProblem(409, "model_source_changed", "The database connection changed. Reload its source.")
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name, definition=definition,
-        catalog_fingerprint=current.catalog_fingerprint if assistant else body.catalog_fingerprint),
+        catalog_fingerprint=catalog.document["fingerprint"]),
         approval=approval)
 
 
@@ -281,7 +275,7 @@ def patch_model_definition(services, owner, model_id, body):
     if body.root is not None:
         definition["root"] = body.root
     approval = model_write_access(services, owner, current)
-    catalog = model_catalog(services, owner, current, fresh=approval is not None,
+    catalog = model_catalog(services, owner, current, fresh=True,
                             expected=approval.binding if approval else None)
     exposed = definition.get("exposedFields")
     if exposed is None and body.hide:
@@ -305,9 +299,10 @@ def patch_model_definition(services, owner, model_id, body):
     # requests rather than acknowledging a no-op as a successful edit.
     validation = definition.model_copy(update={"exposedFields": [*(definition.exposedFields or []), *body.expose]})
     validate_model_definition(catalog, validation)
+    definition = with_source_contract(catalog, definition, current.definition)
     return services.models.update(owner, model_id, ModelUpdate(
         expected_revision=body.expected_revision, name=body.name if body.name is not None else current.name,
-        definition=definition, catalog_fingerprint=current.catalog_fingerprint), approval=approval)
+        definition=definition, catalog_fingerprint=catalog.document["fingerprint"]), approval=approval)
 
 
 class QueryPlanner:
@@ -371,7 +366,8 @@ class QueryPlanner:
         except ValueError as error:
             raise ApiProblem(422, "invalid_model_query", str(error),
                              details={**diagnostics, **getattr(error, "details", {})}) from error
-        if self.fingerprint and self.fingerprint != self.catalog.document["fingerprint"]:
+        if (self.fingerprint and self.fingerprint != self.catalog.document["fingerprint"]
+                and (self.rules.get("sourceContract") or {}).get("scope") != "model"):
             result.metadata["warnings"].append("The source schema changed since this model was saved. Referenced objects were revalidated; the model was not replaced.")
         result.metadata["warnings"].extend(issue["message"] for issue in self.issues)
         result.metadata.update(diagnostics, sourceIssues=deepcopy(self.issues),
@@ -402,7 +398,8 @@ def domain_query(catalog, model, body):
     """Resolve lookup sources from saved author rules, never client-supplied tables."""
     definition = model.definition.model_dump(
         mode="json", by_alias=True, exclude_none=True,
-        include={"scopes": True, "nodes": {"__all__": {"id", "table"}}},
+        include={"scopes": True, "nodes": {"__all__": {"id", "table", "derivation"}},
+                 "sourceContract": {"parameterDomains", "relationships"}},
     )
     scope = next((s for s in definition["scopes"] if s["id"] == body.scope_id), None)
     alternative = next((a for a in (scope or {}).get("alternatives", []) if a["id"] == body.alternative_id), None)
@@ -418,25 +415,34 @@ def domain_query(catalog, model, body):
         column = domain["column"]
         label = domain.get("labelColumn") or column
     else:
-        condition = next((c for c in alternative["conditions"] if c.get("parameterId") == body.parameter_id), None)
-        node = next((n for n in definition["nodes"] if n["id"] == (condition or {}).get("table")), None)
-        if not node or not condition.get("column"):
+        identity = (body.scope_id, body.alternative_id, body.parameter_id)
+        lookup, changed = next(((d, stale) for key, d, stale in parameter_domains(catalog.document, definition, definition)
+                                if key == identity), (None, False))
+        if not lookup:
             raise ApiProblem(422, "parameter_unbound", "Bind this parameter to a source column before browsing values.")
-        table, column = node["table"], condition["column"]
-        if parameter["type"] != "source":
-            table, column = lookup_parent(catalog.document["relationships"], table, column) or (table, column)
-        columns: list[dict] = next((t["columns"] for t in catalog.document["tables"] if t["name"] == table), [])
-        label = "name" if parameter["type"] != "source" and any(c["name"] == "name" for c in columns) else column
-    return domain_values_plan(catalog, table, column, label, body.search)
+        if changed:
+            raise ApiProblem(422, "model_source_drift", "The parameter lookup changed. Review its source in the model.")
+        table, column, label = lookup["table"], lookup["column"], lookup["labelColumn"]
+    return domain_values_plan(catalog, table, column, label, body.search, saved=model.definition.sourceContract)
 
 
-def domain_values_plan(catalog, table, column, label, search=""):
+def domain_values_plan(catalog, table, column, label, search="", *, saved=None):
     """Shared bounded lookup compiler for authoring and saved report inputs."""
     if not table or not column:
         raise ApiProblem(422, "parameter_unbound", "Choose a domain value column in the model parameter setup before browsing values.")
     fields = [SelectedField(table=table, column=c) for c in dict.fromkeys([column, label])]
     fields.append(SelectedField(table=table, column=column, aggregate="count"))
-    rules = ModelDefinition(root=table, nodes=[ModelNode(id=table, table=table, label=table)])
+    # Saved pickers use the same drift checks as model queries. Only the
+    # lookup's own table and projected columns participate in this read.
+    contract = None
+    if saved:
+        source = next((t for t in saved.tables if t.name == table), None)
+        if source:
+            columns = [c for c in source.columns if c.name in (column, label)]
+            lookup = source.model_copy(update={"columns": columns, "uniqueKeys": []})
+            contract = SourceContract(scope=saved.scope, tables=[lookup])
+    rules = ModelDefinition(root=table, nodes=[ModelNode(id=table, table=table, label=table)],
+                            sourceContract=contract)
     plan = QueryPlanner(catalog, rules).plan(ExploreState(root=table, fields=fields))
     if search:
         # Literal substring search matches both stored values and display labels.

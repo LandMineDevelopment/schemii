@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { modelFromCatalog } from "#model/model-draft.js";
+import { ensureSourceConnections, reconcileSourceCatalog } from "#model/source-reconciliation.js";
 import { createModelSession } from "#model/model-session.js";
 import { createPreviewValidation } from "#model/preview-validation.js";
 
@@ -23,17 +24,28 @@ async function editor() {
   return session;
 }
 
+// Owner placement precedes fetch. Supersede only after the request reaches
+// the transport so these checks actually exercise late responses.
+function delayedRequest() {
+  const started = Promise.withResolvers(), response = Promise.withResolvers();
+  return {
+    started: started.promise, deliver: response.resolve,
+    fetch() { started.resolve(); return response.promise; },
+  };
+}
+
 test("a superseded source lookup cannot replace the selected model or its permissions", async t => {
-  let deliver;
+  const delayed = delayedRequest();
   const transport = t.mock.method(globalThis, "fetch", path => path.endsWith(created.id)
-    ? Promise.resolve(Response.json(created)) : new Promise(resolve => { deliver = resolve; }));
+    ? Promise.resolve(Response.json(created)) : delayed.fetch());
   const session = await editor();
   assert.equal(transport.mock.callCount(), 0);
   const old = session.open(created.id, { description });
+  await delayed.started;
   assert.equal(transport.mock.callCount(), 2);
   const other = { ...created, id: "restricted" };
   await session.open(other.id, { created: other, inspected, description: { ...description, actions: [] } });
-  deliver(Response.json(inspected));
+  delayed.deliver(Response.json(inspected));
   await old;
   assert.equal(session.model.id, other.id);
   assert.equal(session.catalog.previewAccess.canExplain, false);
@@ -75,12 +87,13 @@ test("clearing outputs supersedes a delayed plan even when the transport ignores
   const { model, draft } = await editor();
   const results = [];
   const validation = createPreviewValidation(result => results.push(result));
-  let deliver;
-  const transport = t.mock.method(globalThis, "fetch", () => new Promise(resolve => { deliver = resolve; }));
+  const delayed = delayedRequest();
+  const transport = t.mock.method(globalThis, "fetch", () => delayed.fetch());
   const stale = validation.schedule(model, draft, true);
+  await delayed.started;
   draft.fields = [];
   await validation.schedule(model, draft);
-  deliver(Response.json({ sql: "old" }));
+  delayed.deliver(Response.json({ sql: "old" }));
   await stale;
   assert.equal(transport.mock.callCount(), 1);
   assert.equal(transport.mock.calls[0].arguments[1].signal.aborted, true);
@@ -95,17 +108,68 @@ test("a failed model switch keeps the draft and a final close stops a multi-part
   const { draft } = session;
   draft.fields = [];
   session.track({ outputs: true });
-  let deliver;
+  const delayed = delayedRequest();
   const transport = t.mock.method(globalThis, "fetch", (path, options) => options.method === "PUT"
-    ? new Promise(resolve => { deliver = resolve; }) : Promise.resolve(Response.json({}, { status: 503 })));
+    ? delayed.fetch() : Promise.resolve(Response.json({}, { status: 503 })));
   await assert.rejects(session.open("other", { description }), { status: 503 });
   assert.equal(session.opening, false);
   assert.equal(session.draft, draft);
   assert.equal(session.dirty(created.name), true);
   const pending = session.save("Rename");
+  await delayed.started;
   session.clear();
-  deliver(Response.json({ ...created, name: "Rename", revision: 4 }));
+  delayed.deliver(Response.json({ ...created, name: "Rename", revision: 4 }));
   await assert.rejects(pending, { name: "AbortError" });
   assert.deepEqual(transport.mock.calls.map(call => call.arguments[1].method), ["GET", "PUT"]);
   assert.equal(session.model, null);
+});
+
+test("only selected fields, positions and internal keys seed a model, and unrelated drift leaves saves independent", async t => {
+  const live = structuredClone(inspected);
+  live.tables.push({ name: "tags", columns: [{ name: "label" }] }, { name: "other", columns: [{ name: "id" }] });
+  live.positions = live.tables.map(({ name }, i) => ({ name, x: i, y: -1 }));
+  live.relationships.push({ id: "link", sourceTable: "notes", targetTable: "tags" },
+    { id: "outside", sourceTable: "notes", targetTable: "other" });
+  const selection = new Map([["notes", new Set(["title"])], ["tags", new Set(["label"])]]);
+  const subset = modelFromCatalog("Notes", "a", "main", live, selection);
+  assert.deepEqual(subset.definition.edges.map(edge => edge.id), ["link"]);
+  assert.deepEqual(subset.layout.positions.map(item => item.id), ["notes", "tags"]);
+  assert.equal(subset.explore.fields[0].column, "title");
+  assert.throws(() => modelFromCatalog("Notes", "a", "main", live, new Map()), /Choose/);
+  selection.get("notes").add("hidden");
+  assert.throws(() => modelFromCatalog("Notes", "a", "main", live, selection), /unavailable/);
+  const saved = { ...created, ...subset };
+  saved.definition.sourceContract = { scope: "model", tables: [], relationships: [] };
+  live.fingerprint = "v2";
+  live.relationships.push({ ...live.relationships[0], id: "later" });
+  const writes = [];
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    if (options.method === "GET") return Promise.resolve(Response.json(path.includes("catalog") ? live : saved));
+    writes.push(path.split("/").at(-1));
+    return Promise.resolve(Response.json({ ...saved, layout: JSON.parse(options.body).layout, layoutRevision: 6 }));
+  });
+  const session = createModelSession();
+  await session.open(saved.id, { description });
+  session.captureLayout();
+  session.track();
+  assert.equal(session.dirty(saved.name), false);
+  assert.deepEqual(session.draft.edges, subset.definition.edges);
+  session.draft.nodes[0].x += 1;
+  await session.save(saved.name);
+  assert.deepEqual(writes, ["layout"]);
+});
+
+test("adding one table connects only its own paths and retains previously chosen roles", () => {
+  const draft = {
+    nodes: ["notes", "tags", "new"].map(id => ({ id, table: id })).concat({ id: "alias", table: "notes" }),
+    edges: [], fields: [], exposedFields: [],
+  };
+  const catalog = {
+    tables: [], relationships: ["tags", "new"].map(targetTable => ({ id: targetTable, sourceTable: "notes", targetTable })),
+  };
+  ensureSourceConnections(draft, catalog, new Map([["notes", "notes"], ["tags", "tags"], ["new", "new"]]), "new");
+  assert.deepEqual(draft.edges.map(e => [e.source, e.target, e.enabled]), [["notes", "new", false], ["alias", "new", false]]);
+  const before = structuredClone(draft);
+  reconcileSourceCatalog(draft, catalog);
+  assert.deepEqual(draft, before);
 });

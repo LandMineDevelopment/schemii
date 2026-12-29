@@ -47,6 +47,7 @@ class SourceTableContract(Contract):
     name: Identifier
     columns: list[SourceColumnContract] = Field(default_factory=list, max_length=1000)
     primaryKey: list[Identifier] = Field(default_factory=list, max_length=32)
+    uniqueKeys: list[Annotated[list[Identifier], Field(max_length=32)]] = Field(default_factory=list, max_length=1000)
 
 
 class SourceColumnPair(Contract):
@@ -82,12 +83,27 @@ class SourceRelationshipContract(Contract):
         return value
 
 
+class ParameterDomainContract(Contract):
+    scopeId: Identifier
+    alternativeId: Identifier
+    inputId: Identifier
+    table: Identifier
+    column: Identifier
+    labelColumn: Identifier
+    relationshipId: Identifier | None = None
+
+
 class SourceContract(Contract):
+    # Existing documents used a whole-catalog baseline, even for a single node.
+    scope: Literal["catalog", "model"] = "catalog"
+    parameterDomains: list[ParameterDomainContract] = Field(default_factory=list, max_length=20 * 12 * 16)
     tables: list[SourceTableContract] = Field(default_factory=list, max_length=100)
     relationships: list[SourceRelationshipContract] = Field(default_factory=list, max_length=200)
 
     @model_validator(mode="after")
-    def unique_relationships(self):
+    def unique_bindings(self):
+        if len({(d.scopeId, d.alternativeId, d.inputId) for d in self.parameterDomains}) != len(self.parameterDomains):
+            raise ValueError("Each parameter can have only one inferred lookup.")
         if len({r.id for r in self.relationships}) != len(self.relationships):
             raise ValueError("Duplicate source relationship IDs are not allowed.")
         return self
