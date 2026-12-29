@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterator, Literal
 
 from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.backends import BackendUnavailableError
-from schemii.common.backends.design import authored_content_document, design_fingerprint
+from schemii.common.backends.design import canonical_content, design_fingerprint
 from schemii.common.backends.files import SnapshotReadError
 from schemii.common.backends.registry import design_dialect
 from schemii.common.connections.dependencies import ConnectionDependentResource
@@ -45,6 +45,7 @@ from .store import (
     MAX_COLUMN_DISPLAY_ORDER_ENTRIES_PER_OWNER,
     MAX_TABLE_POSITIONS_PER_OWNER,
     MAX_WORKSPACES_PER_OWNER,
+    WorkspaceAlreadyCreatedError,
     WorkspaceConflictError,
     WorkspaceImportBaseline,
     WorkspaceImportBaselineStore,
@@ -190,7 +191,7 @@ class PostgresWorkspaceRepository:
             raise ValueError(
                 "Targeted workspaces require the inspected connection revision"
             )
-        workspace_id = f"ws_{secrets.token_hex(16)}"
+        workspace_id = request.reviewed_id or f"ws_{secrets.token_hex(16)}"
         with self._transaction() as connection:
             with connection.cursor() as cursor:
                 if request.connection_id is not None:
@@ -227,6 +228,7 @@ class PostgresWorkspaceRepository:
             request.connection_id is None
             or request.database is None
             or request.namespace is None
+            or bootstrap.import_summary is None
         ):
             raise ValueError("Imported workspaces require a complete PostgreSQL target")
         self._validate_bootstrap(bootstrap)
@@ -349,17 +351,16 @@ class PostgresWorkspaceRepository:
             guard.check(None, cursor)
         cursor.execute(
             """
-            INSERT INTO schemii.workspaces (id, owner_id, name)
-            VALUES (%s, %s, %s)
+            INSERT INTO schemii.workspaces (id, owner_id, name, portable_warnings)
+            VALUES (%s, %s, %s, %s::jsonb)
+            ON CONFLICT (id) DO NOTHING
             RETURNING *
             """,
-            (
-                workspace_id,
-                owner_id,
-                request.name,
-            ),
+            (workspace_id, owner_id, request.name, json.dumps(request.portable_warnings)),
         )
         row = cursor.fetchone()
+        if row is None:
+            raise WorkspaceAlreadyCreatedError()
         if request.connection_id is not None:
             cursor.execute(
                 """
@@ -404,12 +405,7 @@ class PostgresWorkspaceRepository:
                 (
                     workspace_id,
                     owner_id,
-                    json.dumps(
-                        authored_content_document(bootstrap.content),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
+                    canonical_content(bootstrap.content),
                     design_fingerprint(bootstrap.content),
                 ),
             )
@@ -430,7 +426,8 @@ class PostgresWorkspaceRepository:
                     ),
                 ),
             )
-            summary = bootstrap.import_summary
+        summary = bootstrap.import_summary if bootstrap is not None else None
+        if summary is not None:
             cursor.execute(
                 """
                 INSERT INTO schemii.workspace_design_imports (
@@ -474,7 +471,7 @@ class PostgresWorkspaceRepository:
             row,
             [],
             [],
-            bootstrap.import_summary if bootstrap is not None else None,
+            summary,
         )
 
     @staticmethod
@@ -1286,6 +1283,7 @@ class PostgresWorkspaceRepository:
             tables=positions,
             column_orders=column_orders,
             import_summary=import_summary,
+            portable_warnings=row["portable_warnings"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

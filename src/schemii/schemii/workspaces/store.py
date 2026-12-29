@@ -20,7 +20,7 @@ from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import WriteCheck
 from schemii.common.errors import MetadataStorageUnavailableError
 from schemii.schemii.designs.models import SchemiiDesignLayoutContent
-from schemii.schemii.designs.store import DesignRepository
+from schemii.schemii.designs.store import DesignConflictError, DesignRepository
 
 from .models import (
     SchemiiWorkspace,
@@ -100,7 +100,7 @@ class WorkspaceDesignBootstrap:
 
     content: SchemiiDesignContent
     layout: SchemiiDesignLayoutContent
-    import_summary: WorkspaceImportSummary
+    import_summary: WorkspaceImportSummary | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +137,10 @@ class WorkspaceRepositoryError(RuntimeError):
 
 class WorkspaceNotFoundError(WorkspaceRepositoryError):
     """The requested workspace does not exist for this owner."""
+
+
+class WorkspaceAlreadyCreatedError(WorkspaceRepositoryError):
+    """The reviewed destination is already in use."""
 
 
 class SnapshotLayoutError(WorkspaceRepositoryError):
@@ -493,8 +497,9 @@ class InMemoryWorkspaceRepository:
             owner_records = self._records.setdefault(owner_id, {})
             self._check_workspace_capacity(owner_id)
             now = datetime.now(timezone.utc)
+            workspace_id = request.reviewed_id or f"ws_{secrets.token_hex(16)}"
             workspace = SchemiiWorkspace(
-                id=f"ws_{secrets.token_hex(16)}",
+                id=workspace_id,
                 revision=1,
                 name=request.name,
                 connection_id=request.connection_id,
@@ -505,27 +510,39 @@ class InMemoryWorkspaceRepository:
                 column_orders=[],
                 import_summary=(
                     bootstrap.import_summary.model_copy(deep=True)
-                    if bootstrap is not None
-                    else None
+                    if bootstrap and bootstrap.import_summary else None
                 ),
+                portable_warnings=request.portable_warnings,
                 created_at=now,
                 updated_at=now,
             )
-            if bootstrap is not None:
-                if self._designs is None:
-                    raise WorkspaceStorageUnavailableError(
-                        "Imported workspace persistence is not configured"
-                    )
-                self._designs.initialize(
-                    owner_id,
-                    workspace.id,
-                    bootstrap.content,
-                    bootstrap.layout,
-                )
-            if guard is not None:
-                guard.check(None, None)
-            owner_records[workspace.id] = workspace
-            return workspace.model_copy(deep=True)
+            with self._initialize(owner_id, workspace, bootstrap):
+                if guard is not None:
+                    guard.check(None, None)
+                owner_records[workspace.id] = workspace
+                return workspace.model_copy(deep=True)
+
+    @contextmanager
+    def _initialize(
+        self, owner_id: str, workspace: SchemiiWorkspace, bootstrap: WorkspaceDesignBootstrap | None,
+    ) -> Iterator[None]:
+        if workspace.id in self._records[owner_id]:
+            raise WorkspaceAlreadyCreatedError()
+        if bootstrap is None:
+            yield
+            return
+        discard = getattr(self._designs, "discard_initialization", None)
+        if self._designs is None or not callable(discard):
+            raise WorkspaceStorageUnavailableError("Imported workspace persistence is not configured")
+        try:
+            self._designs.initialize(owner_id, workspace.id, bootstrap.content, bootstrap.layout)
+            yield
+        except BaseException as error:
+            if isinstance(error, DesignConflictError) and workspace.id not in self._records[owner_id]:
+                raise WorkspaceAlreadyCreatedError() from error
+            self._records[owner_id].pop(workspace.id, None)
+            discard(owner_id, workspace.id)
+            raise
 
     def create_import(
         self,
@@ -542,12 +559,9 @@ class InMemoryWorkspaceRepository:
             request.connection_id is None
             or request.database is None
             or request.namespace is None
+            or bootstrap.import_summary is None
         ):
             raise ValueError("Imported workspaces require a complete PostgreSQL target")
-        if self._designs is None:
-            raise WorkspaceStorageUnavailableError(
-                "Imported workspace persistence is not configured"
-            )
         with self._lock:
             owner_records = self._records.setdefault(owner_id, {})
             existing = self.find_by_target(
@@ -574,16 +588,8 @@ class InMemoryWorkspaceRepository:
                 created_at=now,
                 updated_at=now,
             )
-            owner_records[workspace.id] = workspace
-            initialized = False
-            try:
-                self._designs.initialize(
-                    owner_id,
-                    workspace.id,
-                    bootstrap.content,
-                    bootstrap.layout,
-                )
-                initialized = True
+            with self._initialize(owner_id, workspace, bootstrap):
+                owner_records[workspace.id] = workspace
                 baselines.create_import_baseline(
                     metadata_cursor=None,
                     owner_id=owner_id,
@@ -594,17 +600,7 @@ class InMemoryWorkspaceRepository:
                     namespace=request.namespace,
                     baseline=baseline,
                 )
-            except Exception:
-                owner_records.pop(workspace.id, None)
-                if initialized:
-                    discard = getattr(self._designs, "discard_initialization", None)
-                    if not callable(discard):
-                        raise WorkspaceStorageUnavailableError(
-                            "Imported workspace rollback is not configured"
-                        )
-                    discard(owner_id, workspace.id)
-                raise
-            return workspace.model_copy(deep=True)
+                return workspace.model_copy(deep=True)
 
     def rename(
         self, owner_id: str, workspace_id: str, request: WorkspaceMetadataUpdate,

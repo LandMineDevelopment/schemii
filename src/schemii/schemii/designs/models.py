@@ -310,7 +310,7 @@ class SchemiiDesignExportRequest(ApiModel):
     """Render an editable design without requiring a PostgreSQL target."""
 
     expected_design_revision: DesignRevision
-    format: Literal["postgresql_sql", "schemii_json"] = "postgresql_sql"
+    format: Literal["postgresql_sql", "schemii_json", "schemii_portable"] = "postgresql_sql"
     include_drop_statements: bool = False
 
 
