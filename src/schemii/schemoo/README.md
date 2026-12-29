@@ -1,15 +1,45 @@
 # Schemoo semantic models
 
-Open `/schemoo` on the unified HTTPS application. Choose an existing personal
-PostgreSQL connection or a Schemii-owned profile granted through a role that
-also grants `schemoo:access`, then choose its schema and create or open a saved
-model. For a managed profile, catalog discovery and previews use its shared
-PostgreSQL identity, and show only objects and columns that identity can read.
-PostgreSQL grants and row-level security still apply. See
-[`docs/accounts-and-roles.md`](../../../docs/accounts-and-roles.md) for managed
-connection behavior. Multiple models may reference the same source without
-copying credentials or depending on a Schemii design workspace.
-`/schemoo?model=<id>` opens one owner-private model.
+In `/schemoo`, select **Open models** to open a saved model or create one.
+Each model uses one saved connection and one schema. Multiple models can
+share a source without copying credentials or requiring a design workspace.
+`/schemoo?model=<id>` opens one private model.
+
+## Model sources and permissions
+
+With `schemoo:access`, you can use a personal PostgreSQL connection or a
+managed profile. For a managed profile, the same [role](../../../docs/accounts-and-roles.md)
+must grant `schemoo:access` and **App tools** on the profile. File profiles also require
+**Analytics** on that grant. App tools give direct access to the whole file.
+For dashboard-only viewers, leave App tools off. Grant Schemer viewing, the
+dashboard and its matching connection in one role, including Analytics for
+files. Drill-through and CSV export have separate dashboard permissions.
+
+All three adapters support model previews, dashboard queries, drill-through
+and CSV export. Schemoo and Schemer read the source without changing it,
+even on a working copy.
+
+| Source | Objects in the model picker | Calendar fields | Preview plan tools |
+| --- | --- | --- | --- |
+| PostgreSQL | Tables, views and materialized views in the selected schema | `date`, timestamps with or without a time zone | **Explain**, **Run & Analyze** |
+| SQLite [snapshot](../../../docs/sqlite-snapshots.md) or [working copy](../../../docs/sqlite-writable.md) | Browsable tables in `main` | Declared date or timestamp columns with ISO values | **Explain** |
+| [Read-only DuckDB file](../../../docs/duckdb.md) on an isolated instance | Ordinary tables in `main` | `DATE`, `TIMESTAMP`, `TIMESTAMP_S`, `TIMESTAMP_MS` | None |
+
+Managed PostgreSQL discovery and previews use the profile's database identity.
+Column privileges and row-level security apply. The DuckDB reader rejects
+files containing user views or unsupported types such as `TIMESTAMPTZ`.
+
+SQLite calendar grouping uses the column declaration. Dates in generic
+`TEXT` columns stay text. Timestamps require seconds and accept up to six
+fractional digits.
+
+- Use `DATE` or `ISO_DATE` for values like `2026-01-01`.
+- Use `DATETIME`, `TIMESTAMP`, `TIMESTAMP WITHOUT TIME ZONE` or `ISO_DATETIME`
+  for local values like `2026-01-01T09:30:00`.
+- Use `TIMESTAMPTZ`, `TIMESTAMP WITH TIME ZONE` or `ISO_DATETIME_UTC` for
+  instants. Supply UTC values ending in `Z` or `+00:00`. Other offsets fail.
+
+## Saved models and API
 
 The server persists current definitions, independent canvas layout, and Explore
 inputs in `schemoo.models` in the metadata database. Each has its own optimistic
@@ -178,12 +208,29 @@ Select **Choose tables and fields** to inspect the source before creating a
 model. Search for tables or views and open the field count to select individual
 columns. Small schemas start fully selected. If the visible schema exceeds 100
 tables, 200 connections or 1,000 exposed fields, start with an empty selection.
-Only connections between chosen sources enter the initial canvas. Reopening
-keeps your selection. Use **Add table** or the column checkboxes to extend it.
-Every connection belonging to a cycle is red, and execution is blocked until
-enabled connections are cycle-free. Drag headers to arrange objects, click them
-to create labeled aliases, and click connections to redirect their endpoints to
-occurrences of the same physical table. Disabled connections remain visible.
+Reopening keeps your selection. Use **Add table** or the column
+checkboxes to extend it.
+
+- **Imported foreign keys** can be single-column or composite. Both tables
+  must be selected in the same schema, and the adapter must resolve every
+  column pair in the visible catalog. A composite key is one connection.
+  For example, `(tenant, order_id)` referencing `(tenant, id)` matches both
+  tenant and order. Select the connection to inspect all pairs in declaration
+  order. Its `relationshipId` binds the entire mapping.
+- **Logical relationships** let you join tables without a database constraint.
+  Choose **Connect** on the canvas or **Add logical relationship** under
+  **Model**. Pick one compatible column on each side for an equality join.
+  A `kind: logical` edge stores the `source` and `target` node IDs and one
+  `sourceColumn` / `targetColumn` pair. Omit `relationshipId`. Saving the
+  model leaves database constraints unchanged.
+
+Self-references and multiple foreign keys between the same two tables start
+disabled. Use **Create alias** to give a table distinct roles, then select a
+connection and choose its **From object** and **To object** before enabling it.
+The canvas marks cycles in red. Break each cycle before running a preview.
+Cross-schema joins and custom SQL predicates are unsupported. The planner
+checks catalog keys and column comparisons to determine whether a join can
+multiply rows.
 
 **Staffing example** replaces only the current unsaved editor draft with an explicit acyclic
 example: distinct organization and certification roles, a required organization
@@ -193,9 +240,9 @@ defaults to today's UTC date, resolved once per compilation. Time ranges use
 inclusive boundaries and explicitly allow null end dates. This example is not
 an automatic cycle-resolution algorithm or a validated production HR model.
 
-The **Model** inspector authors scopes with named OR alternatives containing
-AND conditions, typed parameters, and defaults. **Explore** supplies values and
-report filters:
+In **Filters**, define scopes with named OR alternatives containing AND
+conditions, typed parameters and defaults. In **Explore**, supply parameter
+values and report filters.
 
 - Required scopes always participate, even when their fields are unselected.
   Conditional scopes activate only for participating sources,
@@ -242,21 +289,14 @@ Older catalog baselines are readable and migrate on the next definition save.
 Removed references stay repairable. Key, type and nullability changes require
 review. Accepting a changed foreign key disables the affected connections.
 
-This is an interaction prototype, not a published semantic engine:
+### Query behavior and limits
 
-- PostgreSQL tables, views, and materialized views are read-only sources.
-  Existing single-column, same-schema foreign keys are imported, and models can
-  add single-column equality relationships between catalog columns. These are
-  model joins only; they do not create database constraints. Aliases reuse
-  physical sources. Composite or cross-schema foreign keys, arbitrary SQL join
-  predicates, recursive hierarchy queries, latest-revision selection, and model
-  publishing are unsupported. Organization tree tests use an existing hierarchy
-  closure table rather than recursive SQL.
-- All enabled paths must be acyclic. Disconnected objects may remain unused.
-- LEFT JOINs, source filters, EXISTS/NOT EXISTS, basic aggregates and GROUP BY.
-- These editable private model rules are modeling behavior, not an access-control
-  system. PostgreSQL permissions remain authoritative. Value browsing queries
-  the chosen physical source rather than enforcing unpublished draft scopes.
+- Unused objects can remain disconnected. The planner uses left joins by
+  default and inner joins for paths that require a match. Recursive hierarchy
+  queries, latest-revision selection and model publishing are unsupported.
+  The organization example uses an existing hierarchy closure table.
+- Model filters do not grant or restrict source access. Value browsing reads
+  the chosen physical source independently of unpublished draft scopes.
 - Direct `COUNT`, `SUM`, and `AVG` measures warn when explicitly selected joins
   may repeat their source records. An aggregate omits a `keep_unmatched` branch
   that only prefilters its own unselected rows. If another scope needs that
@@ -266,7 +306,8 @@ This is an interaction prototype, not a published semantic engine:
   Grouped summaries reject multiplying lookups and incompatible grains using
   catalog-proven uniqueness, but these safeguards do not validate business
   metric definitions.
-- Up to 100 unordered preview rows. No full export or materialization.
+- Schemoo previews return up to 100 rows. Use a Schemer tile for a full
+  CSV export. Neither product materializes the results in the source.
 - Source changes preserve saved models and surface missing references for repair.
   Incomplete models may be saved but cannot execute invalid queries. Renames are
   not guessed. Changes outside the saved dependencies leave a scoped model intact.
@@ -388,7 +429,7 @@ asks before discarding query edits and preserves model/layout changes.
 
 Model rule authoring lives in the **Filters** inspector, opened by the shared
 funnel toolbar icon or Filters tab. **Model** owns starting-table/relationship
-configuration; **Preview** owns parameter values and query-specific filters.
+configuration. Use **Explore** for parameter values and query-specific filters.
 Table and summary inspectors link to potentially applicable rules (including
 required model-wide rules) and can start a filter with their source preselected.
 Selecting a rule highlights its bound model occurrences without moving the
@@ -414,8 +455,9 @@ author-facing labels; exposure and preview selections remain independent.
   grouping; a multiplying lookup is rejected. Missing groups yield zero counts
   and NULL for other metrics. Existing definitions without `connection` retain
   their original owner-rooted semantics when reopened or edited in place.
-  List, count, distinct count, sum, average, minimum and maximum are supported.
-  Lists have deterministic value ordering and optional distinct values.
+  Choose count, distinct count, sum, average, minimum or maximum as the input
+  type allows. PostgreSQL also offers **Text list** with deterministic value
+  ordering and optional distinct values.
 - Unused derived sources and unused summary outputs are omitted from SQL.
   Required and conditional model filters apply inside summaries. Independent
   contributing branches or incompatible grains are rejected instead of silently
@@ -432,11 +474,8 @@ author-facing labels; exposure and preview selections remain independent.
   they cannot silently add a multiplying join. Use model filters for parameters
   that should affect all fields, rather than per-field fixed conditions.
 - Nested calculations and filters/domain lookups on calculated fields remain
-  unsupported. Ordinary COUNT, SUM and AVG measures, including reaggregation of
-  calculated fields, are rejected when a participating join can multiply their
-  source records. Use separate grouped summaries at each measure's grain.
-  Many-to-one lookups and reverse foreign keys proven unique preserve grain;
-  MIN, MAX and COUNT DISTINCT are safe with repeated input values.
+  unsupported. See [query behavior and limits](#query-behavior-and-limits)
+  for how joins affect aggregates.
 
 Create a separate demonstration against an existing `organization.public`
 connection with `python dev/schemoo/derived-demo.py CONNECTION_ID`. It leaves
@@ -468,20 +507,13 @@ required scopes require matches; conditional scopes keep unmatched parents.
 The filter editor exposes all three choices and preserves row matching when reach
 or requirement changes. Saved models and AI model edits use the same contract.
 
-Model-defined equality relationships use `kind: logical`, `source` and `target`
-node IDs, and `sourceColumn` / `targetColumn`. They have no `relationshipId` and
-never create database constraints. The API, editor and assistant persist these
-through the existing model write operations and permissions. Columns are checked
-against the live catalog, including on execution and source refresh. Cardinality
-is authored documentation; aggregate safety relies on catalog uniqueness.
-
 For closure hierarchies, a direct fact organization → hierarchy child connection
 allows a required ancestor filter to compile as EXISTS without an intermediary
 dimension join. Filter-only paths preserve fact grain. Selecting hierarchy fields
-can return multiple ancestor rows; unsafe SUM/COUNT/AVG joins are rejected. Keep
-needed dimension date predicates and separate role aliases when changing paths.
+can return multiple ancestor rows and inflate totals. Keep the necessary date
+predicates and separate role aliases when changing paths.
 
-Date-range columns support the filter comparison **Contains date**
+PostgreSQL `daterange` columns support the filter comparison **Contains date**
 (`range_contains_date`). Bind a Date parameter with default `today` to generate
 `active_range @> DATE 'YYYY-MM-DD'` using the date resolved on each run. Fixed
 dates are also supported. The server validates the `daterange` source and date

@@ -1,6 +1,12 @@
 # Schemii
 
-Schemii is a local, self-hosted workbench for PostgreSQL design and analytics. It also supports [read-only SQLite snapshots](docs/sqlite-snapshots.md) and [SQLite working copies](docs/sqlite-writable.md). With the right permissions, both can supply models and dashboards. Three products share the same installation.
+Schemii is a local, self-hosted workbench for database design and analytics.
+Models and dashboards can use PostgreSQL, [SQLite snapshots](docs/sqlite-snapshots.md)
+and [SQLite working copies](docs/sqlite-writable.md). Isolated instances also
+support [read-only DuckDB files](docs/duckdb.md).
+See [model sources and permissions](src/schemii/schemoo/README.md#model-sources-and-permissions)
+for the tables, calendar fields and query tools available on each source.
+Three products share the same installation.
 
 - **Schemii** manages saved PostgreSQL connection profiles, editable schema designs, live catalog inspection, Console queries, and migration review. Its SQLite workspaces let readers inspect a schema, save a diagram layout and browse rows. On snapshots they can run a bounded `SELECT`, export results as CSV and [edit a personal SQLite design](docs/sqlite-snapshots.md#edit-and-export-a-personal-design) for download as JSON or creation SQL. On working copies, authorized users can edit eligible rows and [review and apply limited table rebuilds and typed imports](docs/sqlite-writable.md#review-and-apply-a-change).
 - **Schemoo** defines durable semantic models over an explicit saved connection and schema, including relationships, derived fields, and required or optional model scopes.
@@ -97,7 +103,13 @@ The application API authenticates users and applies role permissions:
 
 - `GET /api/v1/session` returns the authenticated principal. `/login`, `/account`, and `/admin` provide account setup, sign-in, password changes, and role management.
 - `/api/v1/connections` manages personal PostgreSQL profiles and lists role-managed PostgreSQL profiles for the selected product. Only the profile owner can edit or delete one.
-- `/api/v1/admin/schemii-snapshots` manages SQLite registrations. `/api/v1/connections/snapshots` lists granted profiles and `/api/v1/schemii/snapshot-workspaces` manages personal SQLite diagrams. Use `/{id}/design` under that last path to read and save a personal design, with `/export.json` and `/export.sql` beneath it for revision-specific downloads.
+- `POST /api/v1/admin/schemii-snapshots` registers a read-only SQLite or DuckDB file.
+  `/api/v1/connections/snapshots` lists SQLite snapshots granted for Schemii.
+  The Schemoo picker uses `/api/v1/connections/discovery?product=schemoo` for
+  all adapters, including each source's availability and allowed actions.
+- `/api/v1/schemii/snapshot-workspaces` manages personal diagrams for file sources.
+  For SQLite, use `/{id}/design` under that path to read and save a personal design,
+  with `/export.json` and `/export.sql` beneath it for revision-specific downloads.
 - `/api/v1/schemii/workspaces` manages each user's durable local and PostgreSQL-backed designs plus presentation preferences.
 - `POST /api/v1/schemii/workspaces/postgres` opens the user's existing design for one exact saved connection and namespace, or imports it once from a bounded PostgreSQL catalog snapshot when none exists.
 - `PATCH /api/v1/schemii/workspaces/{id}` renames the owner's saved workspace with a revision check, without renaming its PostgreSQL database/schema or changing its saved design.
@@ -126,11 +138,19 @@ Preview row and byte limits bound each query; a shared browser budget also bound
 cached tiles and drill selections. Capped and interrupted results remain readable
 and are explicitly marked incomplete.
 
-Grouped tiles support **Time analysis** in the tile editor: select a date or timestamp
-from the tile dimensions, choose day/week/month, an IANA time zone, and Monday or
-Sunday week starts. Zoned timestamps use the chosen time zone; dates and timestamps
-without a zone retain their calendar values. Null dates are excluded. Bucket labels
-are their starting dates, and base-measure drill-through uses those same boundaries.
+To group a Schemer chart or aggregation report by time, open **View & fields**
+in the tile editor. Add a date or timestamp under **Dimensions** and choose
+**Day**, **Week**, **Month** or **Year**. Only one dimension can use calendar
+grouping at a time. Choose **Exact date / time** to restore the original values.
+Choose an aggregation for each inline measure. Calendar grouping is unavailable
+on tiles that reference a saved measure or calculation.
+
+Open **Date grouping options** to set the IANA time zone (default UTC) and,
+for weeks, a Monday or Sunday start (default Monday). Zoned timestamps use
+the chosen zone. Dates and timestamps without a zone retain their calendar
+values. Grouping excludes null dates and uses the period start as the key
+for both results and drill-through. For counts or numeric measures, you can
+also set **Compare with** and enable **Running totals**.
 
 Previous-period and prior-year comparisons include the baseline, absolute change,
 and percentage change (`100 × (current − baseline) / baseline`). They use the same
