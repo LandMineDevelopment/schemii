@@ -283,20 +283,6 @@ def check_tool(catalog, result):
     assert all(set(c) == {"name", "ordinal", "dataType", "nullable"} for _, c in columns)
 
 
-def dashboard_request(model):
-    fields = model["explore"]["fields"]
-    book, src, dst = fields
-    tiles = [
-        dict(id="detail", kind="detail", title="Links", detailFields=fields),
-        dict(id=CHART_ID, kind="bar", title="Sources", dimensions=[book], detailFields=fields,
-             measures=[dict(src, aggregate="count_distinct")]),
-        dict(id="group", kind="aggregate", title="Links by book", dimensions=[book],
-             measures=[dict(src, aggregate="count"), dict(dst, aggregate="count_distinct")]),
-        dict(id="total", kind="kpi", title="Destinations", measures=[dict(dst, aggregate="count")]),
-    ]
-    return dict(name="Pages", modelId=model["id"], modelRevision=model["revision"], tiles=tiles)
-
-
 def check_stream(viewer, path, request, expected):
     url = "/api/v1" + path + "/executions/stream"
     controls = "/api/v1/common/query-controls"
@@ -329,8 +315,18 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
     step = case if alias else nullcontext
     with case("shared-dashboard"):
         root = "/schemer/dashboards"
-        dashboard = api(author, "POST", root, dashboard_request(model), 201)
+        body = inputs.dashboard_request(model, CHART_ID)
+        dashboard = api(author, "POST", root, body, 201)
         path = root + "/" + dashboard["id"]
+        impact = f"{root}/models/{model['id']}/impact"
+        revision = dict(expectedRevision=model["revision"])
+        review = api(author, "POST", impact, revision)
+        report, = review["dashboards"]
+        assert review["dashboardCoverage"] == "complete" and not report["issues"]
+        assert report["id"] == dashboard["id"] and report["revision"] == dashboard["revision"]
+        assert [t["id"] for t in report["tiles"] if not t["issues"]] == [t["id"] for t in body["tiles"]]
+        dashboard = api(author, "PUT", path, dict(body, expectedRevision=report["revision"]))
+        assert dashboard["revision"] == report["revision"] + 1
         chart, export = path + "/tiles/" + quote(CHART_ID, safe=""), path + "/tiles/detail/export"
         request = dict(expectedRevision=dashboard["revision"])
         drill = dict(request, selection=dict(measureIndex=0, dimensions=[dict(table="link", column="book", value=7)]))
@@ -357,7 +353,8 @@ def check_reports(case, api, admin, author, viewer, model, reader, fixture, alia
             api(viewer, "GET", "/connections/discovery?product=schemer", status=403)
             query = dict(modelId=model["id"], expectedRevision=model["revision"], explore=model["explore"])
             api(viewer, "POST", "/schemer/query", query, 403)
-            api(viewer, "POST", root, dashboard_request(model), 403)
+            api(viewer, "POST", root, body, 403)
+            api(viewer, "POST", impact, revision, 403)
             context = api(viewer, "GET", path + "/context")
             assert not context["catalog"] and context["model"]["definition"] == {"scopes": []}
             assert context["permissions"] == dict(edit=False, drill=False, export=False)
