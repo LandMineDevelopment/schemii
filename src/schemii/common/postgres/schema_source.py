@@ -101,7 +101,7 @@ def _fragment(source: str, *, default: bool = False) -> None:
     # Keep the same bound as default comparison before building the native tree.
     long_default = default and len(source) > 8192
     if not long_default and not any(
-        char in source for char in (";", "--", "/*", "(", ")", "$")
+        char in source for char in (";", "--", "/*", "(", ")")
     ):
         return
     try:
@@ -112,8 +112,6 @@ def _fragment(source: str, *, default: bool = False) -> None:
         raise SchemaSourceError("The PostgreSQL fragment is too complex to validate")
     depth = 0
     for token in tokens:
-        if token.name == "PARAM":
-            raise SchemaSourceError("A stored expression cannot use a query parameter")
         if token.name in {"ASCII_59", "SQL_COMMENT", "C_COMMENT"}:
             raise SchemaSourceError("Unexpected statement boundary or comment")
         if token.name == "ASCII_40":

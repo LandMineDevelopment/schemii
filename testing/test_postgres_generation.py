@@ -111,7 +111,6 @@ class PostgreSQLGeneration(TestCase):
             ("integer, extra text", None),
             ("integer) INHERITS (other", None),
             ("integer", "abs("),
-            ("integer", "coalesce($1, 0)"),
             ("integer", "1 UNIQUE"),
             ("integer", "(SELECT 1)"),
             ("integer", "label"),
@@ -196,6 +195,37 @@ class PostgreSQLGeneration(TestCase):
         renamed.tables[0].name = "stock"
         renamed.tables[0].columns[0].name = "title"
         self.assertEqual(compare(renamed, table_design()).remaining_step_count, 2)
+
+    def test_only_routine_bodies_can_bind_query_parameters(self):
+        uid = "object_" + "1" * 32
+        self.assert_refused(
+            table_design("integer", column={"defaultExpression": "coalesce($1, 0)"}),
+            "items",
+        )
+        for collection, name, sql in (
+            ("types", "exact", "CREATE DOMAIN exact AS integer DEFAULT $1"),
+            ("types", "scalar", "CREATE DOMAIN scalar AS integer CHECK (VALUE > $1)"),
+            ("views", "saved", "SELECT $1::int AS value"),
+            (
+                "functions",
+                "f",
+                "CREATE FUNCTION f(i int DEFAULT $1) RETURNS int LANGUAGE SQL AS $$ SELECT $1; $$",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                data = dict(id=uid, definition=sql)
+                if collection == "views":
+                    data.update(name=name, kind="view")
+                self.assert_refused(
+                    SchemiiDesignContent.model_validate({collection: [data]}), name
+                )
+        for body in ("RETURN $1", "AS $$ SELECT $1; $$", "BEGIN ATOMIC SELECT $1; END"):
+            sql = f"CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql {body}"
+            design = SchemiiDesignContent.model_validate(
+                {"functions": [dict(id=uid, definition=sql)]}
+            )
+            self.assertIn(body, DIALECT.export_design(design, "sql"))
+            self.assertEqual(compare(design).remaining_step_count, 1)
 
     def test_routine_replacement_keeps_comments_and_requires_replace(self):
         def design(prefix, value):

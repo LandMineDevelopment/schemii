@@ -85,6 +85,20 @@ def _matches(node: dict[str, Any], kind: str, operation: str) -> bool:
     return any(tag in node for tag in _CREATE.get(kind, ()))
 
 
+def _unbound_parameter(statement: dict[str, Any]) -> bool:
+    """Only a routine's SQL body has positional arguments in generated DDL."""
+    pending: list[Any] = [statement]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if "ParamRef" in node:
+                return True
+            pending.extend(value for key, value in node.items() if key != "sql_body")
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False
+
+
 def checked_script(
     statements: Sequence[Statement | MigrationStep], *, operation: str
 ) -> str:
@@ -145,6 +159,8 @@ def checked_script(
                 item,
                 f"Expected one terminated PostgreSQL {item.object_kind} statement for {item.operation}.",
             )
+        if "$" in item.sql and _unbound_parameter(parsed[index]["stmt"]):
+            raise invalid(item, "This statement contains an unbound query parameter.")
         start = ends[index] + 1
     if len(parsed) != len(statements):
         raise invalid(statements[-1], "Unexpected additional statement.")
