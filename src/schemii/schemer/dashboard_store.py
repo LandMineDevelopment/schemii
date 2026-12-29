@@ -1,7 +1,7 @@
 """Owner-scoped dashboard repositories with optimistic concurrency."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from threading import RLock
+from itertools import islice
 import json
 import secrets
 from psycopg.types.json import Jsonb
@@ -36,11 +36,6 @@ def _check(request):
         raise DashboardLimitError("Dashboard configuration exceeds 1 MiB")
 
 
-def _writes_measure(request):
-    return (isinstance(request, DashboardUpdate) and bool(request.removed_measure_tile_ids)
-            or any("measure" in tile.model_fields_set for tile in request.tiles))
-
-
 def _check_pins(request, revision):
     if request.model_revision != revision or any(
         tile.measure and tile.measure.modelRevision != revision for tile in request.tiles
@@ -65,13 +60,12 @@ def _update(current, request):
 
 
 class InMemoryDashboardRepository:
-    def __init__(self, models=None):
+    def __init__(self, models):
         self._records = {}
         self._models = models
         # A composed memory store serializes parent deletion and dashboard insertion.
-        self._lock = models._lock if models is not None else RLock()
-        if models is not None:
-            models._dashboards = self
+        self._lock = models._lock
+        models._dashboards = self
 
     @staticmethod
     def _summary(item):
@@ -81,6 +75,11 @@ class InMemoryDashboardRepository:
         with self._lock:
             return [self._summary(v) if summary else v.model_copy(deep=True)
                     for (o, _), v in self._records.items() if o == owner]
+
+    def for_model(self, owner, model_id, limit):
+        with self._lock:
+            owned = (item for (o, _), item in self._records.items() if o == owner and item.model_id == model_id)
+            return [item.model_copy(deep=True) for item in islice(owned, limit)]
 
     def shared(self, keys, *, summary=False):
         with self._lock:
@@ -104,18 +103,13 @@ class InMemoryDashboardRepository:
             return self._record(owner, dashboard_id).model_copy(deep=True)
 
     def _check_model(self, owner, request):
-        if self._models is None:
-            raise ModelNotFoundError("Semantic model was not found")
         _check_pins(request, self._models.get(owner, request.model_id).revision)
 
     def create(self, owner, request):
         request = DashboardCreate.model_validate(request)
         _check(request)
         with self._lock:
-            if _writes_measure(request):
-                self._check_model(owner, request)
-            elif self._models is not None:
-                self._models.get(owner, request.model_id)
+            self._check_model(owner, request)
             if len(self.list(owner)) >= 100:
                 raise DashboardLimitError("Dashboard limit of 100 reached")
             now = datetime.now(timezone.utc)
@@ -130,8 +124,7 @@ class InMemoryDashboardRepository:
         with self._lock:
             current = self.get(owner, dashboard_id)
             updated = _update(current, request)
-            if _writes_measure(request):
-                self._check_model(owner, request)
+            self._check_model(owner, request)
             if check_sources is not None:
                 check_sources()
             self._records[owner, dashboard_id] = updated.model_copy(deep=True)
@@ -185,6 +178,12 @@ class PostgresDashboardRepository:
                            (owner,))
             return [model.model_validate(row) for row in cursor.fetchall()]
 
+    def for_model(self, owner, model_id, limit):
+        with self._transaction() as cursor:
+            cursor.execute("""SELECT * FROM schemer.dashboards WHERE owner_id=%s AND model_id=%s
+                              ORDER BY created_at,id LIMIT %s""", (owner, model_id, limit))
+            return [Dashboard.model_validate(row) for row in cursor.fetchall()]
+
     def shared(self, keys, *, summary=False):
         """Match exact granted pairs in grant order, skipping deleted dashboards."""
         if not keys:
@@ -206,15 +205,13 @@ class PostgresDashboardRepository:
 
     @staticmethod
     def _lock_model(cursor, owner, request):
-        # KEY SHARE prevents deletion but permits a concurrent revision change.
-        lock = "FOR SHARE" if _writes_measure(request) else "FOR KEY SHARE"
-        cursor.execute(f"SELECT revision FROM schemoo.models WHERE owner_id=%s AND id=%s {lock}",
+        # Inline fields and named measures both depend on the reviewed revision.
+        cursor.execute("SELECT revision FROM schemoo.models WHERE owner_id=%s AND id=%s FOR SHARE",
                        (owner, request.model_id))
         row = cursor.fetchone()
         if row is None:
             raise ModelNotFoundError("Semantic model was not found")
-        if _writes_measure(request):
-            _check_pins(request, row["revision"])
+        _check_pins(request, row["revision"])
 
     def create(self, owner, request):
         request = DashboardCreate.model_validate(request)
@@ -238,8 +235,7 @@ class PostgresDashboardRepository:
         request = DashboardUpdate.model_validate(request)
         _check(request)
         with self._transaction() as cursor:
-            if _writes_measure(request):
-                self._lock_model(cursor, owner, request)
+            self._lock_model(cursor, owner, request)
             updated = _update(self._row(cursor, owner, dashboard_id, True), request)
             if check_sources is not None:
                 check_sources(cursor=cursor)
