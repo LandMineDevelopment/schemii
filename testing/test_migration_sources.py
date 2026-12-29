@@ -173,6 +173,36 @@ class MigrationSources(TestCase):
 
 
 class NamespaceBinding(TestCase):
+    def test_catalog_shadowing_requires_an_explicit_source(self):
+        from testing.test_postgres_dependencies import design_type, export, review, view
+
+        design = table_design("name")
+        design.tables[0].name = "pg_class"
+        design.tables[0].columns[0].name = "relname"
+        query = view(1, "names", "SELECT relname FROM pg_class")
+        design.views = [query]
+        with self.assertRaisesRegex(DesignValidationError, "views.names.*pg_class"):
+            export(design)
+        rejected = review(design)
+        self.assertFalse(rejected.steps)
+        self.assertEqual(rejected.blockers[0].object_path, "views.names")
+        self.assertIn(query.definition, DIALECT.export_design(design, "json"))
+        for source in (
+            "SELECT relname FROM books.pg_class",
+            "SELECT relname FROM pg_catalog.pg_class",
+            "WITH pg_class AS (SELECT 'ok' AS relname) SELECT relname FROM pg_class",
+        ):
+            query.definition = source
+            self.assertIn(source, export(design))
+            self.assertFalse(review(design).blockers)
+
+        design = table_design("text")
+        design.types = [design_type(1, "CREATE TYPE text AS ENUM ('ready')")]
+        with self.assertRaisesRegex(DesignValidationError, "items.*text"):
+            export(design)
+        design.tables[0].columns[0].data_type = "pg_catalog.text"
+        self.assertIn("pg_catalog.text", export(design))
+
     def test_only_owned_declarations_are_qualified(self):
         from testing.test_postgres_dependencies import review
 

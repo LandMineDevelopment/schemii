@@ -161,7 +161,8 @@ def export_design(
             instructions = (
                 f"Destination schema {schema} must exist and be writable.\n"
                 "Run the complete script in a fresh session outside a transaction.\n"
-                "Review explicit references to other schemas before running."
+                "Review explicit references to other schemas before running.\n"
+                "Quoted routine bodies retain their own or the caller's search path at execution."
             )
             header += "".join(f"-- {line}\n" for line in instructions.splitlines())
         content = header + ("\n" + sql if sql.strip() else "")

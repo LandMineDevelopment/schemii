@@ -69,6 +69,7 @@ class ObjectDependencies:
     relations: set[str] = field(default_factory=set)
     external: set[str] = field(default_factory=set)
     unsupported: str | None = None
+    ambiguous: str | None = None
 
 
 class Dependencies:
@@ -144,14 +145,16 @@ class Dependencies:
         def resolve(kind: str, parts: tuple[str, ...]) -> None:
             name = parts[-1]
             if len(parts) == 1 or parts[-2] == self.namespace:
-                if kind == "relation":
-                    uses.relations.add(name)
-                    if name in self.relations:
-                        return
-                else:
-                    uses.types.add(name)
-                    if name in self.types or name in self.relations:
-                        return
+                (uses.relations if kind == "relation" else uses.types).add(name)
+                if name in self.relations or (kind == "type" and name in self.types):
+                    # pg_catalog precedes the destination. Offline generation
+                    # cannot tell which pg_* names exist on the target version.
+                    if len(parts) == 1 and (
+                        name.startswith("pg_")
+                        or (kind == "type" and is_catalog_type(name))
+                    ):
+                        uses.ambiguous = min(uses.ambiguous or name, name)
+                    return
             if kind == "type" and (
                 (
                     len(parts) == 1
@@ -383,6 +386,12 @@ class Dependencies:
             graph[view.name] = self.views & (uses.types | uses.relations)
         self.view_order = _order(graph, "views")
         for owner in self.objects.values():
+            if owner.ambiguous:
+                raise DesignValidationError(
+                    f"Cannot generate SQL for {owner.path}. Qualify {owner.ambiguous} "
+                    "with its schema to distinguish it from a pg_catalog object.",
+                    details={"object": owner.path, "code": "ambiguous_binding"},
+                )
             index_refs = owner.relations & self.indexes
             if index_refs:
                 raise DesignValidationError(

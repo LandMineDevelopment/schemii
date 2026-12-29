@@ -83,8 +83,10 @@ TYPES_QUERY = """
                            ELSE ''
                        END,
                        CASE
+                           WHEN t.typdefaultbin IS NOT NULL
+                           THEN ' DEFAULT ' || pg_catalog.pg_get_expr(t.typdefaultbin, 0)
                            WHEN t.typdefault IS NOT NULL
-                           THEN ' DEFAULT ' || t.typdefault
+                           THEN ' DEFAULT ' || pg_catalog.quote_literal(t.typdefault)
                            ELSE ''
                        END,
                        CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END,

@@ -59,13 +59,19 @@ CREATE TABLE ddl_refusal.unsafe(
 );
 CREATE UNIQUE INDEX unique_id ON ddl_refusal.unsafe(id) NULLS NOT DISTINCT;
 
+-- typdefault can cache an unqualified display name while public is visible.
+SET LOCAL search_path TO public;
+CREATE DOMAIN ddl_source.token AS text DEFAULT public.marker();
 SET LOCAL search_path TO ddl_source, pg_temp;
+CREATE TABLE pg_class(relname name);
+CREATE VIEW local_names AS SELECT relname FROM ddl_source.pg_class;
 CREATE TYPE "z  Case" AS ENUM ('draft', 'ready');
 CREATE DOMAIN a_phase AS "z  Case";
 CREATE TABLE items(id integer PRIMARY KEY, label text NOT NULL DEFAULT 'Hello');
 CREATE TABLE details(
     item_id integer NOT NULL,
     phase a_phase,
+    note token,
     original "z  Case",
     caption text DEFAULT 'Go; now',
     doubled integer GENERATED ALWAYS AS (item_id * 2) STORED,
@@ -93,7 +99,19 @@ def independent_facts(db, namespace):
     assert rows("SELECT id, label FROM {}.items") == [(7, "Hello")]
     assert rows("SELECT * FROM {}.a_down") == [(7, "local", "external")]
     assert rows("""INSERT INTO {}.details(item_id, phase, original) VALUES (7,'draft','ready')
-                   RETURNING caption, doubled""") == [("Go; now", 14)]
+                   RETURNING caption, doubled, note""") == [("Go; now", 14, "decoy")]
+    # Check the actual bound OIDs, independently of the deparsed SQL.
+    assert rows("""
+        SELECT d.refobjid = '{0}.pg_class'::regclass
+        FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_depend d ON d.objid = r.oid
+        WHERE r.ev_class = '{0}.local_names'::regclass AND d.classid = 'pg_rewrite'::regclass
+          AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0
+    """) == [(True,)]
+    assert rows("""
+        SELECT refobjid = 'public.marker()'::regprocedure FROM pg_catalog.pg_depend
+        WHERE classid = 'pg_type'::regclass AND objid = '{}.token'::regtype
+          AND refclassid = 'pg_proc'::regclass
+    """) == [(True,)]
     assert db.execute(
         """
         SELECT c.relname, t.tgname, p.proname, p.pronamespace=n.oid
@@ -295,11 +313,17 @@ def exercise(db, request, connections, actor, profile, timings):
                 assert feature in reasons["ddl_refusal.unsafe." + name]
             assert dialect.dump_schema(unsupported) == before
 
-    def desired_from(baseline):
+    def desired_from(baseline, destination):
         desired, warnings, complete = catalog_design(
             source, SchemiiDesignContent.model_validate(baseline)
         )
         assert complete and not warnings
+        # Rebind this explicitly local read only. External references stay put.
+        names = next(v for v in desired.views if v.name == "local_names")
+        assert "ddl_source.pg_class" in names.definition
+        names.definition = names.definition.replace(
+            "ddl_source.pg_class", f'"{destination}".pg_class'
+        )
         label = next(c for t in desired.tables for c in t.columns if c.name == "label")
         label.default_expression = "'Hello'"
         return desired
@@ -307,7 +331,7 @@ def exercise(db, request, connections, actor, profile, timings):
     with stage(timings, "export"):
         path, initial = open_workspace(EMPTY)
         assert not initial["content"]["tables"]
-        desired = desired_from(initial["content"])
+        desired = desired_from(initial["content"], EMPTY)
         revision = save(path, initial["revision"], desired)
         body = dict(expectedDesignRevision=revision)
         script = request("POST", path + "/design/exports", body)["content"]
@@ -330,7 +354,7 @@ def exercise(db, request, connections, actor, profile, timings):
 
     with stage(timings, "rollback"):
         path, initial = open_workspace(EXISTING)
-        desired = desired_from(initial["content"])
+        desired = desired_from(initial["content"], EXISTING)
         bad = desired.model_copy(deep=True)
         bad.views.append(
             DesignView(
