@@ -45,6 +45,7 @@ export function draftDefinition(draft) {
   return { root: draft.defaultRoot ?? draft.root, nodes: draft.nodes.map(({ x, y, ...node }) => node),
     edges: draft.edges, scopes: draft.scopes,
     ...(draft.measures !== undefined ? { measures: draft.measures } : {}),
+    ...(draft.calculations !== undefined ? { calculations: draft.calculations } : {}),
     ...(draft.sourceContract !== undefined ? { sourceContract: draft.sourceContract } : {}),
     ...(draft.exposedFields !== undefined ? { exposedFields: draft.exposedFields } : {}) };
 }

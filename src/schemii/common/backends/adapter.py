@@ -114,6 +114,12 @@ class AnalyticsDialect(Dialect, Protocol):
 
     def exact_numeric(self, expr: exp.Expression) -> exp.Expression: ...
 
+    def measure_ratio(
+        self, numerator: exp.Expression, denominator: exp.Expression
+    ) -> exp.Expression:
+        """Divide completed aggregates, preserving fractions and NULL for a zero divisor."""
+        ...
+
     def ordered_value(self, expr: exp.Expression, kind: str) -> exp.Expression: ...
 
     def contains_date(
@@ -123,6 +129,19 @@ class AnalyticsDialect(Dialect, Protocol):
     def list_aggregate(
         self, expr: exp.Expression, delimiter: exp.Expression, *, distinct: bool
     ) -> exp.Expression: ...
+
+
+def numeric_ratio(numerator: exp.Expression, denominator: exp.Expression) -> exp.Expression:
+    """For dialects with fractional division and ordered numeric infinity/NaN."""
+    from sqlglot import exp
+
+    quotient = exp.Div(
+        this=numerator.copy(),
+        expression=exp.Nullif(this=denominator.copy(), expression=exp.Literal.number(0)),
+        typed=True,
+    )
+    finite = exp.LT(this=exp.Abs(this=quotient.copy()), expression=exp.Literal.string("Infinity"))
+    return exp.Case(ifs=[exp.If(this=finite, true=quotient)])
 
 
 @runtime_checkable

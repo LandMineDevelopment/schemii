@@ -170,7 +170,7 @@ def _duplicate_snapshot(source, previews, request, document_limit):
         "updated_at": now + timedelta(microseconds=index)}) for index, preview in enumerate(previews)]
     # Only a current pin identifies the snapshot being copied. In particular,
     # a stale pin to revision 1 must never become current on a new model.
-    visible = {m.id for m in model.definition.measures if m.visibility == "visible"}
+    visible = {m.id for m in model.definition.named_measures if m.visibility == "visible"}
     for item in [model, *copies]:
         if pin := item.explore.measure:
             if pin.modelRevision != source.revision or pin.id not in visible:

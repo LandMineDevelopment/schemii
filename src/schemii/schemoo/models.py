@@ -227,15 +227,13 @@ class ModelScope(Contract):
         return value
 
 
-class SelectedField(Contract):
-    table: Identifier
-    column: Identifier
-    aggregate: Literal["none", "count", "count_distinct", "sum", "avg", "min", "max"] = "none"
-
-
 class MeasureField(Contract):
     table: Identifier
     column: Identifier
+
+
+class SelectedField(MeasureField):
+    aggregate: Literal["none", "count", "count_distinct", "sum", "avg", "min", "max"] = "none"
 
 
 class MeasureInput(MeasureField):
@@ -250,12 +248,24 @@ class MeasureReference(Contract):
     modelRevision: int = Field(ge=1, strict=True)
 
 
-class ModelMeasure(Contract):
-    """One physical fact occurrence, identified by the input alias and ordered key."""
-
+class NamedMeasure(Contract):
     id: MeasureId
     label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")]
     visibility: Literal["visible", "hidden"]
+    units: str = Field(default="", max_length=64, pattern=r"^[^\x00]*$")
+    displayFormat: Literal["auto", "number", "percent"] = "auto"
+
+
+class ModelCalculation(NamedMeasure):
+    operation: Literal["ratio", "percent_of_total"]
+    numeratorId: MeasureId
+    denominatorId: MeasureId
+    denominatorGrain: Literal["group", "total"]
+    filterScope: Literal["filtered"]
+
+
+class ModelMeasure(NamedMeasure):
+    """One physical fact occurrence, identified by the input alias and ordered key."""
     input: MeasureInput
     factKey: list[Identifier] = Field(min_length=1, max_length=32)
     aggregate: Literal["count", "count_distinct", "sum", "avg", "min", "max"]
@@ -263,8 +273,6 @@ class ModelMeasure(Contract):
     requiredScopeIds: list[Identifier] = Field(default_factory=list, max_length=20)
     timeField: MeasureField | None = None
     additivity: Literal["additive", "non_additive"]
-    units: str = Field(default="", max_length=64, pattern=r"^[^\x00]*$")
-    displayFormat: Literal["auto", "number", "percent"] = "auto"
 
     @model_validator(mode="after")
     def distinct_bindings(self):
@@ -295,20 +303,24 @@ class ModelGraph(Contract):
 
 class ModelDefinition(ModelGraph):
     measures: list[ModelMeasure] = Field(default_factory=list, max_length=100)
+    calculations: list[ModelCalculation] = Field(default_factory=list, max_length=100)
+
+    @property
+    def named_measures(self):
+        return (*self.measures, *self.calculations)
 
     @model_validator(mode="after")
     def unique_measures(self):
-        if len({measure.id for measure in self.measures}) != len(self.measures):
+        if len({m.id for m in self.named_measures}) != len(self.named_measures):
             raise ValueError("Duplicate measure IDs are not allowed.")
         return self
 
     @model_serializer(mode="wrap")
     def serialize_definition(self, handler):
-        # Old editors compare their draft with the entire saved document.
-        # Keep an explicit [] on update requests distinct from omission.
         data = handler(self)
-        if not self.measures and "measures" not in self.model_fields_set:
-            data.pop("measures", None)
+        for key in ("measures", "calculations"):
+            if not data.get(key) and key not in self.model_fields_set:
+                data.pop(key, None)
         return data
 
 

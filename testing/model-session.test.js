@@ -54,7 +54,10 @@ test("a superseded source lookup cannot replace the selected model or its permis
 test("a layout save keeps the live editor, a later Explore conflict keeps the accepted definition and unsaved draft", async t => {
   const measures = [{ id: "notes", label: "Notes", visibility: "visible", aggregate: "count",
     input: { table: "notes", column: "id", family: "integer" }, factKey: ["id"], additivity: "additive" }];
-  let saved = { ...created, definition: { ...created.definition, measures } };
+  const calculations = [{ id: "share", label: "Share of notes", visibility: "visible",
+    operation: "percent_of_total", numeratorId: "notes", denominatorId: "notes",
+    denominatorGrain: "total", filterScope: "filtered", displayFormat: "percent", units: "" }];
+  let saved = { ...created, definition: { ...created.definition, measures, calculations } };
   const session = await editor(saved);
   assert.equal(session.dirty(saved.name), false);
   const { draft } = session;
@@ -80,6 +83,7 @@ test("a layout save keeps the live editor, a later Explore conflict keeps the ac
   assert.deepEqual(writes, [["layout", 5], ["current", 3], ["explore", 7]]);
   assert.equal(session.model.revision, 4);
   assert.deepEqual(session.model.definition.measures, measures);
+  assert.deepEqual(session.model.definition.calculations, calculations);
   assert.equal(session.model.definition.exposedFields.length, 1);
   assert.equal(session.definitionDirty("Public notes"), false);
   assert.equal(session.conflicted, true);

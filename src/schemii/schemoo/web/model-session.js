@@ -50,7 +50,9 @@ export function createModelSession() {
 
   function replace(factory) {
     const next = factory(catalog);
-    if (draft.measures && !next.measures) next.measures = draft.measures;
+    for (const key of ["measures", "calculations"]) {
+      if (draft[key] && !next[key]) next[key] = draft[key];
+    }
     ensureAliasConnections(next, catalog);
     draft = next;
   }
