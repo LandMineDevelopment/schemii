@@ -182,7 +182,17 @@ test("choose one field in a wide source before creating, then reopen without imp
     await expect(page.getByLabel("sale_total", { exact: true })).toBeChecked();
   }
   assert(!api.calls.includes("POST /models"));
+  const deliver = Promise.withResolvers();
+  await page.route("**/schemoo/models", async route => {
+    await deliver.promise;
+    await route.fallback();
+  }, { times: 1 });
   await create.click();
+  await expect($("#library-content")).toContainText("Creating model…");
+  await page.keyboard.press("Escape");
+  await expect($("#model-library")).toBeVisible();
+  await expect($("#close-model-library")).toBeDisabled();
+  deliver.resolve();
   await expect($("#model-library")).toBeHidden();
   const { definition, explore } = api.models[0];
   assert.deepEqual(definition.nodes.map(n => n.table), ["line_items"]);
@@ -234,12 +244,53 @@ test("idle, missing sources, denied access, pending and cancelled model opens st
   pending.resolve();
   await expect(graph).toHaveText(idle);
   await expect($("#open-models")).toBeFocused();
-  await page.route(path, route => route.fulfill(denied));
+  api.connection.actions = ["model_read", "inspect_readable"];
+  const release = Promise.withResolvers();
+  await page.route(path, async route => {
+    await release.promise;
+    await route.fulfill(denied);
+  });
   await $("#open-models").click();
+  await chooseSource();
+  const inspectButton = $(".model-create-form button[type=submit]");
+  await expect(inspectButton).toBeEnabled();
   await $(".model-option").click();
+  await expect(graph).toHaveText("Opening model…");
+  await expect(inspectButton).toBeDisabled();
+  release.resolve();
   await expect(graph).toContainText("access denied");
+  await expect(inspectButton).toBeEnabled();
   await expect($("#library-content [role=alert]")).toHaveText("Access denied");
   await page.keyboard.press("Escape");
   await expect($("#open-models")).toBeFocused();
   await expect($("#save-model")).toBeDisabled();
+});
+
+test("replacing a missing source keeps matching fields and saves without obsolete outputs", async t => {
+  const { page, api, $, chooseSource, create } = await editor(t, { tables: [table("old", ["price", "id"])] });
+  await page.goto("https://model.invalid/schemoo");
+  await chooseSource();
+  await create();
+  api.catalog.tables = [table("new", ["id", "total"])];
+  await $("#reload-model").click();
+  await expect($("#sources button small")).toHaveText("2 / 0");
+  await $(".sc-node-name").click();
+  const replacement = page.getByRole("combobox", { name: "Replacement source table" });
+  await replacement.click();
+  await page.getByRole("option", { name: "new", exact: true }).click();
+  await expect($("#error")).toContainText("price");
+  const model = api.models[0];
+  const path = "**/schemoo/models/current";
+  for (const [suffix, key, revision] of [["", "definition", "revision"], ["/explore", "explore", "exploreRevision"]]) {
+    await page.route(path + suffix, async route => {
+      model[key] = route.request().postDataJSON()[key];
+      model[revision]++;
+      await route.fulfill({ json: model });
+    });
+  }
+  await $("#save-model").click();
+  await expect($("#draft-status")).toContainText("Saved");
+  assert.equal(model.definition.nodes[0].table, "new");
+  assert.deepEqual(model.definition.exposedFields.map(f => f.column), ["id"]);
+  assert.deepEqual(model.explore.fields, []);
 });

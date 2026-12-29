@@ -7,12 +7,13 @@ const edgeKey = (relationshipId, source, target) => JSON.stringify([relationship
  *  Only remove obsolete output choices from the editable draft. Keep the saved
  *  baseline, missing nodes and predicates for review before a deliberate save.
  */
-export function reconcileSourceCatalog(draft, catalog) {
+export function reconcileSourceCatalog(draft, catalog, occurrence) {
   const tables = new Map(catalog.tables.map(table => [table.name, table]));
   const nodes = new Map(draft.nodes.map(node => [node.id, node]));
   const live = new Map();
   const missing = new Set();
   function available(field) {
+    if (occurrence && field.table !== occurrence) return true;
     const node = nodes.get(field.table);
     if (!node || node.derivation || !tables.has(node.table)) return true;
     if (!live.has(node.table)) live.set(node.table, new Set(tables.get(node.table).columns.map(c => c.name)));

@@ -237,7 +237,7 @@ function openLibrary() {
   return openModelLibrary(loadConfirmedModel, {
     confirmOpen: confirmModelOpen,
     onAssistant: () => assistant.open(),
-    canDelete: () => !busy && !saving && !session.opening && !previewLibrary.isPending(),
+    canWrite: () => !busy && !saving && !session.opening && !previewLibrary.isPending(),
     onDeleted: deleted => { if (deleted.id === session.model?.id) clearDeletedModel(); },
   });
 }

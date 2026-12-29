@@ -11,7 +11,7 @@ import { conditionSummary } from "./derived-conditions.js";
 import { createIconButton } from "#common/ui.js";
 import { filtersAffectingNode } from "./model-filter-links.js";
 import { exposedFields, setFieldExposure, inheritAliasExposure } from "./model-state.js";
-import { acceptSourceIssue, ensureSourceConnections } from "./source-reconciliation.js";
+import { acceptSourceIssue, ensureSourceConnections, reconcileSourceCatalog } from "./source-reconciliation.js";
 
 const $ = id => document.getElementById(id);
 
@@ -157,7 +157,13 @@ export function createModelInspector({ draft, catalog, canvas, outline, validati
       if (!catalog.tables.some(t => t.name === node.table)) {
         host.append(element("p", { className:"warning", text:"This source table is unavailable. Choose its intended replacement; columns and relationships will be validated, not guessed." }),
           modelSelect("Replacement source table", [["", "Choose replacement source"], ...catalog.tables.map(t => [t.name,t.name])], "", value => {
-            if (!value) return; node.table=value; ensureAliasConnections(draft,catalog,node.id); refreshForms(); changed();
+            if (!value) return;
+            node.table = value;
+            const notice = reconcileSourceCatalog(draft, catalog, node.id);
+            ensureAliasConnections(draft, catalog, node.id);
+            refreshForms();
+            changed();
+            showError(notice);
           }));
       }
       const label = element("input", { attrs: { "aria-label": "Object label", maxlength: 100 } }); label.value = node.label;

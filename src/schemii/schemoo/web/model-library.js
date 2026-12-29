@@ -36,7 +36,7 @@ export function refreshModelLibraryActions() {
   for (const refresh of refreshActions) refresh();
 }
 export async function openModelLibrary(onOpen, options = {}) {
-  const { confirmOpen = () => true, onDeleted = () => {}, canDelete = () => true, onAssistant = null } = options;
+  const { confirmOpen = () => true, onDeleted = () => {}, canWrite = () => true, onAssistant = null } = options;
   libraryRequest?.abort();
   libraryRequest = new AbortController();
   const { signal } = libraryRequest;
@@ -123,14 +123,14 @@ export async function openModelLibrary(onOpen, options = {}) {
       remove.title = `Delete model ${model.name}`;
       const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
       const refreshRow = () => {
-        remove.disabled = duplicate.disabled = !canDelete(model);
+        remove.disabled = duplicate.disabled = !canWrite(model);
       };
       refreshRow();
       refreshActions.add(refreshRow);
       const row = element("div", { className: "model-list-row" }, [button, duplicate, remove]);
       let copying = false;
       duplicate.onclick = async () => {
-        if (copying || !canDelete(model)) return;
+        if (copying || !canWrite(model)) return;
         // Keep the invoking button focusable so closing the naming dialog
         // restores keyboard focus. The modal and guard prevent re-entry.
         const ticket = selection;
@@ -145,7 +145,7 @@ export async function openModelLibrary(onOpen, options = {}) {
           await namedAction({ title: "Duplicate model", initial, inputLabel: "New model name", submitLabel: "Create copy", busyLabel: "Copying…", allowRetry: false,
             description: "Creates an independent copy of the saved model, aliases, filters, calculations, layout, working preview, and saved previews. Save pending edits first. The copy uses the same connection and excludes source data, credentials, results, and chat history.",
             onSave: async name => {
-              if (!canDelete(model)) throw new Error("Wait for the current operation to finish, then reopen this dialog.");
+              if (!canWrite(model)) throw new Error("Wait for the current operation to finish, then reopen this dialog.");
               try {
                 copied = await requestJson(`${API}/models/${encodeURIComponent(model.id)}/duplicate`, { method: "POST", body: {
                   name, expectedRevision: model.revision, expectedLayoutRevision: model.layoutRevision, expectedExploreRevision: model.exploreRevision,
@@ -159,12 +159,12 @@ export async function openModelLibrary(onOpen, options = {}) {
           if (copied) await showSaved(copied, ticket);
         } catch (error) {
           if (!signal.aborted && ticket === selection) status.textContent = error.message;
-        } finally { copying = false; duplicate.disabled = !canDelete(model); }
+        } finally { copying = false; duplicate.disabled = !canWrite(model); }
       };
       let deleting = false;
       button.onclick = () => choose(model);
       remove.onclick = async () => {
-        if (!canDelete(model) || remove.disabled || deleting) return;
+        if (!canWrite(model) || remove.disabled || deleting) return;
         deleting = true;
         try {
           if (!await confirmModelDeletion(model)) return;
@@ -175,7 +175,7 @@ export async function openModelLibrary(onOpen, options = {}) {
           await onDeleted(model);
           if (dialog.open) (list.querySelector("button") || refresh).focus();
         } catch (error) { status.textContent = error.message; }
-        finally { deleting = false; remove.disabled = !canDelete(model); }
+        finally { deleting = false; remove.disabled = !canWrite(model); }
       };
       return row;
     }
@@ -198,10 +198,13 @@ export async function openModelLibrary(onOpen, options = {}) {
     name.oninput = () => name.setCustomValidity("");
     let source, namespace = "", namespaceRequest;
     const namespaceHost = element("div");
-    const create = element("button", { type: "submit", className: "ui-button primary", text: "Choose tables and fields" }); create.disabled = true;
+    const create = element("button", { type: "submit", className: "ui-button primary", text: "Choose tables and fields" });
+    const refreshCreate = () => { create.disabled = !namespace || !canWrite(); };
+    refreshActions.add(refreshCreate);
+    refreshCreate();
     const connection = modelSelect("Source connection", [["", "Choose connection"], ...sourceChoices(connections)], "", async value => {
       source = connections.find(item => item.profile.id === value);
-      namespace = ""; create.disabled = true;
+      namespace = ""; refreshCreate();
       namespaceRequest?.abort();
       status.textContent = "";
       disposeSelects(namespaceHost); namespaceHost.replaceChildren();
@@ -209,7 +212,7 @@ export async function openModelLibrary(onOpen, options = {}) {
       if (source.namespace) {
         namespace = source.namespace;
         namespaceHost.append(element("p", { className: "hint", text: `Schema · ${namespace}` }));
-        create.disabled = false;
+        refreshCreate();
         return;
       }
       namespaceRequest = new AbortController();
@@ -221,14 +224,14 @@ export async function openModelLibrary(onOpen, options = {}) {
         if (data.connectionId !== value || data.connectionRevision !== source.profile.revision)
           throw new Error("This connection changed. Refresh models and choose the source again.");
         const available = data.namespaces.filter(n => !n.system);
-        namespaceHost.append(modelSelect("Source schema", [["", "Choose schema"], ...available.map(n => [n.name, n.name])], "", value => { namespace = value; create.disabled = !namespace; }));
+        namespaceHost.append(modelSelect("Source schema", [["", "Choose schema"], ...available.map(n => [n.name, n.name])], "", value => { namespace = value; refreshCreate(); }));
         status.textContent = available.length ? "" : "No accessible non-system schemas on this connection.";
       } catch (error) { if (!lookup.aborted) status.textContent = error.message; }
     });
     form.append(element("h3", { text: "Create a model" }), element("label", { className: "stack" }, ["Model name", name]), element("label", { className: "stack" }, ["Connection", connection]), namespaceHost, create);
     form.onsubmit = async event => {
       event.preventDefault();
-      if (form.inert || !source || !namespace) return;
+      if (form.inert || create.disabled || !source || !namespace || !canWrite()) return;
       if (!name.value.trim()) {
         name.setCustomValidity("Enter a model name with at least one non-space character.");
         name.reportValidity();
@@ -268,6 +271,12 @@ export async function openModelLibrary(onOpen, options = {}) {
           picker.inert = true;
           alert.textContent = "";
           status.textContent = "Creating model…";
+          // A create cannot be cancelled after dispatch. Keep its outcome
+          // visible until we can open the saved model or offer recovery.
+          const close = document.getElementById("close-model-library");
+          const keepOpen = event => event.preventDefault();
+          close.disabled = true;
+          dialog.addEventListener("cancel", keepOpen);
           try {
             const model = await requestJson(`${API}/models`, { method: "POST", body, timeoutMs: 30000 });
             if (!current()) return;
@@ -287,7 +296,10 @@ export async function openModelLibrary(onOpen, options = {}) {
               alert.textContent = error.message;
             }
             dialog.scrollTop = 0;
-          } finally { picker.inert = false; }
+          } finally {
+            dialog.removeEventListener("cancel", keepOpen);
+            close.disabled = picker.inert = false;
+          }
         }
       } catch (error) {
         if (!current()) return;
