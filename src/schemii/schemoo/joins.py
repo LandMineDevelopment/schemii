@@ -156,6 +156,17 @@ def multiplying_relationships(model, graph, contributor: str) -> list[dict]:
     return relationships
 
 
+def matching_branches(conditions, parents, visible):
+    """Keep one witness per hidden branch without joining unrelated branches."""
+    branches: dict[str, list[dict]] = {}
+    for item in conditions:
+        node = item["table"]
+        while node not in visible and (parent := parents[node]) and parent[0] not in visible:
+            node = parent[0]
+        branches.setdefault(node, []).append(item)
+    return branches.values()
+
+
 def refuse_repetition(operation, label, relationship):
     path = " → ".join(item["label"] for item in relationship["path"])
     if operation is None:

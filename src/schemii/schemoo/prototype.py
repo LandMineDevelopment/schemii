@@ -8,7 +8,7 @@ from sqlglot import exp
 
 from .catalog import ModelCatalog
 from .join_types import validate_join_types
-from .joins import multiplying_relationships, refuse_repetition, resolve_edges, validate_summary_grain
+from .joins import matching_branches, multiplying_relationships, refuse_repetition, resolve_edges, validate_summary_grain
 from .query import GeneratedQuery, aggregate as aggregate_field, calculated, filter_values, predicate, validate_scalar
 from .models import Condition
 
@@ -648,18 +648,11 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
                 predicate(item, None, [], model.dialect)  # Validate without adding unused binds.
         scope_joins = retained
     outer = selected | scope_joins
-    # One witness per hidden branch keeps matching model conditions on
-    # the same row without cross-joining unrelated branches. Explicit
-    # report EXISTS groups remain independent, even on the same alias.
     visible = outer if validated.scope_outer_nodes is None else outer.intersection(validated.scope_outer_nodes)
-    branches: dict[str, list[dict]] = {}
-    for item in scope_participation.matching:
-        node = item["table"]
-        while node not in visible and (parent := parents[node]) and parent[0] not in visible:
-            node = parent[0]
-        branches.setdefault(node, []).append(item)
+    # Explicit report EXISTS groups remain independent, even on the same alias.
+    branches = matching_branches(scope_participation.matching, parents, visible)
     existence = list(validated.existence)
-    existence.extend(("required", conditions) for conditions in branches.values())
+    existence.extend(("required", conditions) for conditions in branches)
     aliases = {node: f"t{index}" for index, node in enumerate(node for node in parents if node in outer)}
     for node in outer:
         if node in model.derived and model.derived[node]["kind"] == "row":
