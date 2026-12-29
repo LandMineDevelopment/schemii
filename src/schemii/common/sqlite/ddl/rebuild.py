@@ -14,6 +14,7 @@ from schemii.common.backends.design import DefinitionDesign, DefinitionError
 from schemii.common.backends.files import (
     MAX_BYTES,
     MAX_STEPS,
+    RebuildBlocker,
     Row,
     WorkingError,
 )
@@ -72,9 +73,9 @@ def validate(design: DefinitionDesign, budget: ReadBudget) -> SQLiteDesignDocume
     return desired
 
 
-def _require(condition: object) -> None:
+def _require(condition: object, reason: RebuildBlocker | None = None) -> None:
     if not condition:
-        raise WorkingError("working_denied")
+        raise WorkingError("working_denied", rebuild=reason)
 
 
 def _plain(table: SQLiteObject) -> None:
@@ -83,23 +84,23 @@ def _plain(table: SQLiteObject) -> None:
     PRAGMA alone cannot see CHECK, ON CONFLICT, collations or AUTOINCREMENT.
     Accept no extra tokens, including table constraints or replacement clauses.
     """
+    plain = RebuildBlocker.PLAIN
     _require(
-        table.kind == "table" and table.sql and table.columns and not table.virtual
+        table.kind == "table" and table.sql and table.columns and not table.virtual,
+        plain,
     )
-    _require(
-        table.foreign_keys == ()
-        and table.indexes == ()
-        and table.without_rowid is False
-    )
-    _require(table.strict is not None and not table.warnings)
+    _require(table.foreign_keys == (), RebuildBlocker.REFERENCE)
+    _require(table.indexes == (), RebuildBlocker.INDEX)
+    _require(table.without_rowid is False, RebuildBlocker.KEY)
+    _require(table.strict is not None and not table.warnings, plain)
     tokens = iter(definition_tokens(table.sql or "", 0))
 
     def word(expected: str) -> None:
-        _require(_fold(next(tokens, "")) == expected)
+        _require(_fold(next(tokens, "")) == expected, plain)
 
     def name(expected: str) -> None:
         token = next(tokens, "")
-        _require(token and expected and identifier(token) == expected)
+        _require(token and expected and identifier(token) == expected, plain)
 
     word("CREATE")
     word("TABLE")
@@ -110,13 +111,17 @@ def _plain(table: SQLiteObject) -> None:
             word(",")
         name(column.name)
         kind = _fold(column.declared_type)
-        _require(kind in _TYPES and column.affinity == kind)
+        _require(kind in _TYPES and column.affinity == kind, plain)
         _require(
-            not column.hidden and column.default_sql is None and column.cid == index
+            not column.hidden and column.default_sql is None and column.cid == index,
+            plain,
         )
         word(kind)
         if column.primary_key_position:
-            _require(kind == "INTEGER" and column.primary_key_position == 1)
+            _require(
+                kind == "INTEGER" and column.primary_key_position == 1,
+                RebuildBlocker.KEY,
+            )
             word("PRIMARY")
             word("KEY")
         if column.not_null:
@@ -125,7 +130,7 @@ def _plain(table: SQLiteObject) -> None:
     word(")")
     if table.strict:
         word("STRICT")
-    _require(next(tokens, None) is None)
+    _require(next(tokens, None) is None, plain)
 
 
 def _mapping(
@@ -137,34 +142,41 @@ def _mapping(
     original.definitions()
     _require(
         original.warnings == desired.warnings
-        and len(original.objects) == len(desired.objects)
+        and len(original.objects) == len(desired.objects),
+        RebuildBlocker.OBJECTS,
     )
     changes = [
         (old, new)
         for old, new in zip(original.objects, desired.objects, strict=True)
         if old != new
     ]
-    _require(len(changes) == 1)
+    _require(len(changes) == 1, RebuildBlocker.OBJECTS)
     old, new = changes[0]
     _plain(old)
     _plain(new)
-    projection(new)
+    projection(new, rebuild=RebuildBlocker.PROJECTION)
     _require(
         old.name == new.name == new.table_name == old.table_name
-        and old.strict == new.strict
+        and old.strict == new.strict,
+        RebuildBlocker.PLAIN,
     )
-    _require(rowid_key(source, old) and old.primary_key == new.primary_key)
+    _require(
+        rowid_key(source, old) and old.primary_key == new.primary_key,
+        RebuildBlocker.KEY,
+    )
     for obj in source.objects:
         if obj.kind == "index":
             _require(
                 obj.index
                 and not obj.index.partial
                 and not obj.warnings
-                and obj.table_name != old.name
+                and obj.table_name != old.name,
+                RebuildBlocker.SCHEMA,
             )
             continue
         _require(
-            obj.kind == "table" and not obj.warnings and obj.without_rowid is False
+            obj.kind == "table" and not obj.warnings and obj.without_rowid is False,
+            RebuildBlocker.SCHEMA,
         )
         # DROP TABLE can run implicit DELETE and cascade even if the final
         # database passes foreign_key_check. Reject every incoming reference.
@@ -172,19 +184,24 @@ def _mapping(
             all(
                 _fold(key.target_table) != _fold(old.name)
                 for key in obj.foreign_keys or ()
-            )
+            ),
+            RebuildBlocker.REFERENCE,
         )
     columns, projected = old.columns or (), new.columns or ()
-    _require(len(columns) <= len(projected) and columns != projected)
+    change = RebuildBlocker.COLUMNS
+    _require(len(columns) <= len(projected) and columns != projected, change)
     for previous, current in zip(columns, projected):
         if previous != current:
-            _require(not previous.not_null and not previous.primary_key_position)
-            _require(current == previous.model_copy(update={"not_null": True}))
+            _require(
+                not previous.not_null and not previous.primary_key_position, change
+            )
+            _require(current == previous.model_copy(update={"not_null": True}), change)
     _require(
         all(
             not c.not_null and not c.primary_key_position
             for c in projected[len(columns) :]
-        )
+        ),
+        change,
     )
 
     # sqlite_schema row order is part of the v1 fingerprint. A newly created
@@ -334,19 +351,23 @@ def _prepare(
         if not 0 < pages * page_size <= 4 * MAX_BYTES:
             raise WorkingError("working_limit")
         _integrity(db)
-        for table, row in rows(db, catalog, budget):
+        for table, row in rows(db, catalog, budget, rebuild=RebuildBlocker.PROJECTION):
             before.add(table, row)
             if table.name == old.name:
                 for column, value in zip(projected, row[1:]):
                     if value is None:
                         _require(
-                            not column.not_null and not column.primary_key_position
+                            not column.not_null and not column.primary_key_position,
+                            RebuildBlocker.REQUIRED,
                         )
                     else:
-                        _require(type(value) is _TYPES.get(column.affinity or ""))
-                        _require(type(value) is not float or isfinite(value))
+                        _require(
+                            type(value) is _TYPES.get(column.affinity or "")
+                            and (type(value) is not float or isfinite(value)),
+                            RebuildBlocker.STORAGE,
+                        )
                         if column.primary_key_position:
-                            _require(value == row[0])
+                            _require(value == row[0], RebuildBlocker.KEY)
                 records.append(row[1:])
                 row += (None,) * len(additions)
             remaining -= charge(row)
@@ -423,7 +444,7 @@ def apply(
     after = DataDigest(actual.fingerprint)
     with _guard(db, budget, steps):
         _integrity(db)
-        for table, row in rows(db, actual, budget):
+        for table, row in rows(db, actual, budget, rebuild=RebuildBlocker.PROJECTION):
             after.add(table, row)
     _require(after.hexdigest() == plan.after)
     budget.check()

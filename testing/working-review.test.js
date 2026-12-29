@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { workingReviewApi } from "../src/schemii/schemii/web/assets/api.js";
 import { bindWorkingAssistant, workingRecovery } from "../src/schemii/schemii/web/assets/ai-working.js";
 import { createSnapshotSession, snapshotStatus } from "../src/schemii/schemii/web/assets/snapshot-workspaces.js";
+import { rebuildRequirement, reviewedTable, reviewNotice } from "../src/schemii/schemii/web/assets/snapshot-review.js";
 import { pendingReview, receiveWorkingOutcome, rememberReview, trackApproval } from "../src/schemii/schemii/web/assets/working-changes.js";
 import { typedBatch } from "../src/schemii/schemii/web/assets/working-import.js";
 
@@ -87,6 +88,67 @@ function mockStorage(t) {
     setItem(key, value) { this[key] = value; }, getItem(key) { return this[key]; }, removeItem(key) { delete this[key]; },
   });
 }
+
+test("comparison routes to the first export-only edit and leaves one table for provider review", async t => {
+  mockStorage(t);
+  const objects = ["table", "table", "view", "index", "trigger"].map((kind, index) => ({
+    name: ["notes", "people", "latest", "by_date", "notes"][index], kind, namespace: "main", sql: "opaque",
+  }));
+  const profile = { ...copy, id: copy.connectionId, canReview: true, canPlan: true, canRebuild: false };
+  const saved = { workspaceId: copy.id, sourceFingerprint: copy.fingerprint, revision: 1 };
+  let changed;
+  const session = createSnapshotSession({
+    list: () => ({ actorId: actor, profiles: [profile], workspaces: [copy] }),
+    open: () => ({ workspace: copy, canDesign: true, tables: [],
+      catalog: { version: 1, namespace: "main", objects, relationships: [], fingerprint: copy.fingerprint } }),
+    design: () => ({ ...saved, saved: true, canEdit: true, canExportSql: true, unavailableReason: null,
+      document: { version: 1, engine: "sqlite", namespace: "main", objects, fingerprint: "saved" },
+      eligibility: objects.map((_, ordinal) => ({ ordinal, editable: true, role: "definition", reason: null })) }),
+    review() {
+      if (!changed) throw Object.assign(new Error("private"), { status: 404 });
+      return { ...saved, designFingerprint: "saved", changes: changed.map(i => objects[i]) };
+    },
+  }, () => {});
+  await session.refresh();
+  await session.open(copy);
+  await session.openDesign();
+  for (const [indices, first, notice, target = null] of [
+    [[2], 2, /Export only.*view/],
+    [[3], 3, /Export only.*index/],
+    [[0, 4], 4, /Export only.*trigger/],
+    [[0, 1], 0, /exactly one/],
+    [[1], 1, /provider.*backup/, objects[1]],
+  ]) {
+    changed = indices;
+    await session.review();
+    const state = session.state;
+    assert.equal(state.review[0], first);
+    assert.equal(state.design.selected, first);
+    assert.equal(reviewedTable(state), target);
+    assert.match(reviewNotice(state), notice);
+  }
+  assert.equal(reviewNotice({ ...session.state, pendingReview: { reviewId: first } }), "");
+  session.design.edit("draft");
+  assert.equal(session.state.review, null);
+  assert.equal(reviewNotice(session.state), "");
+  session.design.resolve(false);
+  changed = null;
+  await session.review();
+  assert.equal(session.state.view, null);
+  assert.equal(session.state.design, null);
+  assert.doesNotMatch(session.state.notice, /private|notes/);
+});
+
+test("only a recognized provider refusal explains a rebuild restriction", () => {
+  const denied = { status: 403, code: "working_denied", details: { rebuild: "foreign_key" } };
+  assert.match(rebuildRequirement(denied), /foreign keys/);
+  for (const [rebuild, hint] of [["required_values", /NOT NULL/], ["row_projection", /_rowid_/], ["stored_values", /column types/]]) {
+    assert.match(rebuildRequirement({ ...denied, details: { rebuild } }), hint);
+  }
+  for (const patch of [{ status: 404 }, { code: "snapshot_denied" }, { details: {} }, { details: { rebuild: "private SQL" } }]) {
+    assert.equal(rebuildRequirement({ ...denied, ...patch }), undefined);
+  }
+});
 
 const chatId = "chat_" + "a".repeat(32);
 const proposalId = "prop_" + "b".repeat(32);

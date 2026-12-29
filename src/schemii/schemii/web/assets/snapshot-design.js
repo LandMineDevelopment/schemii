@@ -1,6 +1,7 @@
 import { element, replace } from "#common/dom.js";
 import { downloadContent } from "#common/ui.js";
 import { coverageWarnings } from "./snapshot-coverage.js";
+import { reviewNotice } from "./snapshot-review.js";
 import { createTableBrowser } from "./workspace-browser.js";
 
 const reasons = new Map([
@@ -454,7 +455,7 @@ function message(state) {
   const locked = !design.canEdit || !design.canExportSql;
   const { unavailableOrdinal: ordinal } = design, affected = ordinal != null && design.document.objects[ordinal];
   return [
-    notice,
+    notice || reviewNotice(state),
     locked && affected && `Object ${ordinal + 1}, ${affected.kind} ${quoted(affected.name)}.`,
     locked && (reasons.get(design.unavailableReason) || "SQLite cannot safely recreate the entire design."),
     locked && !design.canEdit && !design.canExportSql && "Editing and SQL export are unavailable.",
@@ -473,8 +474,7 @@ function message(state) {
 export function bindSnapshotDesign(session, confirm) {
   const get = id => document.getElementById(`snapshot-design-${id}`);
   const panel = document.getElementById("snapshot-design");
-  const editor = get("editor"), status = get("status");
-  const actions = session.design;
+  const editor = get("editor"), status = get("status"), actions = session.design;
   const browser = createTableBrowser({
     root: get("browser"), panel, prefix: "snapshot-design-", toggle: get("explore"), summary: get("summary"),
     onLocate(id) {
@@ -482,9 +482,7 @@ export function bindSnapshotDesign(session, confirm) {
       if (!panel.hidden) editor.focus();
     },
   });
-  let catalog = null;
-  let selection = null;
-  let buttons = [];
+  let catalog = null, selection = null, buttons = [];
 
   function markDraft(design, index) {
     const button = buttons[index];
@@ -508,6 +506,8 @@ export function bindSnapshotDesign(session, confirm) {
       browser.setSelection(object ? String(index) : null);
       get("object").textContent = object ? `${index + 1}. ${object.kind} ${quoted(object.name)}` : "";
       get("help").textContent = object ? guidance(design) : "";
+      if (object && object.kind !== "table" && editable(design, index) && session.state.view.workspace.mode === "read_write")
+        get("help").prepend(element("strong", { text: "Export only. " }));
       get("source").textContent = object?.sql ?? (object ? "No native SQL was recorded." : "");
       get("reference-label").textContent = design?.saved ? "Saved definition and metadata" : "Original definition and metadata";
       get("reference").open = Boolean(conflict);
