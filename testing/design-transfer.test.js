@@ -47,10 +47,13 @@ async function editor(t) {
     connectionRevision: 2, targetDesign: design(target.id, 4), workspace: { ...target },
     plan: {
       ...destination, sourceWorkspaceId: source.id, sourceDesignRevision: 7, targetWorkspaceId: target.id,
-      targetWorkspaceRevision: 3, targetDesignRevision: 4, permissions: ["inspect_catalog", "migration_review"],
-      sourceWarnings: ["Check expressions against the target schema."], existingChanges: [change],
-      copyChanges: [{ ...change, before: change.after, after: "'processing'" }], externalChanges: [drift],
-      driftStatus: "compatible", conflicts: [], blockingDifferences: [], warnings: [], canConfirm: true,
+      targetWorkspaceRevision: 3, targetDesignRevision: 4, permissions: [
+        "Migration review allowed via a granted connection.",
+        "PostgreSQL write privileges are unverified. A separate migration review is required to apply SQL.",
+      ],
+      sourceWarnings: [], existingChanges: [change],
+      copyChanges: [{ ...change, before: change.after, after: "'processing'" }], externalChanges: [],
+      driftStatus: "none", conflicts: [], blockingDifferences: [], warnings: [], canConfirm: true,
       steps: [{ index: 1, operation: "alter_default", objectPath: change.objectPath, requiresLock: true }],
       reviewDigest: "digest", expiresAt: new Date(Date.now() + 60_000).toISOString(),
     },
@@ -144,9 +147,8 @@ test("the local revision stays open through selection, cancellation, and copy un
   await button("Review copy").press("Enter");
   await expect(dialog).toContainText('Store · sales."West Coast"');
   await expect(dialog).toContainText("Migration review");
-  await expect(dialog).toContainText("Check expressions");
-  await expect(dialog).toContainText("Compatible");
-  await expect(dialog).toContainText(drift.summary);
+  await expect(dialog).toContainText("write privileges are unverified");
+  await expect(dialog).toContainText("None");
   await expect(dialog).toContainText("Alter default");
   await expect(dialog.locator(".migration-adoption dd code")).toHaveText([null, change.after, change.after, "'processing'"].map(v => JSON.stringify(v)));
   await expect(copy).toBeDisabled();
@@ -223,6 +225,15 @@ test("a denied, conflicting, mismatched or expired review never grants consent",
   await expect(dialog).toContainText("Inspection denied.");
   server.denial = null;
   const plan = server.plan;
+  server.plan = { ...plan, canConfirm: false, driftStatus: "compatible", externalChanges: [drift],
+    sourceWarnings: ["Check expressions against the target schema."],
+    blockingDifferences: [{ message: "Resolve changes in the destination migration review before copying." }] };
+  await button("Review again").click();
+  await expect(dialog).toContainText("Check expressions");
+  await expect(dialog).toContainText("Compatible");
+  await expect(dialog).toContainText(drift.summary);
+  await expect(copy).toHaveCount(0);
+  await expect(ack).toHaveCount(0);
   server.plan = { ...plan, canConfirm: false, driftStatus: "conflicting", externalChanges: [], steps: [],
     conflicts: [{ objectPath: "orders.status", summary: "The live column type changed.",
       baselineValue: "text", designValue: "varchar(12)", liveValue: "varchar(40)" }],
