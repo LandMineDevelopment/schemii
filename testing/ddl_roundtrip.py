@@ -359,7 +359,7 @@ def exercise(db, request, connections, actor, profile, timings):
         assert not initial["content"]["tables"]
         desired = desired_from(initial["content"], EMPTY)
         revision = save(path, initial["revision"], desired)
-        reopen(request, path, revision)
+        reopen(request, path, revision, check_deletion=True)
         body = dict(expectedDesignRevision=revision)
         script = request("POST", path + "/design/exports", body)["content"]
         db.execute("SET search_path TO public")

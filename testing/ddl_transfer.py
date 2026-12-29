@@ -35,7 +35,7 @@ def upgraded_store(origin):
             yield admin, user, root, login
 
 
-def reopen(request, source, revision):
+def reopen(request, source, revision, *, check_deletion=False):
     def export(path, current):
         body = dict(format="schemii_portable", expectedDesignRevision=current)
         return request("POST", path + "/design/exports", body)["content"]
@@ -65,4 +65,10 @@ def reopen(request, source, revision):
     assert again["counts"] == preview["counts"]
     assert again["warnings"] == preview["warnings"]
     assert request("GET", source + "/design") == original
+    if check_deletion:
+        request("DELETE", path, status=204, params={"expectedRevision": saved["revision"]})
+        replay = request("POST", base + "/confirm", body, 409)
+        assert replay["error"]["code"] == "design_already_imported"
+        request("GET", path, status=404)
+        return None
     return path

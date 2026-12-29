@@ -315,6 +315,45 @@ class PortableDesign(TestCase):
             self.assertEqual(result.status_code, 413)
         self.assertEqual(self.workspaces.list("author"), [self.source])
 
+    def test_used_review_stays_spent_when_copy_is_deleted(self):
+        text = self.export(self.source.id)
+        _, body = self.review(text)
+        saved = self.client.post(CONFIRM, json=body).json()
+        self.workspaces.delete("author", saved["id"], saved["revision"])
+        replay = self.client.post(CONFIRM, json=body)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.json()["error"]["code"], "design_already_imported")
+        self.assertEqual(self.workspaces.list("author"), [self.source])
+        _, another = self.review(text)
+        response = self.client.post(CONFIRM, json=another)
+        self.assertEqual(response.status_code, 201)
+        self.assertNotEqual(response.json()["id"], saved["id"])
+
+    def test_historical_key_name_collision_blocks_only_portable_export(self):
+        # Old stores allowed the same backing-index name on different tables.
+        content = authored()
+        other = content.tables[0].model_copy(deep=True)
+        other.name, other.id = "another", "table_" + "9" * 32
+        other.columns = other.columns[:1]
+        other.columns[0].id = "column_" + "9" * 32
+        other.keys[0].id = "key_" + "9" * 32
+        other.keys[0].column_ids = [other.columns[0].id]
+        other.checks, other.indexes = [], []
+        content.tables.append(other)
+        workspace = self.source.id
+        design = self.designs.get("author", workspace).model_copy(
+            update={"content": content, "fingerprint": design_fingerprint(content)}
+        )
+        with patch.object(self.designs, "get", return_value=design):
+            old = json.loads(self.export(workspace, format="schemii_json"))
+            self.assertEqual(len(old["content"]["tables"]), 2)
+            denied = self.client.post(
+                f"{ROOT}/{workspace}/design/exports",
+                json={"expectedDesignRevision": 0, "format": "schemii_portable"},
+            )
+        self.assertEqual(denied.status_code, 422)
+        self.assertIn("pk", denied.json()["error"]["message"])
+
     def test_partial_initialization_rolls_back_all_children(self):
         _, body = self.review(self.export(self.source.id))
         initialize = self.designs.initialize

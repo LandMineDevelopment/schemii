@@ -349,6 +349,14 @@ class PostgresWorkspaceRepository:
         self._check_workspace_capacity(cursor, owner_id)
         if guard is not None:
             guard.check(None, cursor)
+        if request.reviewed_id:
+            cursor.execute(
+                "INSERT INTO schemii.design_import_receipts (owner_id, destination_id) "
+                "VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (owner_id, workspace_id),
+            )
+            if not cursor.rowcount:
+                raise WorkspaceAlreadyCreatedError()
         cursor.execute(
             """
             INSERT INTO schemii.workspaces (id, owner_id, name, portable_warnings)
@@ -381,17 +389,11 @@ class PostgresWorkspaceRepository:
             )
         if bootstrap is None:
             cursor.execute(
-                """
-                INSERT INTO schemii.workspace_designs (workspace_id, owner_id)
-                VALUES (%s, %s)
-                """,
+                "INSERT INTO schemii.workspace_designs (workspace_id, owner_id) VALUES (%s, %s)",
                 (workspace_id, owner_id),
             )
             cursor.execute(
-                """
-                INSERT INTO schemii.workspace_design_layouts (workspace_id, owner_id)
-                VALUES (%s, %s)
-                """,
+                "INSERT INTO schemii.workspace_design_layouts (workspace_id, owner_id) VALUES (%s, %s)",
                 (workspace_id, owner_id),
             )
         else:

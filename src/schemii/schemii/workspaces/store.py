@@ -400,6 +400,7 @@ class InMemoryWorkspaceRepository:
         ):
             raise ValueError("workspace limits must be positive")
         self._records: dict[str, dict[str, SchemiiWorkspace]] = {}
+        self._import_receipts: set[tuple[str, str]] = set()
         self._snapshots: dict[str, dict[str, SnapshotWorkspace]] = {}
         self._snapshot_designs: dict[tuple[str, str], str] = {}
         self._lock = threading.RLock()
@@ -520,13 +521,15 @@ class InMemoryWorkspaceRepository:
                 if guard is not None:
                     guard.check(None, None)
                 owner_records[workspace.id] = workspace
+                if request.reviewed_id:
+                    self._import_receipts.add((owner_id, workspace.id))
                 return workspace.model_copy(deep=True)
 
     @contextmanager
     def _initialize(
         self, owner_id: str, workspace: SchemiiWorkspace, bootstrap: WorkspaceDesignBootstrap | None,
     ) -> Iterator[None]:
-        if workspace.id in self._records[owner_id]:
+        if workspace.id in self._records[owner_id] or (owner_id, workspace.id) in self._import_receipts:
             raise WorkspaceAlreadyCreatedError()
         if bootstrap is None:
             yield

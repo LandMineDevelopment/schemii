@@ -129,7 +129,15 @@ def _authored_dialect() -> PortableDialect:
     return PortableDialect(engine=dialect.engine, version=dialect.version)
 
 
+def _validate_portable(content: SchemiiDesignContent) -> None:
+    try:
+        design_dialect({}).validate_design(content)
+    except DesignValidationError as error:
+        raise _invalid(str(error)) from None
+
+
 def export_document(workspace: SchemiiWorkspace, design: SchemiiDesign) -> str:
+    _validate_portable(design.content)
     warnings = list(workspace.portable_warnings)
     summary = workspace.import_summary
     if summary:
@@ -188,9 +196,7 @@ def load_document(text: str) -> tuple[PortableDocument, SchemiiDesignContent]:
             raise _invalid("The file contains missing or altered fields. Export the design again.")
         if design_fingerprint(content) != document.fingerprint:
             raise _invalid("Design fingerprint mismatch. Export the saved revision again.")
-        design_dialect({}).validate_design(content)
-    except DesignValidationError as error:
-        raise _invalid(str(error)) from None
+        _validate_portable(content)
     except (ValueError, RecursionError):
         raise _invalid(
             "Unsupported fields or definitions. Export a fresh portable design."
