@@ -7,7 +7,7 @@ import secrets
 from psycopg.types.json import Jsonb
 from schemii.common.connections.operations import TargetChangedError
 from schemii.common.errors import MetadataStorageUnavailableError
-from schemii.schemoo.store import ModelNotFoundError
+from schemii.schemoo.store import ModelConflictError, ModelNotFoundError
 from .dashboard_models import (
     Dashboard, DashboardCreate, DashboardSummary, DashboardUpdate, SharedDashboardSummary,
 )
@@ -18,9 +18,9 @@ class DashboardNotFoundError(RuntimeError):
 
 
 class DashboardConflictError(RuntimeError):
-    def __init__(self, revision):
+    def __init__(self, revision, message="This dashboard changed. Reload before saving or deleting it."):
         self.current_revision = revision
-        super().__init__("This dashboard changed. Reload before saving or deleting it.")
+        super().__init__(message)
 
 
 class DashboardLimitError(RuntimeError):
@@ -36,13 +36,31 @@ def _check(request):
         raise DashboardLimitError("Dashboard configuration exceeds 1 MiB")
 
 
+def _writes_measure(request):
+    return (isinstance(request, DashboardUpdate) and bool(request.removed_measure_tile_ids)
+            or any("measure" in tile.model_fields_set for tile in request.tiles))
+
+
+def _check_pins(request, revision):
+    if request.model_revision != revision or any(
+        tile.measure and tile.measure.modelRevision != revision for tile in request.tiles
+    ):
+        raise ModelConflictError(revision)
+
+
 def _update(current, request):
     if current.revision != request.expected_revision:
         raise DashboardConflictError(current.revision)
     if current.model_id != request.model_id:
         raise ValueError("A dashboard cannot switch models. Create a new dashboard instead.")
+    pinned = {tile.id for tile in current.tiles if tile.measure}
+    removed = pinned.difference(tile.id for tile in request.tiles)
+    if sorted(removed) != sorted(request.removed_measure_tile_ids):
+        raise DashboardConflictError(current.revision, "Reload the dashboard and explicitly confirm removed measure tiles.")
+    if any(tile.id in pinned and "measure" not in tile.model_fields_set for tile in request.tiles):
+        raise DashboardConflictError(current.revision, "Reload the dashboard and explicitly select or clear each saved measure.")
     return Dashboard.model_validate({**current.model_dump(),
-        **request.model_dump(exclude={"expected_revision"}),
+        **request.model_dump(exclude={"expected_revision", "removed_measure_tile_ids"}),
         "revision": current.revision + 1, "updated_at": datetime.now(timezone.utc)})
 
 
@@ -85,11 +103,18 @@ class InMemoryDashboardRepository:
         with self._lock:
             return self._record(owner, dashboard_id).model_copy(deep=True)
 
+    def _check_model(self, owner, request):
+        if self._models is None:
+            raise ModelNotFoundError("Semantic model was not found")
+        _check_pins(request, self._models.get(owner, request.model_id).revision)
+
     def create(self, owner, request):
         request = DashboardCreate.model_validate(request)
         _check(request)
         with self._lock:
-            if self._models is not None:
+            if _writes_measure(request):
+                self._check_model(owner, request)
+            elif self._models is not None:
                 self._models.get(owner, request.model_id)
             if len(self.list(owner)) >= 100:
                 raise DashboardLimitError("Dashboard limit of 100 reached")
@@ -103,7 +128,10 @@ class InMemoryDashboardRepository:
         request = DashboardUpdate.model_validate(request)
         _check(request)
         with self._lock:
-            updated = _update(self.get(owner, dashboard_id), request)
+            current = self.get(owner, dashboard_id)
+            updated = _update(current, request)
+            if _writes_measure(request):
+                self._check_model(owner, request)
             if check_sources is not None:
                 check_sources()
             self._records[owner, dashboard_id] = updated.model_copy(deep=True)
@@ -136,7 +164,7 @@ class PostgresDashboardRepository:
                 with connection.cursor() as cursor:
                     yield cursor
         except (DashboardNotFoundError, DashboardConflictError, DashboardLimitError, ModelNotFoundError,
-                TargetChangedError, ValueError):
+                ModelConflictError, TargetChangedError, ValueError):
             raise
         except Exception as error:
             raise DashboardStorageUnavailableError("Dashboard storage is temporarily unavailable") from error
@@ -176,16 +204,24 @@ class PostgresDashboardRepository:
         with self._transaction() as cursor:
             return self._row(cursor, owner, dashboard_id)
 
+    @staticmethod
+    def _lock_model(cursor, owner, request):
+        # KEY SHARE prevents deletion but permits a concurrent revision change.
+        lock = "FOR SHARE" if _writes_measure(request) else "FOR KEY SHARE"
+        cursor.execute(f"SELECT revision FROM schemoo.models WHERE owner_id=%s AND id=%s {lock}",
+                       (owner, request.model_id))
+        row = cursor.fetchone()
+        if row is None:
+            raise ModelNotFoundError("Semantic model was not found")
+        if _writes_measure(request):
+            _check_pins(request, row["revision"])
+
     def create(self, owner, request):
         request = DashboardCreate.model_validate(request)
         _check(request)
         with self._transaction() as cursor:
             cursor.execute("SELECT id FROM metadata.users WHERE id=%s FOR UPDATE", (owner,))
-            # Hold the parent lock through insertion, closing the validation/delete race.
-            cursor.execute("SELECT id FROM schemoo.models WHERE owner_id=%s AND id=%s FOR KEY SHARE",
-                           (owner, request.model_id))
-            if cursor.fetchone() is None:
-                raise ModelNotFoundError("Semantic model was not found")
+            self._lock_model(cursor, owner, request)
             cursor.execute("SELECT count(*) AS count FROM schemer.dashboards WHERE owner_id=%s", (owner,))
             if cursor.fetchone()["count"] >= 100:
                 raise DashboardLimitError("Dashboard limit of 100 reached")
@@ -202,6 +238,8 @@ class PostgresDashboardRepository:
         request = DashboardUpdate.model_validate(request)
         _check(request)
         with self._transaction() as cursor:
+            if _writes_measure(request):
+                self._lock_model(cursor, owner, request)
             updated = _update(self._row(cursor, owner, dashboard_id, True), request)
             if check_sources is not None:
                 check_sources(cursor=cursor)

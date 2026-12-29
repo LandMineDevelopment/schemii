@@ -9,8 +9,9 @@ from schemii.schemoo.prototype import resolve_parameter
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from .time_analysis import source_type, validate_time_analysis
-from .tile_queries import plan_tile_output
-from .viewer import viewer_dashboard
+from .tile_measures import measure_fields, validation_selections
+from .tile_queries import plan_drill_fields, plan_tile_output, tile_report_query
+from .viewer import viewer_dashboard, viewer_scopes
 from .access import available_dashboards, owned_report_services, prepare_dashboard
 from .dashboard_models import Dashboard, DashboardCreate, DashboardUpdate
 from .dashboard_store import (DashboardNotFoundError, DashboardConflictError,
@@ -87,11 +88,15 @@ def validate_dashboard(services, owner, body):
     _validate_selections(scopes, body.selections)
     if not body.tiles:
         return
-    catalog = model_catalog(services, owner, model)
-    # Fields and report filters can be authored before runtime inputs are filled in.
-    # Execution still plans against every model scope.
+    named = body.has_named_measures
+    catalog = model_catalog(services, owner, model, fresh=named, require_readable=named)
+    # Legacy inline tiles may refer to unfinished model scopes. A saved
+    # measure must prove its actual membership and grain before publication.
     definition = model.definition.model_copy(update={"scopes": []})
     planner = QueryPlanner(catalog, definition, model.catalog_fingerprint)
+    if named:
+        saved = QueryPlanner(catalog, model.definition, model.catalog_fingerprint, model_revision=model.revision)
+        prompts = viewer_scopes(model, body, catalog)
 
     def numeric(node_id, column):
         return source_type(catalog, definition, node_id, column)[0] == "numeric"
@@ -101,6 +106,14 @@ def validate_dashboard(services, owner, body):
                for key in tile.selections):
             raise ValueError("Tile selections may only override required source-conditional model filters")
         _validate_selections(scopes, tile.selections)
+        if tile.measure:
+            measures = measure_fields(saved, tile)
+            selections = validation_selections(prompts, body, tile)
+            explore = tile_report_query(body, tile, selections).explore
+            original = plan_tile_output(saved, tile, explore, bounded=True)
+            if tile.detail_fields:
+                plan_drill_fields(saved, explore, original, tile.drill_sources(measures))
+            continue
         if tile.measures:
             explore = ExploreState(root=definition.root, fields=tile.dimensions + tile.measures,
                                    reportFilters=tile.report_filters, limit=tile.limit)
@@ -146,6 +159,7 @@ def get_dashboard(dashboard_id: str, request: Request,
         if permissions["edit"]:
             return dashboard
         visible, _ = viewer_dashboard(services, principal.user_id, dashboard)
+        services.report_access.check()
         return visible
 
 

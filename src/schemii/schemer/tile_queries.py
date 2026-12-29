@@ -2,8 +2,8 @@
 
 Drill projections retain the original participating paths. Added detail branches
 are LEFT joins; they cannot activate previously inactive conditional scopes or
-change a required scope's correlation. They can repeat contributors, which is
-reported explicitly rather than implying a drill row count equals a measure.
+change a required scope's correlation. Inline tiles warn about repetition.
+Saved measures require a proof that each fact still contributes at most once.
 """
 
 from copy import deepcopy
@@ -12,11 +12,13 @@ from functools import cached_property
 from sqlglot import exp
 
 from schemii.common.api.errors import ApiProblem
+from schemii.schemoo.measure_queries import resolve_measure
 from schemii.schemoo.models import ExploreState
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from schemii.schemoo.query import bind
 from .dashboard_models import DRILL_LIMIT, KPI_GUIDANCE
 from .models import ReportQuery
+from .tile_measures import measure_fields
 from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
 
 
@@ -35,15 +37,17 @@ class DashboardPlanning:
     retain their independent current-authority checks through report services.
     """
 
-    def __init__(self, services, owner, dashboard):
+    def __init__(self, services, owner, dashboard, *, fresh=True):
         self.services, self.owner, self.dashboard = services, owner, dashboard
+        self.fresh = fresh
         self.model = self.catalog = self.catalog_error = None
         self.rendered = {}
 
     @cached_property
     def planner(self):
         model = self.load_model()
-        return QueryPlanner(self.model_catalog(), model.definition, model.catalog_fingerprint)
+        return QueryPlanner(self.model_catalog(), model.definition, model.catalog_fingerprint,
+                            model_revision=model.revision if self.dashboard.has_named_measures else None)
 
     def load_model(self):
         if self.model is None:
@@ -56,7 +60,12 @@ class DashboardPlanning:
             raise self.catalog_error
         if self.catalog is None:
             try:
-                self.catalog = model_catalog(self.services, self.owner, self.load_model(), fresh=True)
+                named = self.dashboard.has_named_measures
+                catalog = model_catalog(self.services, self.owner, self.load_model(),
+                                        fresh=self.fresh or named, require_readable=named)
+                if named:
+                    self.check_current()
+                self.catalog = catalog
             except ApiProblem as error:
                 # A shared projection failure belongs to each affected tile;
                 # keep the bounded partial-error behavior without reacquisition.
@@ -82,7 +91,8 @@ class DashboardPlanning:
 def tile_report_query(dashboard, tile, selections=None):
     fields = tile.detail_fields if tile.kind == "detail" else [*tile.dimensions, *tile.measures]
     return ReportQuery(model_id=dashboard.model_id, expected_revision=dashboard.model_revision,
-                       explore=ExploreState(fields=fields, selections=dashboard.selections if selections is None else selections,
+                       explore=ExploreState(fields=fields, measure=tile.measure,
+                                            selections=dashboard.selections if selections is None else selections,
                                             reportFilters=tile.report_filters, limit=tile.limit))
 
 
@@ -96,6 +106,37 @@ def plan_tile_output(planner, tile, explore, *, bounded):
                 or not isinstance(outputs[0].unalias(), exp.AggFunc)):
             raise ApiProblem(422, "invalid_kpi", f"{tile.title}: {KPI_GUIDANCE}")
         plan.metadata["scalar"] = True
+    return plan
+
+
+def plan_drill_fields(planner, explore, original, sources):
+    if len(sources) > 64:
+        _problem(DRILL_LIMIT)
+    raw_fields = [field.model_copy(update={"aggregate": "none"}) for field in sources]
+    # Reuse the exact lowering of the displayed selection. This preserves the
+    # fact alias, forced scope activation and original aggregate participation.
+    if explore.measure:
+        query = document(explore)
+        resolve_measure(planner.catalog, planner.rules, planner.model_revision, query)
+        # A relative date prompt must keep the value resolved by the aggregate,
+        # even when the second compilation crosses UTC midnight.
+        for key, values in original.metadata["parameterValues"].items():
+            query["selections"].setdefault(key, {})["values"] = values
+        participation = query.pop("fields")
+        raw = ExploreState(fields=raw_fields, **query)
+    else:
+        participation = [document(field) for field in explore.fields]
+        raw = explore.model_copy(update={"fields": raw_fields})
+    outer = original.metadata["outerNodes"]
+    plan = planner.plan(raw, bounded=False, participation_fields=participation, scope_outer_nodes=outer)
+    if explore.measure:
+        # Keep one row per contributing fact without projecting even one key
+        # component or collapsing equal values with DISTINCT.
+        parents = planner.preview.paths_from(raw.root)
+        for node in set(plan.metadata["outerNodes"]) - set(outer):
+            _, edge = parents[node]
+            if node not in planner.preview.model.edges[edge].unique:
+                _problem("Choose detail fields that cannot repeat a contributing fact.")
     return plan
 
 
@@ -137,9 +178,11 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if planning is not None and (planning.services is not services or planning.owner != owner
                                  or planning.dashboard is not dashboard):
         raise ValueError("Dashboard planning must belong to this request")
-    model = planning.load_model() if planning is not None else load_model(
-        services, owner, query.model_id, query.expected_revision)
-    query.explore.root = model.definition.root
+    reuse = selection is None and planning is not None and len(dashboard.tiles) > 1
+    planning = planning or DashboardPlanning(services, owner, dashboard, fresh=fresh)
+    model = planning.load_model()
+    if not tile.measure:
+        query.explore.root = model.definition.root
     optional_selections = getattr(tile, "selections", {})
     required = {scope.id for scope in model.definition.scopes if scope.kind == "required"}
     if required & optional_selections.keys():
@@ -147,21 +190,19 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     configured = set(getattr(dashboard, "optional_filters", []))
     unauthorized = {scope.id for scope in model.definition.scopes
                     if scope.requirement == "optional" and scope.id not in configured}
-    if any(query.explore.selections.get(scope_id, None) and query.explore.selections[scope_id].active
+    if any(scope_id in query.explore.selections and (tile.measure or query.explore.selections[scope_id].active)
            for scope_id in unauthorized):
         _problem("This optional model filter is not available on the dashboard.")
     query.explore.selections = {**query.explore.selections, **optional_selections}
-    catalog = planning.model_catalog() if planning is not None else model_catalog(services, owner, model, fresh=fresh)
-    planner = planning.planner if planning is not None else QueryPlanner(
-        catalog, model.definition, model.catalog_fingerprint)
+    catalog, planner = planning.model_catalog(), planning.planner
     time_analysis = tile.time_analysis
-    sources = tile.drill_sources() if tile.kind != "detail" and tile.detail_fields else []
+    measures = measure_fields(planner, tile)
+    sources = tile.drill_sources(measures) if tile.kind != "detail" and tile.detail_fields else []
     drill_available = 0 < len(sources) <= 64
     if selection is not None and not drill_available:
         _problem(DRILL_LIMIT if sources else "Choose drill-through detail columns in the tile editor first.")
     # The dashboard owns one validated definition and one fresh projection.
     # Cache only exact duplicate requests, including typed input values.
-    reuse = selection is None and planning is not None and len(dashboard.tiles) > 1
     if reuse:
         request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind == "kpi", drill_available,
                        time_analysis.model_dump_json() if time_analysis else None)
@@ -173,7 +214,8 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         original.metadata["drillAvailable"] = drill_available
         if time_kind is not None:
             compile_time_analysis(tile, original, time_kind)
-        rendered = _ordered(original, query.explore.fields, catalog, model.definition, tile.limit)
+        fields = [*tile.dimensions, *measures] if tile.measure else query.explore.fields
+        rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
         if reuse and len(planning.rendered) < len(dashboard.tiles):
             planning.rendered[request_key] = deepcopy(rendered)
         return model, rendered
@@ -183,7 +225,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if not isinstance(selection, dict) or set(selection) != {"dimensions", "measureIndex"}:
         _problem("Select the dimensions and measure of a tile result.")
     measure_index = selection["measureIndex"]
-    if type(measure_index) is not int or not 0 <= measure_index < len(tile.measures):
+    if type(measure_index) is not int or not 0 <= measure_index < len(measures):
         _problem("The selected measure does not belong to this tile.")
     values = selection["dimensions"]
     if not isinstance(values, list) or len(values) != len(tile.dimensions):
@@ -200,20 +242,16 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         if value is not None and not isinstance(value, (str, int, float, bool)):
             _problem("Select one scalar value for each dimension.")
         selected[key] = value
-    raw_fields = [field.model_copy(update={"aggregate": "none"}) for field in sources]
-    raw = query.explore.model_copy(update={"fields": raw_fields})
-    plan = planner.plan(raw, bounded=False,
-                        participation_fields=[document(field) for field in query.explore.fields],
-                        scope_outer_nodes=original.metadata["outerNodes"])
+    plan = plan_drill_fields(planner, query.explore, original, sources)
     statement = plan.select
-    labels = {_key(field): output.alias for field, output in zip(raw_fields, statement.expressions)}
+    labels = {_key(field): output.alias for field, output in zip(sources, statement.expressions)}
     # The contributor relation is another nesting boundary: display labels may
     # exceed the identifier limit or collide after truncation.
     # Keep them as presentation metadata and reference compact SQL aliases.
-    aliases = {_key(field): f"field_{index + 1}" for index, field in enumerate(raw_fields)}
+    aliases = {_key(field): f"field_{index + 1}" for index, field in enumerate(sources)}
     statement.set("expressions", [
         output.this.as_(aliases[_key(field)], quoted=True)
-        for field, output in zip(raw_fields, statement.expressions)
+        for field, output in zip(sources, statement.expressions)
     ])
 
     def column(key):
@@ -234,12 +272,12 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
             conditions.append(column(key).eq(literal))
     # SQL aggregates ignore NULL inputs, including count(column) and DISTINCT.
     # MIN/MAX drill shows all inputs used to compute the extremum, not just ties.
-    measure = tile.measures[measure_index]
+    measure = measures[measure_index]
     conditions.append(exp.Not(this=exp.Is(this=column(_key(measure)), expression=exp.Null())))
     plan.select = exp.select(*(column(_key(field)).as_(labels[_key(field)], quoted=True)
                              for field in tile.detail_fields)).from_(statement.subquery("contributors")).where(*conditions)
     warnings = plan.metadata["warnings"]
-    if set(plan.metadata["outerNodes"]) - set(original.metadata["outerNodes"]):
+    if not tile.measure and set(plan.metadata["outerNodes"]) - set(original.metadata["outerNodes"]):
         warnings.append("Related detail branches can repeat a contributing row. Detail row counts are not the chart measure.")
     if measure.aggregate == "count_distinct":
         warnings.append("These are raw contributing rows; repeated values count once in COUNT DISTINCT.")

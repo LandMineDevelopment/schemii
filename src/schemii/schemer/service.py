@@ -21,18 +21,25 @@ from schemii.common.connections.access import checked_decision
 from schemii.common.connections.file_http import snapshot_problem, working_problem
 from schemii.common.connections.models import is_file_id, is_working_id
 from schemii.common.connections.store import ConnectionNotFoundError
-from schemii.schemoo.service import document, load_model, model_catalog, plan_query
+from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from .access import OwnerReportAccess, ReportAccess
 from .admission import run_cleanup, run_native
+from .tile_measures import base_field
 
 
 def report_plan(services, owner, body, *, fresh=False, bounded=True):
     model = load_model(services, owner, body.model_id, body.expected_revision)
-    if body.explore.root and body.explore.root != model.definition.root:
+    pin = body.explore.measure
+    if not pin and body.explore.root and body.explore.root != model.definition.root:
         raise ApiProblem(422, "report_root_changed", "Reports must use the model's starting table.")
-    plan = plan_query(model_catalog(services, owner, model, fresh=fresh),
-                      model.definition, body.explore, model.catalog_fingerprint, _bounded=bounded)
-    return model, plan
+    catalog = model_catalog(services, owner, model, fresh=fresh or bool(pin), require_readable=bool(pin))
+    if pin:
+        model = load_model(services, owner, model.id, model.revision)
+    planner = QueryPlanner(catalog, model.definition, model.catalog_fingerprint,
+                           model_revision=model.revision if pin else None)
+    if pin:
+        base_field(planner, pin)
+    return model, planner.plan(body.explore, bounded=bounded).render()
 
 
 def check_delivery(access, owner, model, fingerprint=None):

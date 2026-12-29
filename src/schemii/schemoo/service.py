@@ -178,6 +178,8 @@ def model_catalog(services, owner, model, *, fresh=False, expected=None, require
         if binding.identity.owner_id != (model.connection_owner_id or owner):
             raise ApiProblem(409, "model_source_changed", "The model's database identity changed. Reload its source.")
         options = {"expected": binding, "require_readable": require_readable}
+    elif require_readable:
+        options["require_readable"] = True
     catalog = services.model_catalogs.get(
         services, owner, model.connection_id, model.namespace, fresh=fresh, **options)
     _check_database(model, catalog.document["database"])
