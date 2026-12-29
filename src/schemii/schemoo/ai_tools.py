@@ -1,9 +1,4 @@
-"""Typed assistant adapters for the existing, owner-authorized Schemoo API.
-
-The orchestration layer checks action permissions before calling this module.
-Adapters retain the HTTP contracts and services as the authority for model
-validation, revisions, source ownership and query execution. No SQL input exists.
-"""
+"""Typed assistant adapters for the existing, owner-authorized Schemoo API."""
 
 from __future__ import annotations
 
@@ -12,7 +7,7 @@ from functools import lru_cache, partial, reduce
 from operator import or_
 import secrets
 from types import MappingProxyType, SimpleNamespace
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import BackgroundTasks, Response
 from pydantic import Field, TypeAdapter, create_model
@@ -34,7 +29,7 @@ from . import routes
 from .api_errors import api_errors
 from .domain import ParameterValuesRequest
 from .catalog import assistant_inspections
-from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
+from .models import Contract, ExploreState, ExploreUpdate, LayoutUpdate, ModelDuplicate, ModelGraph, ModelPatch, ModelUpdate, PreviewCreate, PreviewUpdate, SelectedField
 from .service import AssistantModelAccess, model_catalog
 from .store import ModelConflictError
 
@@ -92,8 +87,10 @@ class AiValidateRequest(routes.ValidateRequest):
 
 
 def _bound(model):
-    fields = {"model_id": (ModelReference.model_fields["model_id"].annotation,
-                            deepcopy(ModelReference.model_fields["model_id"]))}
+    reference = ModelReference.model_fields["model_id"]
+    fields: dict[str, tuple[Any, Any]] = {"model_id": (reference.annotation, deepcopy(reference))}
+    if "definition" in model.model_fields:
+        fields["definition"] = (ModelGraph | None, None) if model is AiValidateRequest else (ModelGraph, ...)
     if "console_id" in model.model_fields:
         field = deepcopy(model.model_fields["console_id"])
         field.default_factory = lambda: "con_" + secrets.token_hex(16)
@@ -181,7 +178,9 @@ _BODIES = {
 }
 _ARGUMENTS = {
     **{name: _bound(model) for name, model in _BODIES.items()},
-    "create_model": routes.CreateRequest, "catalog": CatalogArguments,
+    "create_model": create_model("AiCreateRequest", __base__=routes.CreateRequest,
+                                 definition=(ModelGraph, Field(default_factory=ModelGraph))),
+    "catalog": CatalogArguments,
     "list_models": Contract, "list_connections": Contract, "list_namespaces": ConnectionArguments,
     "get_model": ModelReference, "model_dependencies": ModelReference, "export_model": ModelReference, "export_result": ResultReference, "delete_model": DeleteArguments,
     "list_previews": ModelReference, "delete_preview": DeletePreviewArguments,
@@ -311,7 +310,7 @@ def _model_context(model):
         return model.model_dump(mode="json", by_alias=True, include={
             "id", "name", "revision", "layout_revision", "explore_revision", "namespace", "connection_id"})
     result = model.model_dump(mode="json", by_alias=True,
-        exclude={"definition": {"sourceContract", "exposedFields"}, "explore": {"fields"}})
+        exclude={"definition": {"sourceContract", "exposedFields", "measures"}, "explore": {"fields"}})
     result["fieldExposureRestricted"] = model.definition.exposedFields is not None
     result["exploreFieldCount"] = len(model.explore.fields)
     return result
@@ -460,7 +459,8 @@ def _execute(services, owner, current_model_id, parsed, binding, read, sources):
     if isinstance(args, ConnectionArguments):
         return _source_metadata(services, owner, current_model_id, args, binding, sources)
     if name == "create_model":
-        return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name, sources), owner, args))
+        create = routes.CreateRequest.model_validate(args.model_dump(exclude_unset=True))
+        return _model_receipt(routes.create_model_from_source(_approved_services(services, binding, name, sources), owner, create))
     if name == "cancel_execution":
         if services.console is None:
             raise ApiProblem(503, "query_execution_unavailable", "Query execution is unavailable")

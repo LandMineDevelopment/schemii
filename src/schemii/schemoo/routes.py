@@ -110,6 +110,8 @@ def create_model(body: CreateRequest, request: Request, principal: Principal = D
 
 def create_model_from_source(services, owner, body: CreateRequest):
     access = model_access(services)
+    if isinstance(access, AssistantModelAccess) and body.definition.measures:
+        raise ApiProblem(422, "invalid_model_definition", "Assistant actions cannot author named measures.")
     binding = access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
     resource = binding.identity.resource
     # Legacy live-server requests may omit the token. Managed files and
@@ -155,13 +157,18 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
                     principal: Principal = Depends(get_current_principal)):
     with api_errors():
         services = _services(request)
-        source = load_model(services, principal.user_id, model_id)
+        source = load_model(services, principal.user_id, model_id, body.expected_revision)
         connection = services.connections.get(principal.user_id, source.connection_id)
         if connection.database != source.database:
             raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
+        approval = model_write_access(services, principal.user_id, source)
+        if source.definition.measures:
+            catalog = model_catalog(services, principal.user_id, source, fresh=True,
+                                    expected=approval.binding if approval else None)
+            with_source_contract(catalog, source.definition, source.definition)
         return services.models.duplicate(principal.user_id, model_id, body,
                                          require_account=services.connections.requires_account,
-                                         approval=model_write_access(services, principal.user_id, source))
+                                         approval=approval)
 
 
 @router.put("/models/{model_id}", response_model=SchemooModel)

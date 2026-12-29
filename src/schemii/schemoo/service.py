@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from sqlglot import exp
 from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import source_issues
+from .measures import validate_measures
 from .source_contract import model_contract
 from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
 from .store import ModelConflictError
@@ -187,6 +188,7 @@ def with_source_contract(catalog, definition, previous=None):
         if definition.sourceContract:
             rules["sourceContract"] = definition.sourceContract.model_dump(
                 mode="json", by_alias=True, exclude_unset=True, exclude_none=True)
+        validate_measures(catalog, rules)
         contract = model_contract(catalog.document, rules, document(previous) if previous else {})
     except ValidationError as error:
         raise ApiProblem(422, "model_source_limit",
@@ -195,7 +197,10 @@ def with_source_contract(catalog, definition, previous=None):
     except ValueError as error:
         message = "Review unavailable sources in the model editor." if catalog.assistant else str(error)
         raise ApiProblem(422, "invalid_model_source", message) from error
-    return definition.model_copy(update={"sourceContract": contract})
+    saved = definition.model_copy(update={"sourceContract": contract})
+    if not saved.measures:
+        saved.model_fields_set.discard("measures")
+    return saved
 
 
 def validate_draft_connections(catalog, definition):
@@ -223,6 +228,10 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     approval = model_write_access(services, owner, current)
     _check_database(current, profile.database)
     definition = body.definition
+    if "measures" not in definition.model_fields_set:
+        definition = definition.model_copy(update={"measures": current.definition.measures})
+    elif assistant:
+        raise ApiProblem(422, "invalid_model_definition", "Assistant actions cannot author named measures.")
     # Offline assistant reads cannot disclose the original catalog projection.
     # Preserve both the baseline and any field restrictions across a rebuild.
     if assistant and current.definition.exposedFields is not None:

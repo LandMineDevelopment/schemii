@@ -58,6 +58,50 @@ actionable error and records a privacy-safe metadata limit event.
 document (1 MiB by default). Model lists return summaries without loading all model
 documents into memory.
 
+## Named measures in the model API
+
+Set `definition.measures` on model creation or replace the list on a revision-checked
+model PUT. Omission keeps the current list. Send `[]` to clear it. Empty lists
+are omitted from saved responses for older clients. Up to 100 measures share the
+definition's byte limit. Keep each model-local ID stable when renaming a measure.
+Its owner, source connection, database, namespace and revision come from the
+saved model. Layout and Explore saves leave this revision alone.
+
+For example, a measure on an order-line alias can refer to an order filter and
+an order dimension through a many-to-one relationship.
+
+```json
+{
+  "id": "sold",
+  "label": "Units sold",
+  "visibility": "visible",
+  "input": {"table": "sale", "column": "quantity", "family": "integer"},
+  "factKey": ["tenant", "line"],
+  "aggregate": "sum",
+  "dimensions": [{"table": "order", "column": "region"}],
+  "requiredScopeIds": ["completed"],
+  "timeField": {"table": "order", "column": "day"},
+  "additivity": "additive",
+  "units": "pieces",
+  "displayFormat": "number"
+}
+```
+
+`input.table` is the exact physical node ID. One fact is one complete, ordered,
+nonnullable primary or unique key on that node. Its columns must be readable and
+may stay hidden. Inputs, dimensions and date or timestamp fields must be exposed.
+Every grouping path must preserve the fact grain. Required scope IDs refer to
+matching filters with unconditional reach. Such a filter can be optional for
+other queries. Scope predicates may use hidden columns. All definition writes
+recheck these dependencies against the current authorized catalog.
+
+Only sums and counts can declare additivity. Visibility (`visible` or `hidden`)
+is a model setting and grants no access. The assistant cannot read or submit
+measure definitions. Named selection and scope activation in Explore are pending.
+Existing inline aggregate choices remain independent.
+
+## Editing the model
+
 Select **Choose tables and fields** to inspect the source before creating a
 model. Search for tables or views and open the field count to select individual
 columns. Small schemas start fully selected. If the visible schema exceeds 100
