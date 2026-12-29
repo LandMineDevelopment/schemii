@@ -101,11 +101,18 @@ export function renderConfirmations(plan, state, refresh, updateActions) {
 }
 
 export async function saveAdoption(api, plan, signal) {
-  const result = await api.adoptMigrationChanges(plan.id, {
-    expectedDesignRevision: plan.designRevision,
-    reviewDigest: plan.reviewDigest,
-    confirmExternalChanges: true,
-  }, { signal });
+  let result;
+  try {
+    result = await api.adoptMigrationChanges(plan.id, {
+      expectedDesignRevision: plan.designRevision,
+      reviewDigest: plan.reviewDigest,
+      confirmExternalChanges: true,
+    }, { signal });
+  } catch (error) {
+    if (error?.status !== 409 || error.code !== "migration_adoption_committed_reload_required"
+        || error.details?.committed !== true) throw error;
+    return "Live changes adopted. Access changed before the saved details could be shown.";
+  }
   if (!result || result.workspaceId !== plan.workspaceId || result.planId !== plan.id
       || result.catalogFingerprint !== plan.catalogFingerprint
       || !Number.isInteger(result.designRevision) || !Number.isInteger(result.baselineRevision)) {

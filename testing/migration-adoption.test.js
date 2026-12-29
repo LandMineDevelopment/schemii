@@ -187,6 +187,35 @@ test("a rejected adoption and a lost snapshot recover through reads without repl
   })));
 });
 
+test("access changing after commit clears the review and only retries the read", async t => {
+  const { page, server, dialog, open, button, ack, adopt } = await mount(t);
+  await page.setViewportSize(phone);
+  server.save = () => {
+    server.snapshotError = true;
+    return { status: 409, json: { error: {
+      code: "migration_adoption_committed_reload_required", details: { committed: true },
+    } } };
+  };
+  await open.click();
+  await ack.check();
+  await adopt.click();
+  const reload = button("Reload design and review");
+  await expect(reload).toBeFocused();
+  await expect(dialog).toContainText("Live changes adopted. Access changed");
+  await expect(dialog.getByRole("alert")).toContainText("Could not reload the review");
+  await expect(dialog).toContainText("Snapshot unavailable");
+  await expect(dialog.locator(".migration-adoption")).toHaveCount(0);
+  await expect(adopt).toHaveCount(0);
+  await capture(page, "adoption-access");
+  server.snapshotError = false;
+  server.revision = server.plan.designRevision = 4;
+  await reload.press("Enter");
+  await expect(adopt).toBeDisabled();
+  await expect(ack).not.toBeChecked();
+  assert.deepEqual(server.reviews, [3, 4]);
+  assert.equal(server.saves.length, 1);
+});
+
 test("expiry retires consent and SQL and conflict reviews retain their own actions", async t => {
   const { page, server, dialog, open, button, ack, adopt } = await mount(t);
   await page.clock.install();

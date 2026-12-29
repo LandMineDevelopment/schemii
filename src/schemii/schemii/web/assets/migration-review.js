@@ -507,7 +507,8 @@ export function createMigrationReviewController({
   function render() {
     const plan = state.plan;
     const retryLabel = state.reloadDesign ? "Reload design and review" : "Try again";
-    setStatus(state.error ? errorPanel(state.error, { retryLabel, onRetry: refresh }) : null);
+    const heading = state.adoptionResult ? "Could not reload the review" : undefined;
+    setStatus(state.error ? errorPanel(state.error, { heading, retryLabel, onRetry: refresh }) : null);
     if (state.adoptionResult) elements.status.prepend(element("p", { text: state.adoptionResult }));
     // Polling and pending refreshes change status, not the immutable review.
     // Keep its disclosures and scroll position until a new plan arrives.
