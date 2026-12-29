@@ -3,6 +3,10 @@ import {
   relationshipWithoutTargetKey, validatedName, validateExpression,
 } from "./design.js";
 
+function constraintName(existing, value, kind) {
+  return existing && existing.name === value ? existing.name : validatedName(value, `${kind} name`);
+}
+
 export function suggestDesignKeyName(content, { tableId, kind, columnIds, keyId = null }) {
   const table = content.tables.find(item => item.id === tableId);
   if (!table) return "";
@@ -28,7 +32,7 @@ export function saveDesignKey(content, values, randomUUID = () => crypto.randomU
   const existing = values.keyId ? table.keys.find(key => key.id === values.keyId) : null;
   if (values.keyId && !existing) throw new Error("The selected key is no longer in this design.");
   if (!["primary", "unique"].includes(values.kind)) throw new Error("Choose a primary or unique key.");
-  const name = validatedName(values.name, "key name");
+  const name = constraintName(existing, values.name, "key");
   const columnIds = Array.isArray(values.columnIds) ? [...values.columnIds] : [];
   const ownedColumnIds = new Set(table.columns.map(column => column.id));
   if (!columnIds.length || columnIds.some(columnId => !ownedColumnIds.has(columnId))) {
@@ -110,7 +114,7 @@ export function saveDesignCheck(content, values, randomUUID = () => crypto.rando
   if (!table) throw new Error("The selected table is no longer in this design.");
   const existing = values.checkId ? table.checks.find(check => check.id === values.checkId) : null;
   if (values.checkId && !existing) throw new Error("The selected check is no longer in this design.");
-  const name = validatedName(values.name, "check name");
+  const name = constraintName(existing, values.name, "check");
   const expression = String(values.expression || "").trim();
   if (!expression) throw new Error("Enter the condition this check must enforce.");
   if (/^CHECK\s*\(/i.test(expression)) throw new Error("Enter only the condition; Schemii adds CHECK (…) during export.");
@@ -180,8 +184,7 @@ export function saveDesignIndex(content, values, randomUUID = () => crypto.rando
   if (!table) throw new Error("The selected table is no longer in this design.");
   const existing = values.indexId ? table.indexes.find(index => index.id === values.indexId) : null;
   if (values.indexId && !existing) throw new Error("The selected index is no longer in this design.");
-  const name = existing && existing.name === values.name
-    ? existing.name : validatedName(values.name, "index name");
+  const name = constraintName(existing, values.name, "index");
   const method = existing && existing.method === values.method
     ? existing.method : validatedName(values.method || "btree", "index method");
   const columnIds = [...(values.columnIds ?? existing?.columnIds ?? [])];
@@ -267,8 +270,9 @@ export function deleteDesignIndex(content, tableId, indexId) {
   return { content: revised, index };
 }
 
-function designRelationshipFromValues(content, values, relationshipId, randomUUID) {
-  const relationshipName = validatedName(values.name, "relationship name");
+function designRelationshipFromValues(content, values, existing, randomUUID) {
+  const relationshipId = existing?.id;
+  const relationshipName = constraintName(existing, values.name, "relationship");
   const source = content.tables.find(table => table.id === values.sourceTableId);
   const target = content.tables.find(table => table.id === values.targetTableId);
   if (!source || !target) throw new Error("Choose source and target tables from this design.");
@@ -305,10 +309,9 @@ export function createDesignRelationship(content, values, randomUUID = () => cry
 }
 
 export function updateDesignRelationship(content, relationshipId, values, randomUUID = () => crypto.randomUUID()) {
-  if (!content.relationships.some(relationship => relationship.id === relationshipId)) {
-    throw new Error("The selected relationship is no longer in this design.");
-  }
-  return designRelationshipFromValues(content, values, relationshipId, randomUUID);
+  const existing = content.relationships.find(item => item.id === relationshipId);
+  if (!existing) throw new Error("The selected relationship is no longer in this design.");
+  return designRelationshipFromValues(content, values, existing, randomUUID);
 }
 
 export function relationshipDraftFromExisting(content, relationshipId) {

@@ -305,7 +305,7 @@ const impact = createDesignImpactController({
   updateDesignControls, updateHeader, showToast, errorToast,
 });
 const authoring = createDesignAuthoring({
-  state, elements, canvas, isDesignWorkspace, selectedDesignTable, openDialog,
+  state, elements, canvas, tableEditor, isDesignWorkspace, selectedDesignTable, openDialog,
   showToast, conflictPanel: commands.conflictPanel, replaceActiveDesign: commands.replaceActiveDesign,
   requestDesignObjectDeletion: impact.requestDesignObjectDeletion, updateDesignControls, updateHeader,
 });

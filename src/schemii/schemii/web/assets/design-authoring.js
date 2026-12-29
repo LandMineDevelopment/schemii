@@ -11,10 +11,22 @@ import {
 } from "./design-constraints.js";
 import { expressionColumnIds } from "./design.js";
 
+// Single-line inputs strip line breaks even on assignment. Show them escaped
+// and retain the exact imported identifier while editing the other fields.
+function fillName(input, name = "") {
+  input.readOnly = /[\r\n]/.test(name);
+  input.title = input.readOnly ? "This name contains line breaks and will be preserved." : "";
+  input.value = input.readOnly ? JSON.stringify(name) : name;
+  if (input.readOnly) input.dataset.original = name;
+  else delete input.dataset.original;
+}
+
+const readName = input => input.dataset.original ?? input.value;
+
 // Only a confirmed edit crosses the workspace revision boundary. Selection,
 // generated names and ordered columns are private to these authoring tools.
 export function createDesignAuthoring({
-  state, elements, canvas, isDesignWorkspace, selectedDesignTable, openDialog,
+  state, elements, canvas, tableEditor, isDesignWorkspace, selectedDesignTable, openDialog,
   showToast, conflictPanel, replaceActiveDesign,
   requestDesignObjectDeletion, updateDesignControls, updateHeader,
 }) {
@@ -260,7 +272,7 @@ export function createDesignAuthoring({
       showToast("The design changed. Select the index columns again.", { error: true });
       return;
     }
-    if (indexId) canvas.select(tableId, { focus: true });
+    if (indexId && state.selectedTableId === tableId) canvas.select(tableId, { focus: true });
     openDesignIndexEditor({ tableId: tableId || suggestedTableId, indexId, columnIds });
   }
 
@@ -362,11 +374,21 @@ export function createDesignAuthoring({
     const primaryOption = elements.designKeyKind.querySelector('option[value="primary"]');
     primaryOption.disabled = table.keys.some(item => item.kind === "primary" && item.id !== key?.id);
     elements.designKeyKind.value = key?.kind || (primaryOption.disabled ? "unique" : "primary");
-    elements.designKeyName.value = key?.name || "";
+    fillName(elements.designKeyName, key?.name);
     renderDesignKeyColumns();
     updateGeneratedKeyName();
     openDialog(elements.designKeyDialog);
     elements.designKeyName.focus();
+  }
+
+  async function saveAndFocus(content, tableId, dialog) {
+    // Picking columns on the canvas does not navigate away from a table draft.
+    const selectedTableId = tableEditor?.hasDraft ? state.selectedTableId : tableId;
+    const design = await replaceActiveDesign(content, { selectedTableId });
+    if (!design) return;
+    dialog.close();
+    if (designTableById(selectedTableId)) canvas.select(selectedTableId, { notify: true, focus: true });
+    return design;
   }
 
   async function saveConstraint(label, result) {
@@ -380,10 +402,8 @@ export function createDesignAuthoring({
     updateDesignControls();
     replace(status, element("span", { text: `Validating and saving the ${kind}…` }));
     try {
-      const design = await replaceActiveDesign(result.content, { selectedTableId: tableId });
+      const design = await saveAndFocus(result.content, tableId, elements[`design${label}Dialog`]);
       if (!design) return;
-      elements[`design${label}Dialog`].close();
-      if (designTableById(tableId)) canvas.select(tableId, { notify: true, focus: true });
       showToast(`${editing ? "Updated" : "Created"} ${result[kind].name} in design revision ${design.revision}.`);
     } catch (error) {
       replace(status, conflictPanel(error));
@@ -402,7 +422,7 @@ export function createDesignAuthoring({
       result = saveDesignKey(state.design.content, {
         tableId: local.designKeyTableId,
         keyId: local.designKeyEditorId,
-        name: elements.designKeyName.value,
+        name: readName(elements.designKeyName),
         kind: elements.designKeyKind.value,
         columnIds: local.designKeyColumnIds,
       });
@@ -478,7 +498,7 @@ export function createDesignAuthoring({
     elements.saveDesignCheckButton.textContent = check ? "Save check" : "Create check";
     elements.designCheckTable.textContent = table.name;
     elements.designCheckExpression.value = check?.expression || "";
-    elements.designCheckName.value = check?.name || "";
+    fillName(elements.designCheckName, check?.name);
     updateDesignCheckDraft();
     if (check) local.designCheckAutoName = null;
     openDialog(elements.designCheckDialog);
@@ -493,7 +513,7 @@ export function createDesignAuthoring({
       result = saveDesignCheck(state.design.content, {
         tableId: local.designCheckTableId,
         checkId: local.designCheckEditorId,
-        name: elements.designCheckName.value,
+        name: readName(elements.designCheckName),
         expression: elements.designCheckExpression.value,
       });
     } catch (error) {
@@ -590,7 +610,7 @@ export function createDesignAuthoring({
     elements.designIndexTitle.textContent = index ? `Edit ${index.name}` : "Create index";
     elements.saveDesignIndexButton.textContent = index ? "Save index" : "Create index";
     elements.designIndexTable.textContent = table.name;
-    elements.designIndexName.value = index?.name || "";
+    fillName(elements.designIndexName, index?.name);
     const method = elements.designIndexMethod;
     method.querySelector("[data-existing-method]")?.remove();
     if (index?.method && ![...method.options].some(option => option.value === index.method)) {
@@ -620,7 +640,7 @@ export function createDesignAuthoring({
       result = saveDesignIndex(state.design.content, {
         tableId: local.designIndexTableId,
         indexId: local.designIndexEditorId,
-        name: elements.designIndexName.value,
+        name: readName(elements.designIndexName),
         method: elements.designIndexMethod.value,
         columnIds: local.designIndexColumnIds,
         expression: elements.designIndexExpression.value,
@@ -801,7 +821,7 @@ export function createDesignAuthoring({
       : null;
     const tracksGeneratedName = defaults?.tracksGeneratedName
       ?? Boolean(existing && existing.name === existingGeneratedName);
-    elements.designRelationshipName.value = initialName;
+    fillName(elements.designRelationshipName, initialName);
     local.designRelationshipAutoName = tracksGeneratedName ? initialName : null;
     updateRelationshipTargetKeys(draft);
     elements.designRelationshipOnUpdate.value = defaults?.onUpdate ?? existing?.onUpdate ?? "NO ACTION";
@@ -927,7 +947,7 @@ export function createDesignAuthoring({
       return;
     }
     const defaults = {
-      name: elements.designRelationshipName.value,
+      name: readName(elements.designRelationshipName),
       onUpdate: elements.designRelationshipOnUpdate.value,
       onDelete: elements.designRelationshipOnDelete.value,
       deferrable: elements.designRelationshipDeferrable.checked,
@@ -941,7 +961,7 @@ export function createDesignAuthoring({
 
   function designRelationshipValues() {
     return {
-      name: elements.designRelationshipName.value,
+      name: readName(elements.designRelationshipName),
       sourceTableId: elements.designRelationshipSource.value,
       sourceColumnIds: relationshipSourceColumns(),
       targetTableId: elements.designRelationshipTarget.value,
@@ -981,10 +1001,8 @@ export function createDesignAuthoring({
     updateDesignControls();
     replace(elements.designRelationshipStatus, element("span", { text: "Validating and saving the relationship…" }));
     try {
-      const design = await replaceActiveDesign(content, { selectedTableId: relationship.sourceTableId });
+      const design = await saveAndFocus(content, relationship.sourceTableId, elements.designRelationshipDialog);
       if (!design) return;
-      elements.designRelationshipDialog.close();
-      if (designTableById(relationship.sourceTableId)) canvas.select(relationship.sourceTableId, { focus: true });
       const typeCopy = aligned.changes.length
         ? ` Matched ${aligned.changes.length} foreign-key column type${aligned.changes.length === 1 ? "" : "s"}.`
         : "";
