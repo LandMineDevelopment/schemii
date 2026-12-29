@@ -44,7 +44,9 @@ test("a stale saved query keeps its grouping and never inherits or upgrades a pi
 // Exercise the mounted editor, including the normal query reservation, result
 // and release lifecycle. Only the server side of the protocol is simulated.
 async function mounted(t, viewport, existing = false) {
-  const lines = table("lines", ["order_id", "line", "quantity", "product"]);
+  const calculations = existing === "calculations";
+  const lines = table("lines", ["order_id", "line", "quantity", "product", ...(calculations ? ["attempts"] : [])]);
+  if (calculations) lines.columns[4].family = lines.columns[4].dataType = "integer";
   lines.primaryKey = ["order_id", "line"];
   lines.uniqueKeys = [["quantity"], ["line", "order_id"]];
   Object.assign(lines.columns[1], { family: "integer", dataType: "integer", nullable: false });
@@ -66,16 +68,31 @@ async function mounted(t, viewport, existing = false) {
     model.definition.measures = [structuredClone(measure)];
     Object.assign(model.explore, { measure: pin, fields: [field(region)] });
   }
+  if (calculations) {
+    model.definition.measures.push(
+      { ...measure, id: "attempts", label: "Attempts", input: { ...measure.input, column: "attempts" }, dimensions: [region] },
+      { ...measure, id: "private", label: "Private", visibility: "hidden" },
+      { ...measure, id: "other", label: "All orders", requiredScopeIds: [] },
+    );
+    model.explore.reportFilters = [{ id: "east", label: "East coast", mode: "rows",
+      conditions: [{ ...region, operator: "eq", value: "East" }] }];
+    model.explore.fields.push(field(product));
+    model.explore.limit = 1;
+  }
   api.models = [model];
   const writes = [], validations = [], executions = [], previews = [], releases = [];
   const inlinePlan = api.validate;
   function plan(explore) {
-    const item = model.definition.measures[0];
+    const { measures, calculations = [] } = model.definition;
+    const item = [...measures, ...calculations].find(entry => entry.id === explore.measure.id);
+    const { operation, numeratorId, denominatorId, denominatorGrain, filterScope } = item;
+    const expression = item.aggregate ? { aggregate: item.aggregate, dimensions: item.dimensions }
+      : { calculation: { operation, numeratorId, denominatorId, denominatorGrain, filterScope },
+          componentIds: ["sold", "attempts"], dimensions: [region] };
     return { ...inlinePlan().json, grain: explore.fields.length ? "Grouped rows" : "Total",
       sql: 'SELECT SUM("quantity") FROM "lines"', activeScopes: existing ? ["completed", "tag"] : ["completed"], usedRelationships: ["lines_orders"],
-      measure: { ...explore.measure, label: item.label, aggregate: item.aggregate, units: item.units,
+      measure: { ...explore.measure, label: item.label, ...expression, units: item.units,
         displayFormat: item.displayFormat, outputIndex: explore.fields.length, grain: { table: "lines", keyCount: 2 },
-        dimensions: explore.fields.map(({ table, column }) => ({ table, column })),
         effectiveScopes: [{ id: "completed", alternativeId: "done", requiredByMeasure: true }] } };
   }
   api.validate = body => {
@@ -101,6 +118,7 @@ async function mounted(t, viewport, existing = false) {
         Object.assign(model, structuredClone(data), { [revision]: expectedRevision + 1 });
         if (model.explore.measure === null) delete model.explore.measure;
         if (!model.definition.measures?.length) delete model.definition.measures;
+        if (!model.definition.calculations?.length) delete model.definition.calculations;
         return send(model);
       }
       case "GET /previews": return send({ previews });
@@ -117,6 +135,8 @@ async function mounted(t, viewport, existing = false) {
         executions.push(body);
         return send({ execution: { id: "run", status: "succeeded", results: [{ id: "output" }] }, plan: plan(body.explore) });
       case "GET /query-executions/run/results/output":
+        if (calculations) return send({ columns: [{ name: "region" }, { name: "Conversion", dataType: "numeric" }],
+          rows: [["East", 10 / 92]] });
         return send({ columns: [{ name: "region" }, { name: "Units sold", dataType: "integer" }], rows: [["East", 10]] });
       case "DELETE /query-executions/run/results/output":
         releases.push(path);
@@ -373,4 +393,94 @@ test("switching saved groupings verifies the plan pin, keeps filters and restore
   await expect($("#run")).toBeEnabled();
   await expect($("#save-model")).toBeDisabled();
   await expect(page.getByRole("combobox", { name: "Saved measure" })).toBeEnabled();
+});
+
+for (const viewport of [desktop, phone]) test(`filtered ratio and nested percent of total at ${viewport.width}px`, async t => {
+  const { page, $, button, pick, model, writes, validations, executions } = await mounted(t, viewport, "calculations");
+  const name = page.getByLabel("Measure name", { exact: true });
+  const numerator = page.getByLabel("Numerator", { exact: true });
+  const denominator = page.getByLabel("Denominator", { exact: true });
+  const apply = () => button("Apply to model").click();
+  await $("#show-explore").click();
+  await button("New calculation").click();
+  await name.fill("Conversion");
+  await numerator.selectOption("sold");
+  await expect(numerator.locator("option[value=private]")).toHaveCount(0);
+  await expect(denominator.locator("option[value=other]")).toHaveCount(0);
+  await apply();
+  await expect(denominator).toBeFocused();
+  await denominator.selectOption("attempts");
+  await page.getByLabel("Units", { exact: true }).fill("units per attempt");
+  await expect($(".measure-body")).toContainText("Ratio of sums");
+  await expect($(".measure-body")).toContainText("Group by · orders · region");
+  assert(await $(".measure-body").evaluate(node => node.scrollWidth <= node.clientWidth));
+  await capture(page, "ratio");
+  await apply();
+  await expect($("#run")).toBeDisabled();
+  await expect($("#measure-preview input")).toBeDisabled();
+  await $("#show-model").click();
+  await button("New calculation").click();
+  await name.fill("Relative conversion");
+  await page.getByLabel("Calculation", { exact: true }).selectOption("percent_of_total");
+  await numerator.selectOption({ label: "Conversion" });
+  await expect(denominator).toBeDisabled();
+  await expect($(".measure-body")).toContainText("all filtered rows");
+  await capture(page, "share");
+  await apply();
+  await button("Edit calculation Conversion").click();
+  await expect(numerator.locator("option")).toHaveText(["Units sold", "Attempts", "All orders"]);
+  await numerator.selectOption("other");
+  await apply();
+  await expect($(".mf-dialog-error")).toContainText("same required filters");
+  await button("Cancel").click();
+  await button("Edit measure Units sold").click();
+  await button("Remove").click();
+  await expect($(".mf-dialog-error")).toContainText("Conversion");
+  await page.getByLabel("Visibility").selectOption("hidden");
+  await apply();
+  await expect($(".mf-dialog-error")).toContainText("Conversion");
+  await button("Cancel").click();
+  await $("#save-model").click();
+  await $("#show-explore").click();
+  await expect($("#plan-status")).toContainText("revision 3");
+  const [rate, share] = writes[0].definition.calculations;
+  assert.deepEqual(rate, { id: rate.id, label: "Conversion", operation: "ratio", visibility: "visible",
+    numeratorId: "sold", denominatorId: "attempts", denominatorGrain: "group", filterScope: "filtered",
+    displayFormat: "percent", units: "units per attempt" });
+  assert.deepEqual(share, { ...rate, id: share.id, label: "Relative conversion", operation: "percent_of_total",
+    numeratorId: rate.id, denominatorId: rate.id, denominatorGrain: "total", units: "" });
+  assert.deepEqual(writes[0].definition.measures[0], measure);
+  await pick("Saved measure", "Conversion");
+  await expect($(".ui-confirmation")).toContainText("1 incompatible output");
+  await button("Cancel").click();
+  await expect($(".stale-groups li")).toHaveText(["orders · region", "lines · product"]);
+  await expect($("#run")).toBeDisabled();
+  await pick("Saved measure", "Conversion");
+  await button("Use measure").click();
+  await expect($(".measure-plan")).toContainText("Ratio of sums · Units sold ÷ Attempts");
+  await expect($(".measure-plan")).toContainText("Display · units per attempt · percent");
+  await expect($(".measure-plan")).toContainText("Completed orders (required by measure), East coast");
+  await expect($(".measure-plan")).toContainText("zero denominator returns NULL");
+  await expect($("[data-scope-toggle]")).toHaveCount(0);
+  await expect($("#run")).toBeEnabled();
+  await $("#run").click();
+  await expect($("#results td").last()).toHaveText(String(10 / 92));
+  await expect($("#result-status")).toContainText("Conversion · units per attempt · revision 4");
+  const grouped = { ...model.explore, fields: [field(region)] };
+  assert.deepEqual(executions[0].explore, { ...grouped, measure: { id: rate.id, modelRevision: 4 } });
+  await $("#close-query").click();
+  await capture(page, "weighted");
+  await pick("Saved measure", "Relative conversion");
+  await expect($(".measure-plan")).toContainText("all filtered rows, before the preview limit");
+  await expect($("#run")).toBeEnabled();
+  await expect($(".preview-output")).toHaveText("orders · region");
+  assert(await $("#explore-pane").evaluate(node => node.scrollWidth <= node.clientWidth));
+  assert.deepEqual(validations.at(-1), { expectedRevision: 4,
+    explore: { ...grouped, measure: { id: share.id, modelRevision: 4 } } });
+  await capture(page, "total");
+  await $("#save-model").click();
+  await expect($("#save-model")).toBeDisabled();
+  await $("#reload-model").click();
+  await expect($("#run")).toBeEnabled();
+  await expect($("#measure-preview input")).toHaveValue("Relative conversion");
 });

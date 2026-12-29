@@ -4,11 +4,10 @@ import { aggregateChoices, fieldLabel, isCalendarColumn, isNumericColumn, resolv
 import { exposedFields, sameDocument } from "./model-state.js";
 import { boundFilterSources } from "./model-filter-links.js";
 import { summaryLookup } from "./summary-lookup.js";
-import { fieldKey } from "./preview-state.js";
+import { bindMeasure, calculationDetails, fieldKey, measureIndex, measureLabel, numericOutput } from "./measure-choices.js";
 import { validationKey, clearEditorValidation, showEditorValidation } from "./editor-validation.js";
 
 const scalar = new Set(["integer", "numeric", "float", "text", "date", "time", "timestamp", "boolean", "uuid"]);
-const numericOutput = (input, aggregate) => isNumericColumn(input) || ["count", "count_distinct"].includes(aggregate);
 const additive = aggregate => aggregate === "sum" || aggregate === "count";
 const note = text => element("p", { className: "hint", text });
 const row = (...children) => element("div", { className: "measure-row" }, children);
@@ -96,36 +95,94 @@ function checklist(title, choices, selected, onChange, empty) {
   return group;
 }
 
+function calculationFields(value, draft, index, labelFor) {
+  const operands = row();
+  const preview = element("div", { className: "measure-plan", attrs: { "aria-live": "polite" } });
+  let ratioDenominator = value.operation === "ratio" ? value.denominatorId : "";
+  const operation = select("Calculation", [["ratio", "Ratio"], ["percent_of_total", "Percent of total"]], value.operation, key => {
+    value.operation = key;
+    value.denominatorGrain = key === "ratio" ? "group" : "total";
+    value.denominatorId = key === "ratio" ? ratioDenominator : value.numeratorId;
+    refresh();
+  });
+  const visible = [...index.values()].filter(item => item.visibility === "visible");
+  const choices = visible.filter(({ id }) => !bindMeasure(index, { ...value, numeratorId: id, denominatorId: id }).issue)
+    .map(item => [item.id, measureLabel(item, visible)]);
+  function refresh(focus) {
+    const share = value.operation === "percent_of_total";
+    const numerator = select("Numerator", choices, value.numeratorId, id => {
+      value.numeratorId = id;
+      if (share) value.denominatorId = id;
+      refresh("Numerator");
+    });
+    const compatible = share ? [[value.numeratorId, "Filtered total"]]
+      : choices.filter(([denominatorId]) => !bindMeasure(index, { ...value, denominatorId }).issue);
+    const denominator = select("Denominator", compatible,
+      value.denominatorId, id => { value.denominatorId = ratioDenominator = id; refresh("Denominator"); },
+      index.get(value.denominatorId)?.label || value.denominatorId);
+    denominator.querySelector("select").disabled = share || !value.numeratorId;
+    operands.replaceChildren(numerator, denominator);
+    if (focus) operands.querySelector(`[data-validation-key="${focus}"]`).focus();
+    const { measure, issue } = bindMeasure(index, value);
+    if (!measure) {
+      const message = !choices.length ? "Create a visible numeric measure or count first."
+        : value.numeratorId && value.denominatorId ? issue
+        : share ? "Compare each group with the same measure across all filtered rows."
+        : "Choose measures with the same fact table, ordered key and required filters. Both use the same filtered group.";
+      preview.replaceChildren(note(message));
+      return;
+    }
+    const [formula, ...details] = calculationDetails(value, index);
+    const required = measure.requiredScopeIds.map(id => draft.scopes.find(scope => scope.id === id)?.label || id);
+    preview.replaceChildren(element("strong", { text: formula }), ...details.map(note),
+      note(`Required filters · ${required.join(", ") || "None"}`),
+      note(`Group by · ${measure.dimensions.map(labelFor).join(", ") || "No shared dimensions"}`));
+  }
+  refresh();
+  return [operation, operands, preview];
+}
+
 /** Until Apply, every control edits only this dialog's private copy. */
-export function openMeasureEditor({ draft, catalog, existing, onApply }) {
+export function openMeasureEditor({ draft, catalog, existing, calculated, onApply }) {
+  const index = measureIndex(draft);
   const sources = draft.nodes.filter(node => !node.derivation);
   const keys = new Map(sources.map(node => [node.id, keysFor(catalog.tables.find(t => t.name === node.table))]));
   const initial = keys.get(draft.root)?.length ? draft.root : sources.find(node => keys.get(node.id).length)?.id || sources[0]?.id || "";
   const value = structuredClone(existing || {
-    id: crypto.randomUUID(), label: "", visibility: "visible", input: { table: initial, column: "" },
-    aggregate: "sum", factKey: keys.get(initial)?.[0] || [], dimensions: [], timeField: null,
-    requiredScopeIds: [], units: "", displayFormat: "auto", additivity: "additive",
+    id: crypto.randomUUID(), label: "", visibility: "visible", units: "",
+    ...(calculated ? {
+      operation: "ratio", numeratorId: "", denominatorId: "", denominatorGrain: "group",
+      filterScope: "filtered", displayFormat: "percent",
+    } : {
+      input: { table: initial, column: "" }, aggregate: "sum", factKey: keys.get(initial)?.[0] || [],
+      dimensions: [], timeField: null, requiredScopeIds: [], displayFormat: "auto", additivity: "additive",
+    }),
   });
   const original = structuredClone(value);
-  const title = existing ? "Edit measure" : "New measure";
+  const kind = calculated ? "calculation" : "measure";
+  const title = `${existing ? "Edit" : "New"} ${kind}`;
   const dialog = element("dialog", { className: "mf-dialog measure-editor", attrs: { "aria-label": title } });
   const body = element("div", { className: "measure-body" });
   const error = element("p", { className: "mf-dialog-error", attrs: { role: "alert" } });
-  const name = element("input", { attrs: { maxlength: 100, placeholder: "Units sold", autofocus: "" } });
+  const name = element("input", { attrs: { maxlength: 100, placeholder: calculated ? "Conversion rate" : "Units sold", autofocus: "" } });
   name.value = value.label;
   name.oninput = () => { value.label = name.value; };
-  const units = element("input", { attrs: { maxlength: 64, placeholder: "e.g. pieces" } });
+  const units = element("input", { attrs: { maxlength: 64, placeholder: calculated ? "Optional" : "e.g. pieces" } });
   units.value = value.units;
   units.oninput = () => { value.units = units.value; };
-  const calculation = row(), presentation = row();
+  const identity = row(labeled("Measure name", name),
+    select("Visibility", [["visible", "Visible in Explore"], ["hidden", "Hidden"]], value.visibility, key => { value.visibility = key; }));
+  const aggregation = row(), presentation = row();
   const labelFor = field => fieldLabel(draft, catalog, field);
   let options, aggregateChosen = !!existing;
-  function calculationControls() {
-    const input = options.inputs.get(value.input.column);
-    const aggregates = aggregateChoices(draft, catalog, value.input).filter(([key]) => key !== "none");
-    const numeric = numericOutput(input, value.aggregate);
+  function displayControls(numeric) {
     const formats = [["auto", "Automatic"]];
     if (numeric) formats.push(["number", "Number"], ["percent", "Percent"]);
+    presentation.replaceChildren(labeled("Units", units), select("Display format", formats, value.displayFormat, key => { value.displayFormat = key; }));
+  }
+  function aggregateControls() {
+    const input = options.inputs.get(value.input.column);
+    const aggregates = aggregateChoices(draft, catalog, value.input).filter(([key]) => key !== "none");
     const totals = [["non_additive", "Non-additive"]];
     if (additive(value.aggregate)) totals.unshift(["additive", "Additive"]);
     const changeAggregate = key => {
@@ -133,18 +190,23 @@ export function openMeasureEditor({ draft, catalog, existing, onApply }) {
       value.aggregate = key;
       if (!additive(key)) value.additivity = "non_additive";
       if (!numericOutput(input, key)) value.displayFormat = "auto";
-      calculationControls();
-      calculation.querySelector("select").focus();
+      aggregateControls();
+      aggregation.querySelector("select").focus();
     };
-    calculation.replaceChildren(
+    aggregation.replaceChildren(
       select("Aggregate", aggregates, input ? value.aggregate : "", changeAggregate),
       select("Additivity", totals, value.additivity, key => { value.additivity = key; }),
     );
-    for (const control of calculation.querySelectorAll("select")) control.disabled = !input;
-    presentation.replaceChildren(labeled("Units", units), select("Display format", formats, value.displayFormat, key => { value.displayFormat = key; }));
+    for (const control of aggregation.querySelectorAll("select")) control.disabled = !input;
+    displayControls(numericOutput(input, value.aggregate));
   }
 
   function render() {
+    if (calculated) {
+      displayControls(true);
+      body.replaceChildren(identity, ...calculationFields(value, draft, index, labelFor), presentation);
+      return;
+    }
     const fact = value.input.table;
     options = bindings(draft, catalog, fact);
     const factKeys = keys.get(fact) || [];
@@ -165,7 +227,7 @@ export function openMeasureEditor({ draft, catalog, existing, onApply }) {
         value.aggregate = isNumericColumn(value.input) ? "sum" : "count";
       }
       if (!numericOutput(value.input, value.aggregate)) value.displayFormat = "auto";
-      calculationControls();
+      aggregateControls();
     });
     if (!factKeys.length) factControl.append(note("Choose a table with a complete, non-null primary or unique key."));
     if (!inputs.length) inputControl.append(note("Expose a supported physical field on this table first."));
@@ -187,18 +249,14 @@ export function openMeasureEditor({ draft, catalog, existing, onApply }) {
     const times = [["", "No time field"], ...[...options.times].map(([key, field]) => [key, labelFor(field)])];
     const time = select("Time field", times, value.timeField ? fieldKey(value.timeField) : "",
       key => { value.timeField = options.times.get(key) || null; }, value.timeField && labelFor(value.timeField));
-    calculationControls();
+    aggregateControls();
     body.replaceChildren(
-      row(labeled("Measure name", name), select("Visibility", [["visible", "Visible in Explore"], ["hidden", "Hidden"]], value.visibility, key => { value.visibility = key; })),
-      row(factControl, keyControl), row(inputControl, time), calculation, presentation,
+      identity, row(factControl, keyControl), row(inputControl, time), aggregation, presentation,
       groups, checklist("Required filters", filters, new Set(value.requiredScopeIds), ids => { value.requiredScopeIds = ids; },
         "Add an always-evaluated filter that requires matching rows in Filters."),
     );
   }
-  function apply() {
-    const issues = [];
-    const issue = (key, message) => issues.push({ key, message });
-    if (!value.label.trim()) issue("Measure name", "Give this measure a name.");
+  function validateAggregate(issue) {
     const factKeys = keys.get(value.input.table);
     if (!factKeys?.length) issue("Fact table", "Choose a table with a complete, non-null key.");
     else if (!factKeys.some(key => sameDocument(value.factKey, key))) issue("Ordered fact key", "Choose a valid ordered key.");
@@ -209,6 +267,31 @@ export function openMeasureEditor({ draft, catalog, existing, onApply }) {
     }
     if (value.requiredScopeIds.some(id => !options.scopes.some(scope => scope.id === id))) {
       issue("Required filters", "Uncheck unavailable filters or repair them in Filters.");
+    }
+  }
+  const dependent = draft.calculations?.find(item => item.numeratorId === value.id || item.denominatorId === value.id);
+  function apply() {
+    const issues = [];
+    const issue = (key, message) => issues.push({ key, message });
+    if (!value.label.trim()) issue("Measure name", `Give this ${kind} a name.`);
+    if (calculated) {
+      if (!value.numeratorId) issue("Numerator", "Choose a numerator.");
+      else if (!value.denominatorId) issue("Denominator", "Choose a denominator.");
+      else {
+        const binding = bindMeasure(index, value);
+        if (binding.issue) issue(value.operation === "ratio" ? "Denominator" : "Numerator", binding.issue);
+      }
+    } else validateAggregate(issue);
+    if (!issues.length && dependent) {
+      const next = new Map(index).set(value.id, value);
+      for (const item of draft.calculations) {
+        if (item.id === value.id) continue;
+        const problem = bindMeasure(next, item).issue;
+        if (problem) {
+          issue(value.visibility === "hidden" ? "Visibility" : "", `Edit “${item.label}” first. ${problem}`);
+          break;
+        }
+      }
     }
     if (showEditorValidation(body, error, issues)) return;
     value.label = value.label.trim();
@@ -221,9 +304,13 @@ export function openMeasureEditor({ draft, catalog, existing, onApply }) {
     return control;
   };
   const remove = button("Remove", async () => {
-    if (await confirmAction({ title: "Remove measure?", message: `Remove “${existing.label}” from this model?`,
+    if (dependent) {
+      error.textContent = `“${dependent.label}” uses this ${kind}. Edit or remove that calculation first.`;
+      return;
+    }
+    if (await confirmAction({ title: `Remove ${kind}?`, message: `Remove “${existing.label}” from this model?`,
       details: "Previews using it will need a new selection. Save the model to keep this change.",
-      confirmLabel: "Remove measure", onConfirm() {} })) {
+      confirmLabel: `Remove ${kind}`, onConfirm() {} })) {
       dialog.close();
       onApply(null);
     }
