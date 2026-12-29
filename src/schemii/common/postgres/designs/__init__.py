@@ -52,6 +52,7 @@ class Designs:
         format: str,
         *,
         include_drops: bool = False,
+        namespace: str | None = None,
         budget: ReadBudget | None = None,
     ) -> str:
         if budget:
@@ -70,5 +71,5 @@ class Designs:
             )
         if format != "sql":
             raise DesignValidationError("Unknown design export format")
-        validate_content(document)
-        return creation_sql(document, include_drops)
+        dependencies = validate_content(document, namespace)
+        return creation_sql(dependencies, include_drops)

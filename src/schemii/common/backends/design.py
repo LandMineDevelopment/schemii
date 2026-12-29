@@ -416,5 +416,6 @@ class DesignDialect(Dialect, Protocol):
         format: Literal["json", "sql"],
         *,
         include_drops: bool = False,
+        namespace: str | None = None,
         budget: ReadBudget | None = None,
     ) -> str: ...

@@ -7,19 +7,13 @@ from collections import Counter
 from schemii.common.backends.analysis import QueryDefinitionError
 from schemii.common.backends.design import (
     DesignTable,
-    DesignType,
     DesignValidationError,
     DesignView,
     SchemiiDesignContent,
 )
 
+from ..dependencies import Dependencies
 from ..query_analysis import parse_query_definition
-from ..schema_source import (
-    SchemaSourceError,
-    expression_column_names,
-    validate_column_source,
-)
-from ..type_analysis import analyze_type_definition
 
 
 def _valid_identifier(value: str, *, category: str) -> None:
@@ -82,90 +76,9 @@ def validate_relation_names(content: SchemiiDesignContent) -> None:
             reserve(fk.name, f"tables.{source.name}.relationships.{fk.name}", source)
 
 
-def validate_table_sources(table: DesignTable) -> None:
-    """Verify authored SQL independently of the editor's dependency hints."""
-    available = {column.name for column in table.columns}
-
-    def check(value: str | None, label: str, *, index_keys: bool = False) -> None:
-        if value is None:
-            return
-        try:
-            expression_column_names(value, table.name, available, index_keys=index_keys)
-        except SchemaSourceError as error:
-            raise DesignValidationError(
-                f"Cannot generate SQL for {table.name}. {error} in {label}",
-                details={
-                    "table": table.name,
-                    "category": label,
-                    "object": f"tables.{table.name}",
-                },
-            ) from error
-
-    checked: set[tuple[str, str | None, bool]] = set()
-    for column in table.columns:
-        source = (column.data_type, column.default_expression, bool(column.identity))
-        if source not in checked:
-            try:
-                validate_column_source(*source)
-            except SchemaSourceError as error:
-                raise DesignValidationError(
-                    f"Cannot generate SQL for {table.name}.{column.name}. {error}.",
-                    details={
-                        "table": table.name,
-                        "column": column.name,
-                        "object": f"tables.{table.name}.columns.{column.name}",
-                    },
-                ) from error
-            checked.add(source)
-        check(
-            column.generated_expression,
-            f"generated expression for {table.name}.{column.name}",
-        )
-    for constraint in table.checks:
-        check(constraint.expression, f"check constraint {constraint.name}")
-    for index in table.indexes:
-        check(index.expression, f"index expression {index.name}", index_keys=True)
-        check(index.predicate, f"index predicate {index.name}")
-
-
-def design_types_in_dependency_order(content: SchemiiDesignContent) -> list[DesignType]:
-    """Order domains after designed base types while retaining authored order."""
-
-    type_by_name = {design_type.name: design_type for design_type in content.types}
-    dependency_by_name: dict[str, str | None] = {}
-    for design_type in content.types:
-        contract = analyze_type_definition(design_type.definition)
-        dependency = contract.base_type_name
-        dependency_by_name[design_type.name] = (
-            dependency if dependency in type_by_name else None
-        )
-
-    ordered: list[DesignType] = []
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(name: str) -> None:
-        if name in visited:
-            return
-        if name in visiting:
-            raise DesignValidationError(
-                "Designed domains cannot contain circular base-type dependencies",
-                details={"type": name},
-            )
-        visiting.add(name)
-        dependency = dependency_by_name[name]
-        if dependency is not None:
-            visit(dependency)
-        visiting.remove(name)
-        visited.add(name)
-        ordered.append(type_by_name[name])
-
-    for design_type in content.types:
-        visit(design_type.name)
-    return ordered
-
-
-def validate_content(content: SchemiiDesignContent) -> None:
+def validate_content(
+    content: SchemiiDesignContent, namespace: str | None = None
+) -> Dependencies:
     """Validate cross-object invariants Pydantic cannot express locally."""
 
     validate_relation_names(content)
@@ -184,9 +97,12 @@ def validate_content(content: SchemiiDesignContent) -> None:
             if domain_check.name is not None:
                 _valid_identifier(domain_check.name, category="domain constraint name")
         all_ids.append(design_type.id)
-    design_types_in_dependency_order(content)
+    dependencies = Dependencies(content, namespace)
 
     table_by_id = {table.id: table for table in content.tables}
+    columns_by_table: dict[str, set[str]] = {}
+    keys_by_table: dict[str, set[tuple[str, ...]]] = {}
+    names_by_table: dict[str, set[str]] = {}
     for table in content.tables:
         _valid_identifier(table.name, category="table name")
         all_ids.append(table.id)
@@ -195,6 +111,8 @@ def validate_content(content: SchemiiDesignContent) -> None:
             category=f"columns in {table.name}",
         )
         column_ids = {column.id for column in table.columns}
+        columns_by_table[table.id] = column_ids
+        keys_by_table[table.id] = {tuple(key.column_ids) for key in table.keys}
         generated_column_ids = {
             column.id
             for column in table.columns
@@ -349,7 +267,7 @@ def validate_content(content: SchemiiDesignContent) -> None:
                     details={"table": table.name, "index": index.name},
                 )
             all_ids.append(index.id)
-        validate_table_sources(table)
+        names_by_table[table.id] = dependencies.table_sources(table)
 
     for relationship in content.relationships:
         source = table_by_id.get(relationship.source_table_id)
@@ -359,8 +277,8 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 "Relationships must reference tables in this design",
                 details={"relationship": relationship.name},
             )
-        source_ids = {column.id for column in source.columns}
-        target_ids = {column.id for column in target.columns}
+        source_ids = columns_by_table[source.id]
+        target_ids = columns_by_table[target.id]
         if (
             len(relationship.source_column_ids) != len(relationship.target_column_ids)
             or len(relationship.source_column_ids)
@@ -374,11 +292,7 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 "Relationship columns must be unique, paired, and owned by their referenced tables",
                 details={"relationship": relationship.name},
             )
-        target_keys = {
-            tuple(key.column_ids)
-            for key in target.keys
-            if key.kind in {"primary", "unique"}
-        }
+        target_keys = keys_by_table[target.id]
         if tuple(relationship.target_column_ids) not in target_keys:
             raise DesignValidationError(
                 "Relationship targets must match a primary or unique key",
@@ -458,7 +372,7 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 details={"trigger": trigger.name},
             )
         if isinstance(relation, DesignTable):
-            column_names = {column.name for column in relation.columns}
+            column_names = names_by_table[relation.id]
             unknown_columns = sorted(set(trigger.referenced_columns) - column_names)
             if unknown_columns:
                 raise DesignValidationError(
@@ -485,3 +399,4 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 )
         all_ids.append(trigger.id)
     _unique(all_ids, category="design object IDs")
+    return dependencies

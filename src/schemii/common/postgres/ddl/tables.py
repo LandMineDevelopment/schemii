@@ -79,27 +79,25 @@ def plan_relationship_changes(plan: Draft) -> None:
     for identifier in sorted(set(live_relationships) | set(desired_relationships)):
         before = live_relationships.get(identifier)
         after = desired_relationships.get(identifier)
-        changed_relationship_column = bool(
-            plan.safe_type_change_ids
-            & set(
-                [
-                    *(before.source_column_ids if before is not None else ()),
-                    *(before.target_column_ids if before is not None else ()),
-                    *(after.source_column_ids if after is not None else ()),
-                    *(after.target_column_ids if after is not None else ()),
-                ]
-            )
+        rebuild = before is not None and (
+            before.source_table_id in plan.rebuilt_ids
+            or before.target_table_id in plan.rebuilt_ids
         )
-        if before == after and not changed_relationship_column:
-            continue
+        if before == after and not rebuild:
+            # A type change at either end needs the same detachment as an edit.
+            if before is None or (
+                plan.safe_type_change_ids.isdisjoint(before.source_column_ids)
+                and plan.safe_type_change_ids.isdisjoint(before.target_column_ids)
+            ):
+                continue
         if before is not None:
             table = plan.live_tables[before.source_table_id]
             plan.pending.append(
                 PendingStep(
-                    10,
+                    5 if rebuild else 10,
                     "relationship",
                     f"relationships.{before.name}",
-                    "drop",
+                    "drop_for_physical_reorder" if rebuild else "drop",
                     f"ALTER TABLE {qualified(plan.namespace, table.name)} DROP CONSTRAINT {quote_identifier(before.name)};",
                     destructive=after is None,
                 )
@@ -110,7 +108,7 @@ def plan_relationship_changes(plan: Draft) -> None:
                     70,
                     "relationship",
                     f"relationships.{after.name}",
-                    "create",
+                    "restore_after_physical_reorder" if rebuild else "create",
                     relationship_sql(
                         plan.namespace, after, plan.desired_tables, plan.desired_columns
                     ),
@@ -157,6 +155,7 @@ def _plan_table_column_changes(
                     path,
                     "add",
                     f"ALTER TABLE {qualified(plan.namespace, active_name)} ADD COLUMN {column_definition(new)};",
+                    owner=new.id,
                     data_movement=bool(
                         new.default_expression is not None
                         or new.identity is not None
@@ -201,14 +200,14 @@ def _plan_table_column_changes(
                 for column in after.columns
                 if column_id in column.generated_source_column_ids
             )
-            dependent_views = sorted(plan.column_views.get(column_id, ()))
-            if dependent_generated or dependent_views:
+            readers = sorted(plan.column_readers.get(column_id, ()))
+            if dependent_generated or readers:
                 dependencies = [
                     *(
                         f"generated column {after.name}.{name}"
                         for name in dependent_generated
                     ),
-                    *(f"view {name}" for name in dependent_views),
+                    *readers,
                 ]
                 plan.blocking.append(
                     MigrationWarning(
@@ -263,6 +262,7 @@ def _plan_table_column_changes(
                             + (f" USING {conversion.expression}" if conversion else "")
                             + ";"
                         ),
+                        owner=new.id,
                         destructive=bool(
                             conversion and conversion.review.strategy == "custom"
                         ),
@@ -311,6 +311,7 @@ def _plan_table_column_changes(
                     path,
                     "alter_default",
                     f"ALTER TABLE {qualified(plan.namespace, active_name)} ALTER COLUMN {quote_identifier(current_column_name)} {action};",
+                    owner=new.id if new.default_expression is not None else None,
                 )
             )
         if old.nullable != new.nullable:
@@ -379,6 +380,7 @@ def _plan_table_constraint_changes(
                         constraint_sql(
                             plan.namespace, after, new, plan.desired_columns
                         ),
+                        owner=new.id,
                     )
                 )
 
@@ -414,6 +416,7 @@ def _plan_table_index_changes(
                     f"tables.{after.name}.indexes.{new.name}",
                     "create",
                     create_index(plan.namespace, after, new, plan.desired_columns),
+                    owner=new.id,
                 )
             )
 
@@ -430,6 +433,8 @@ def plan_table_changes(plan: Draft) -> None:
                     f"tables.{after.name}",
                     "create",
                     create_table(plan.namespace, after, plan.desired_columns),
+                    owner=after.id,
+                    order=plan.desired_dependencies.table_order[after.name],
                 )
             )
             for index in after.indexes:
@@ -442,6 +447,7 @@ def plan_table_changes(plan: Draft) -> None:
                         create_index(
                             plan.namespace, after, index, plan.desired_columns
                         ),
+                        owner=index.id,
                     )
                 )
             continue
@@ -453,6 +459,7 @@ def plan_table_changes(plan: Draft) -> None:
                     f"tables.{before.name}",
                     "drop",
                     f"DROP TABLE {qualified(plan.namespace, before.name)};",
+                    order=-plan.live_dependencies.table_order[before.name],
                     destructive=True,
                     data_movement=True,
                 )

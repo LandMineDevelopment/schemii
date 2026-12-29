@@ -9,7 +9,11 @@ from pglast.enums import ConstrType
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from schemii.common.backends.analysis import DomainCheckDefinition, TypeDefinition, TypeDefinitionError
+from schemii.common.backends.analysis import (
+    DomainCheckDefinition,
+    TypeDefinition,
+    TypeDefinitionError,
+)
 from schemii.common.backends.schema import TypeFamily
 
 
@@ -75,15 +79,29 @@ def comparable_types(left: str | None, right: str | None) -> bool:
 
 
 _FAMILIES: dict[str, TypeFamily] = {
-    "bigint": "integer", "integer": "integer", "smallint": "integer",
-    "numeric": "numeric", "real": "float", "double precision": "float",
-    "text": "text", "character varying": "text", "character": "text",
-    "char": "text", "bpchar": "text", "name": "text",
-    "boolean": "boolean", "bytea": "binary", "uuid": "uuid",
-    "json": "json", "jsonb": "json",
-    "date": "date", "daterange": "date_range",
-    "timestamp with time zone": "timestamp", "timestamp without time zone": "timestamp",
-    "time with time zone": "time", "time without time zone": "time",
+    "bigint": "integer",
+    "integer": "integer",
+    "smallint": "integer",
+    "numeric": "numeric",
+    "real": "float",
+    "double precision": "float",
+    "text": "text",
+    "character varying": "text",
+    "character": "text",
+    "char": "text",
+    "bpchar": "text",
+    "name": "text",
+    "boolean": "boolean",
+    "bytea": "binary",
+    "uuid": "uuid",
+    "json": "json",
+    "jsonb": "json",
+    "date": "date",
+    "daterange": "date_range",
+    "timestamp with time zone": "timestamp",
+    "timestamp without time zone": "timestamp",
+    "time with time zone": "time",
+    "time without time zone": "time",
 }
 
 
@@ -132,11 +150,6 @@ def _collation(statement: ast.CreateDomainStmt) -> str | None:
 def _domain_definition(statement: ast.CreateDomainStmt) -> TypeDefinition:
     name = _name(tuple(statement.domainname), category="domain name")
     type_parts = tuple(statement.typeName.names or ())
-    if len(type_parts) > 1 and type_parts[0].sval != "pg_catalog":
-        raise TypeDefinitionError(
-            "Omit the schema from a domain base type unless it is pg_catalog",
-            code="target_independent_base_type_required",
-        )
     if not type_parts:
         raise TypeDefinitionError(
             "The domain base type could not be derived",
@@ -206,7 +219,7 @@ def _domain_definition(statement: ast.CreateDomainStmt) -> TypeDefinition:
     )
 
 
-def analyze_type_definition(definition: str) -> TypeDefinition:
+def parse_type_statement(definition: str) -> ast.CreateEnumStmt | ast.CreateDomainStmt:
     """Parse one target-independent enum or domain with PostgreSQL's grammar."""
 
     source = definition.strip()
@@ -228,6 +241,20 @@ def analyze_type_definition(definition: str) -> TypeDefinition:
             code="multiple_statements",
         )
     statement = statements[0].stmt
+    if isinstance(statement, (ast.CreateEnumStmt, ast.CreateDomainStmt)):
+        return statement
+    raise TypeDefinitionError(
+        "The definition must be CREATE TYPE AS ENUM or CREATE DOMAIN",
+        code="create_type_required",
+    )
+
+
+def analyze_type_definition(
+    definition: str | ast.CreateEnumStmt | ast.CreateDomainStmt,
+) -> TypeDefinition:
+    statement = (
+        parse_type_statement(definition) if isinstance(definition, str) else definition
+    )
     if isinstance(statement, ast.CreateEnumStmt):
         name = _name(tuple(statement.typeName), category="type name")
         values = tuple(value.sval for value in statement.vals or ())
@@ -257,9 +284,42 @@ def analyze_type_definition(definition: str) -> TypeDefinition:
             checks=(),
             collation=None,
         )
-    if isinstance(statement, ast.CreateDomainStmt):
-        return _domain_definition(statement)
-    raise TypeDefinitionError(
-        "The definition must be CREATE TYPE AS ENUM or CREATE DOMAIN",
-        code="create_type_required",
+    return _domain_definition(statement)
+
+
+def is_catalog_type(name: str) -> bool:
+    """Common unqualified pg_catalog spellings left unexpanded by the parser."""
+    return (
+        name in _ALIASES
+        or name in _FAMILIES
+        or name in _EQUALITY
+        or name
+        in {"smallserial", "serial", "bigserial", "serial2", "serial4", "serial8"}
+        or name
+        in {
+            "bit",
+            "varbit",
+            "tsvector",
+            "tsquery",
+            "xml",
+            "jsonpath",
+            "pg_lsn",
+            "point",
+            "line",
+            "lseg",
+            "box",
+            "path",
+            "polygon",
+            "circle",
+            "int4range",
+            "int8range",
+            "numrange",
+            "tsrange",
+            "tstzrange",
+            "regclass",
+            "regtype",
+            "regproc",
+            "regprocedure",
+            "regnamespace",
+        }
     )

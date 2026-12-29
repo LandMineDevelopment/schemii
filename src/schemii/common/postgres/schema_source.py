@@ -11,6 +11,8 @@ from pglast.parser import ParseError
 from pglast.stream import RawStream
 from pglast.visitors import Visitor
 
+from .references import QueryReads, SourceReferences
+
 
 class SchemaSourceError(ValueError):
     """A catalog definition cannot be represented by the shared design model."""
@@ -61,37 +63,20 @@ class IndexSource:
     predicate: str | None
 
 
-def is_cte_reference(ancestors, node: ast.RangeVar) -> bool:
-    """Scope CTEs to their SELECT, including only earlier siblings in a nonrecursive WITH."""
-    if node.schemaname:
-        return False
-    enclosing = None
-    while ancestors:
-        parent = ancestors.node
-        if isinstance(parent, ast.CommonTableExpr):
-            enclosing = parent
-        elif isinstance(parent, ast.SelectStmt) and parent.withClause:
-            clause = parent.withClause
-            for cte in clause.ctes:
-                if not clause.recursive and cte is enclosing:
-                    break
-                if cte.ctename == node.relname:
-                    return True
-        ancestors = ancestors.parent
-    return False
-
-
-def physical_relations(definition: str, namespace: str) -> list[tuple[str, str]]:
-    """Resolve parsed identifiers without flattening query-local names."""
-    relations: dict[tuple[str, str], None] = {}
-
-    class Relations(Visitor):
-        def visit_RangeVar(self, ancestors, node):
-            if not is_cte_reference(ancestors, node):
-                relations[node.schemaname or namespace, node.relname] = None
-
-    Relations()(parse_sql(definition))
-    return list(relations)
+def physical_relations(
+    definition: str, namespace: str | None, *, routine: bool = False
+) -> QueryReads:
+    """Collect physical sources, aliases, columns and casts in the same scope."""
+    statements = parse_sql(definition)
+    expected = ast.CreateFunctionStmt if routine else ast.SelectStmt
+    if len(statements) != 1 or not isinstance(statements[0].stmt, expected):
+        raise SchemaSourceError("Expected one PostgreSQL routine or query")
+    reads = QueryReads(namespace)
+    statement = statements[0].stmt
+    reads(statement)
+    if not routine:
+        reads.projection(statement)
+    return reads
 
 
 def _fragment(source: str, *, default: bool = False) -> None:
@@ -134,7 +119,7 @@ class _DefaultExpression(Visitor):
 
 def validate_column_source(
     declaration: str, default: str | None, identity: bool
-) -> None:
+) -> SourceReferences:
     """Require exactly the authored type and optional DEFAULT in column grammar."""
     _fragment(declaration)
     suffix = ""
@@ -175,10 +160,14 @@ def validate_column_source(
             or kind.typmods
         ):
             raise SchemaSourceError("Identity requires smallint, integer or bigint")
+    references = SourceReferences()
+    references(column)
+    return references
 
 
-class _ExpressionColumns(Visitor):
+class _ExpressionColumns(SourceReferences):
     def __init__(self, table: str, available: set[str]) -> None:
+        super().__init__()
         self.table = table
         self.available = available
         self.names: set[str] = set()
@@ -215,7 +204,12 @@ class _ExpressionColumns(Visitor):
 
 
 def expression_column_names(
-    expression: str, table: str, available: set[str], *, index_keys: bool = False
+    expression: str,
+    table: str,
+    available: set[str],
+    *,
+    index_keys: bool = False,
+    references: SourceReferences | None = None,
 ) -> set[str]:
     """Resolve source columns, including ordered keys and operator classes."""
     _fragment(expression)
@@ -232,6 +226,11 @@ def expression_column_names(
         raise SchemaSourceError("Enter a single PostgreSQL expression")
     columns = _ExpressionColumns(table, available)
     columns(statements)
+    if references is not None:
+        references.types.update(columns.types)
+        references.relations.update(columns.relations)
+        references.inputs.update(columns.inputs)
+        references.unary_calls.update(columns.unary_calls)
     return columns.names
 
 
