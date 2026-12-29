@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pglast import ast, parse_sql
+from pglast import ast
 from pglast.stream import RawStream
 
 from schemii.common.backends.ddl import ColumnTypeConversion, ColumnTypeConversionChoice
 
 from ..gateway import quote_identifier
+from .expressions import parse_expression
 from .type_changes import classify_type_change
 
 
@@ -102,29 +103,8 @@ def quote_literal(value: str) -> str:
 
 def _expression(source: str) -> ast.Node:
     try:
-        statements = parse_sql(f"SELECT ({source})")
-        statement = statements[0].stmt
-        if len(statements) != 1 or not isinstance(statement, ast.SelectStmt):
-            raise ValueError()
-        if len(statement.targetList or ()) != 1 or any(
-            getattr(statement, key)
-            for key in (
-                "fromClause",
-                "whereClause",
-                "withClause",
-                "intoClause",
-                "sortClause",
-                "groupClause",
-                "havingClause",
-                "limitCount",
-                "limitOffset",
-                "larg",
-                "rarg",
-            )
-        ):
-            raise ValueError()
-        return statement.targetList[0].val
-    except Exception:
+        return parse_expression(source)
+    except ValueError:
         raise ValueError(
             "Enter one scalar USING expression, without statements or subqueries."
         ) from None

@@ -78,6 +78,10 @@ def column_definition(column: DesignColumn) -> str:
     elif column.default_expression is not None:
         parts.append(f"DEFAULT {column.default_expression.strip()}")
     if not column.nullable:
+        if column.not_null_constraint_name is not None:
+            parts.append(
+                f"CONSTRAINT {quote_identifier(column.not_null_constraint_name)}"
+            )
         parts.append("NOT NULL")
     return " ".join(parts)
 
