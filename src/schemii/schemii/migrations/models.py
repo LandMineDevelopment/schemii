@@ -106,6 +106,29 @@ class MigrationConflict(ApiModel):
     )
 
 
+class AdoptionChange(ApiModel):
+    object_path: str
+    before: Any
+    after: Any
+
+
+class MigrationAdoption(ApiModel):
+    """Exactly what will be saved, independently for the design and baseline."""
+
+    connection_id: str
+    database: str
+    namespace: str
+    baseline_catalog_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    design_changes: list[AdoptionChange] = Field(min_length=1)
+    baseline_changes: list[AdoptionChange] = Field(min_length=1)
+
+
+class MigrationAdoptionRequest(ApiModel):
+    expected_design_revision: Annotated[int, Field(strict=True, ge=0)]
+    review_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirm_external_changes: bool = Field(strict=True)
+
+
 class MigrationPlan(ApiModel):
     """Immutable server-derived review of desired, baseline, and live state."""
 
@@ -122,6 +145,7 @@ class MigrationPlan(ApiModel):
     drift_status: MigrationDriftStatus
     complete: bool
     apply_capable: bool
+    adoption: MigrationAdoption | None = None
     destructive: bool
     column_type_conversions: list[ColumnTypeConversion] = Field(default_factory=list, max_length=160000)
     requires_external_change_acknowledgement: bool

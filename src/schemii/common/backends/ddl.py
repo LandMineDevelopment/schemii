@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
@@ -162,6 +163,19 @@ class DDLResult:
 class TransactionEvidence:
     status: Literal["committed", "aborted", "in progress"]
     target_identity: dict[str, Any]
+
+
+@runtime_checkable
+class AdoptionSession(Protocol):
+    """Hold the reviewed target stable through a metadata-only checkpoint.
+
+    The caller invokes the read again after acquiring its own locks. No native
+    handle or target mutation is part of this capability.
+    """
+
+    def lock_adoption(
+        self, plan: DDLPlan
+    ) -> AbstractContextManager[Callable[[], SchemaModel]]: ...
 
 
 @runtime_checkable

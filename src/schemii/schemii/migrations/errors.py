@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .repository import MigrationConflictError, MigrationStorageUnavailableError
+if TYPE_CHECKING:
+    from .repository import MigrationConflictError, MigrationStorageUnavailableError
 
 
 class MigrationServiceError(RuntimeError):

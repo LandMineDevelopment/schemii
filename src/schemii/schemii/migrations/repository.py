@@ -23,30 +23,27 @@ from pydantic import TypeAdapter
 
 from schemii.common.backends import BackendUnavailableError, registry
 from schemii.common.backends.design import SchemiiDesignContent, authored_content_document, design_fingerprint
+from schemii.common.backends.errors import GatewayError
 from schemii.common.backends.schema import SchemaModel
-from schemii.common.connections.operations import TargetBinding
+from schemii.common.connections.operations import TargetBinding, TargetPermissions
 from schemii.common.connections.policy import ConnectionTargetForbiddenError
 from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.service import LockedConnection
 from schemii.common.connections.store import ConnectionNotFoundError, WriteCancelledError, WriteCheck
 from schemii.common.metadata.permits import Owner
 from schemii.schemii.ai.source_decision import ApprovedSource
-from .claims import claim, renew
 from schemii.schemii.designs.history_retention import prune_postgres_history
-from schemii.schemii.designs.models import SchemiiDesignReplace
-from schemii.schemii.designs.store import (
-    DesignConflictError,
-    DesignRepository,
-    InMemoryDesignRepository,
-    design_object_ids,
-)
+from schemii.schemii.designs.models import SchemiiDesign, SchemiiDesignReplace
+from schemii.schemii.designs.postgres_store import PostgresDesignRepository
+from schemii.schemii.designs.store import DesignRepository, InMemoryDesignRepository
 from schemii.schemii.workspaces.store import WorkspaceImportBaseline
 
+from .claims import claim, renew
+from .errors import MigrationServiceError
 from .models import (
     MigrationDriftResolution,
     MigrationExecution,
     MigrationExecutionStatus,
-    MigrationExternalChange,
     MigrationPlan,
 )
 
@@ -146,6 +143,7 @@ class PlanAuthority:
     connection_owner_id: str | None = None
     target_binding: TargetBinding | None = None
     target_identity: dict[str, Any] | None = None
+    adoption_grant: tuple[str | None, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +152,9 @@ class PlanRecord:
     baseline_id: str
     plan: MigrationPlan
     authority: PlanAuthority
+    # The memory store also tracks revocation and restoration of the same role.
+    # Durable reviews use the cross-server revision in adoption_grant instead.
+    observed_permissions: TargetPermissions | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +275,8 @@ def _validate_execution_authorization(
     confirm_destructive: bool,
     confirm_external_changes: bool,
 ) -> None:
+    if not plan.steps:
+        raise MigrationConflictError("migration_plan_not_executable", "There are no SQL steps to execute")
     if review_digest != plan.review_digest:
         raise MigrationConflictError(
             "migration_review_changed",
@@ -402,6 +405,72 @@ class MigrationRepository(Protocol):
         resolutions: list[dict[str, str]],
         authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution: ...
+
+
+def _validate_checkpoint(
+    record: PlanRecord, current: PlanRecord, baseline: BaselineRecord | None,
+    design: SchemiiDesign, expected_design_revision: int,
+    resolved: SchemiiDesignContent, live: SchemiiDesignContent,
+    resolutions: list[dict[str, str]],
+) -> None:
+    """Recheck the immutable inputs after acquiring the workspace and design locks."""
+    plan, authority = record.plan, record.authority
+    if current != record:
+        raise MigrationConflictError("migration_review_changed", "Refresh the migration review")
+    if plan.adoption:
+        if (
+            plan.status != "reviewable" or resolutions or plan.steps or plan.conflicts
+            or plan.blocking_differences or resolved != authority.merged_content
+            or live != authority.live_content
+        ):
+            raise MigrationConflictError("migration_adoption_unavailable", "Refresh the migration review")
+    elif plan.status != "blocked" or not plan.conflicts or not resolutions:
+        raise MigrationConflictError("drift_plan_not_resolvable", "Migration plan is not awaiting drift resolution")
+    if (
+        design.revision != expected_design_revision or design.revision != plan.design_revision
+        or design.fingerprint != plan.design_fingerprint or design.content != authority.desired_content
+    ):
+        raise MigrationConflictError(
+            "design_changed", "The workspace design changed after the drift review",
+            {"currentDesignRevision": design.revision},
+        )
+    if (
+        baseline is None or baseline.id != record.baseline_id or baseline.revision != plan.baseline_revision
+        or baseline.content != authority.baseline_content
+        or baseline.connection_id != authority.connection_id
+        or (baseline.connection_owner_id or record.owner_id) != (authority.connection_owner_id or record.owner_id)
+        or baseline.database != authority.database or baseline.namespace != authority.namespace
+        or (plan.adoption and (
+            not baseline.complete or baseline.issues
+            or baseline.catalog.fingerprint != plan.adoption.baseline_catalog_fingerprint
+        ))
+    ):
+        raise MigrationConflictError("baseline_changed", "The synchronization baseline changed after review")
+
+
+@contextmanager
+def _memory_checkpoint(
+    designs: InMemoryDesignRepository, key: tuple[str, str], rows: list[BaselineRecord],
+) -> Iterator[None]:
+    """Undo just this workspace on any failure, including a failed final grant check."""
+    # Design replacement replaces whole values except for appending to history.
+    stores: tuple[dict, ...] = (
+        designs._designs, designs._layouts, designs._history_state, designs._position_memory,
+    )
+    saved = [(store, store.get(key)) for store in stores]
+    saved.append((designs._history, designs._history[key].copy() if key in designs._history else None))
+    history_id, length = designs._next_history_id, len(rows)
+    try:
+        yield
+    except BaseException:
+        del rows[length:]
+        designs._next_history_id = history_id
+        for store, value in saved:
+            if value is None:
+                store.pop(key, None)
+            else:
+                store[key] = value
+        raise
 
 
 def _now() -> datetime:
@@ -928,95 +997,48 @@ class InMemoryMigrationRepository:
         resolutions: list[dict[str, str]],
         authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
-        if self._workspace_claim_guard is None:
-            return self._reconcile_drift_locked(
-                record=record,
-                expected_design_revision=expected_design_revision,
-                resolved_content=resolved_content,
-                live_content=live_content,
-                resolutions=resolutions,
-                authorize=authorize,
-            )
-        with self._workspace_claim_guard(
-            record.owner_id, record.plan.workspace_id
-        ):
-            return self._reconcile_drift_locked(
-                record=record,
-                expected_design_revision=expected_design_revision,
-                resolved_content=resolved_content,
-                live_content=live_content,
-                resolutions=resolutions,
-                authorize=authorize,
-            )
-
-    def _reconcile_drift_locked(
-        self,
-        *,
-        record: PlanRecord,
-        expected_design_revision: int,
-        resolved_content: SchemiiDesignContent,
-        live_content: SchemiiDesignContent,
-        resolutions: list[dict[str, str]],
-        authorize: TargetCheck | None = None,
-    ) -> MigrationDriftResolution:
-        # Ordinary design edits hold the design lock when consulting migration
-        # state. Take the same order and validate only after both waits.
-        design_lock = self._designs._lock if isinstance(self._designs, InMemoryDesignRepository) else nullcontext()
-        with design_lock, self._lock:
-            if any(
-                candidate_owner == record.owner_id
-                and candidate.execution.workspace_id == record.plan.workspace_id
-                and _blocks_workspace_lifecycle(candidate)
-                for (candidate_owner, _), candidate in self._executions.items()
-            ):
+        owner, plan, authority = record.owner_id, record.plan, record.authority
+        key = owner, plan.workspace_id
+        if not isinstance(self._designs, InMemoryDesignRepository) or authorize is None:
+            raise MigrationStorageUnavailableError()
+        guard = self._workspace_claim_guard(*key) if self._workspace_claim_guard else nullcontext()
+        # Match the order of ordinary design edits when consulting migration state.
+        with guard, self._designs._lock, self._lock:
+            if self.blocks_workspace_lifecycle(*key):
                 raise MigrationConflictError(
                     "migration_execution_active",
                     "Finish or reconcile the current migration execution before resolving drift",
                 )
-            if authorize is not None:
+            _validate_checkpoint(
+                record, self.get_plan(owner, plan.id), self.current_baseline(*key), self._designs.get(*key),
+                expected_design_revision, resolved_content, live_content, resolutions,
+            )
+            with _memory_checkpoint(self._designs, key, self._baselines[key]):
+                design = self._designs.replace(
+                    *key, SchemiiDesignReplace(
+                        expected_design_revision=expected_design_revision, content=resolved_content,
+                    ), operation_kind="checkpoint",
+                )
+                baseline = self.create_baseline(
+                    owner_id=owner, workspace_id=plan.workspace_id,
+                    connection_id=authority.connection_id,
+                    connection_owner_id=authority.connection_owner_id or owner,
+                    connection_revision=authority.connection_revision,
+                    database=authority.database, namespace=authority.namespace,
+                    design_revision=design.revision, content=live_content, catalog=authority.live_catalog,
+                    complete=True, issues=[], source="drift_reconciliation", expected_predecessor_id=record.baseline_id,
+                )
+                result = MigrationDriftResolution(
+                    id=f"mdr_{secrets.token_hex(16)}", plan_id=plan.id, workspace_id=plan.workspace_id,
+                    design_revision=design.revision, design_fingerprint=design.fingerprint,
+                    baseline_revision=baseline.revision, catalog_fingerprint=plan.catalog_fingerprint,
+                    incorporated_external_changes=plan.external_changes, created_at=_now(),
+                )
                 authorize(None)
-            design = self._designs.replace(
-                record.owner_id,
-                record.plan.workspace_id,
-                SchemiiDesignReplace(
-                    expected_design_revision=expected_design_revision,
-                    content=resolved_content,
-                ),
-                operation_kind="checkpoint",
-            )
-            baseline = self.create_baseline(
-                owner_id=record.owner_id,
-                workspace_id=record.plan.workspace_id,
-                connection_id=record.authority.connection_id,
-                connection_owner_id=record.authority.connection_owner_id or record.owner_id,
-                connection_revision=record.authority.connection_revision,
-                database=record.authority.database,
-                namespace=record.authority.namespace,
-                design_revision=design.revision,
-                content=live_content,
-                catalog=record.authority.live_catalog,
-                complete=True,
-                issues=[],
-                source="drift_reconciliation",
-                expected_predecessor_id=record.baseline_id,
-            )
-            self._plans[(record.owner_id, record.plan.id)] = PlanRecord(
-                owner_id=record.owner_id,
-                baseline_id=record.baseline_id,
-                plan=record.plan.model_copy(update={"status": "resolved"}),
-                authority=record.authority,
-            )
-            return MigrationDriftResolution(
-                id=f"mdr_{secrets.token_hex(16)}",
-                plan_id=record.plan.id,
-                workspace_id=record.plan.workspace_id,
-                design_revision=design.revision,
-                design_fingerprint=design.fingerprint,
-                baseline_revision=baseline.revision,
-                catalog_fingerprint=record.authority.live_catalog.fingerprint,
-                incorporated_external_changes=record.plan.external_changes,
-                created_at=_now(),
-            )
+                self._plans[(owner, plan.id)] = replace(
+                    record, plan=plan.model_copy(update={"status": "resolved"}), observed_permissions=None,
+                )
+                return result
 
 
 def lock_migration_target(cursor: Any, owner_id: str, connection_id: str) -> LockedConnection:
@@ -1664,6 +1686,8 @@ class PostgresMigrationRepository:
         resolutions: list[dict[str, str]],
         authorize: TargetCheck | None = None,
     ) -> MigrationDriftResolution:
+        if authorize is None:
+            raise MigrationStorageUnavailableError()
         serialized = self._json_dump(authored_content_document(resolved_content))
         fingerprint = design_fingerprint(resolved_content)
         with self._transaction() as connection:
@@ -1675,92 +1699,62 @@ class PostgresMigrationRepository:
                     cursor, record.authority.connection_owner_id or record.owner_id,
                     record.authority.connection_id,
                 )
+                key = record.owner_id, record.plan.workspace_id
+                authority = record.authority
                 cursor.execute(
                     """
-                    SELECT id
-                    FROM schemii.workspaces
-                    WHERE owner_id = %s AND id = %s
-                    FOR UPDATE
-                    """,
-                    (record.owner_id, record.plan.workspace_id),
+                    SELECT w.revision, t.connection_owner_id, t.connection_id, t.database_name, t.namespace
+                    FROM schemii.workspaces w
+                    JOIN schemii.workspace_targets t ON t.owner_id=w.owner_id AND t.workspace_id=w.id
+                    WHERE w.owner_id = %s AND w.id = %s FOR UPDATE OF w, t
+                    """, key,
                 )
-                if cursor.fetchone() is None:
-                    raise MigrationNotFoundError("Workspace was not found")
-                if self._workspace_lifecycle_blocked(
-                    cursor, record.owner_id, record.plan.workspace_id
+                workspace = cursor.fetchone()
+                if not workspace or (
+                    workspace["connection_id"] != authority.connection_id
+                    or workspace["connection_owner_id"] != (authority.connection_owner_id or record.owner_id)
+                    or workspace["database_name"] != authority.database
+                    or workspace["namespace"] != authority.namespace
                 ):
+                    raise MigrationConflictError("workspace_target_changed", "Workspace target changed after review")
+                if workspace["revision"] != record.plan.workspace_revision:
+                    raise MigrationConflictError("workspace_changed", "The workspace changed after review")
+                if self._workspace_lifecycle_blocked(cursor, *key):
                     raise MigrationConflictError(
                         "migration_execution_active",
                         "Finish or reconcile the current migration execution before resolving drift",
                     )
                 cursor.execute(
-                    "SELECT status, review_digest FROM schemii.migration_plans WHERE owner_id = %s AND id = %s FOR UPDATE",
+                    "SELECT * FROM schemii.migration_plans WHERE owner_id = %s AND id = %s FOR UPDATE",
                     (record.owner_id, record.plan.id),
                 )
                 plan_row = cursor.fetchone()
-                if plan_row is None:
-                    raise MigrationNotFoundError("Migration plan was not found")
-                if plan_row["status"] != "blocked":
-                    raise MigrationConflictError("drift_plan_not_resolvable", "Migration plan is not awaiting drift resolution")
-                cursor.execute(
-                    "SELECT revision, content FROM schemii.workspace_designs WHERE owner_id = %s AND workspace_id = %s FOR UPDATE",
-                    (record.owner_id, record.plan.workspace_id),
-                )
-                design_row = cursor.fetchone()
-                if design_row is None:
+                if not plan_row or plan_row["review_digest"] != record.plan.review_digest:
+                    raise MigrationConflictError("migration_review_changed", "Refresh the migration review")
+                designs = PostgresDesignRepository(self._connection_factory, history_action_limit=self._history_action_limit)
+                design_row = designs._locked_design_row(cursor, *key)
+                if not design_row:
                     raise MigrationNotFoundError("Workspace design was not found")
-                if design_row["revision"] != expected_design_revision:
-                    raise MigrationConflictError(
-                        "design_changed",
-                        "The workspace design changed after the drift review",
-                        {"currentDesignRevision": design_row["revision"]},
-                    )
                 cursor.execute(
                     """
-                    SELECT cursor_id FROM schemii.workspace_design_history_state
-                    WHERE owner_id = %s AND workspace_id = %s FOR UPDATE
-                    """,
-                    (record.owner_id, record.plan.workspace_id),
+                    SELECT b.* FROM schemii.workspace_schema_baseline_heads h
+                    JOIN schemii.workspace_schema_baselines b ON b.id=h.baseline_id
+                      AND b.revision=h.baseline_revision AND b.owner_id=h.owner_id AND b.workspace_id=h.workspace_id
+                    WHERE h.owner_id = %s AND h.workspace_id = %s FOR UPDATE OF h, b
+                    """, key,
                 )
-                history_state = cursor.fetchone()
-                if authorize is not None:
-                    authorize(target)
-                if history_state is None:
-                    current_content = SchemiiDesignContent.model_validate(
-                        self._json_load(design_row["content"])
-                    )
-                    cursor.execute(
-                        """
-                        INSERT INTO schemii.workspace_design_history_entries (
-                            workspace_id, owner_id, parent_id, source_design_revision,
-                            operation_kind, content, fingerprint
-                        ) VALUES (%s, %s, NULL, %s, 'initial', %s::jsonb, %s)
-                        RETURNING id
-                        """,
-                        (
-                            record.plan.workspace_id,
-                            record.owner_id,
-                            expected_design_revision,
-                            self._json_dump(authored_content_document(current_content)),
-                            design_fingerprint(current_content),
-                        ),
-                    )
-                    history_cursor_id = int(cursor.fetchone()["id"])
-                    cursor.execute(
-                        """
-                        INSERT INTO schemii.workspace_design_history_state (
-                            workspace_id, owner_id, cursor_id, active_tip_id
-                        ) VALUES (%s, %s, %s, %s)
-                        """,
-                        (
-                            record.plan.workspace_id,
-                            record.owner_id,
-                            history_cursor_id,
-                            history_cursor_id,
-                        ),
-                    )
-                else:
-                    history_cursor_id = int(history_state["cursor_id"])
+                baseline_row = cursor.fetchone()
+                _validate_checkpoint(
+                    record, self._plan(plan_row), self._baseline(baseline_row) if baseline_row else None,
+                    designs._design(record.plan.workspace_id, design_row),
+                    expected_design_revision, resolved_content, live_content, resolutions,
+                )
+                designs._ensure_history(cursor, *key, design_row)
+                cursor.execute(
+                    """SELECT cursor_id FROM schemii.workspace_design_history_state
+                       WHERE owner_id = %s AND workspace_id = %s FOR UPDATE""", key,
+                )
+                history_cursor_id = int(cursor.fetchone()["cursor_id"])
                 next_design_revision = expected_design_revision + 1
                 cursor.execute(
                     """
@@ -1809,68 +1803,10 @@ class PostgresMigrationRepository:
                     record.plan.workspace_id,
                     self._history_action_limit,
                 )
-                cursor.execute(
-                    "SELECT revision, objects FROM schemii.workspace_design_layouts WHERE owner_id = %s AND workspace_id = %s FOR UPDATE",
-                    (record.owner_id, record.plan.workspace_id),
-                )
-                layout = cursor.fetchone()
-                objects = self._json_load(layout["objects"])
-                for item in objects:
-                    object_id = item.get("objectId", item.get("object_id"))
-                    if not object_id:
-                        continue
-                    cursor.execute(
-                        """
-                        INSERT INTO schemii.workspace_design_position_memory (
-                            workspace_id, owner_id, object_id, layer, x, y
-                        ) VALUES (%s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (owner_id, workspace_id, object_id) DO UPDATE
-                        SET layer = EXCLUDED.layer, x = EXCLUDED.x, y = EXCLUDED.y,
-                            updated_at = clock_timestamp()
-                        """,
-                        (
-                            record.plan.workspace_id,
-                            record.owner_id,
-                            object_id,
-                            item["layer"],
-                            item["x"],
-                            item["y"],
-                        ),
-                    )
-                allowed = design_object_ids(resolved_content)
-                retained = [item for item in objects if allowed.get(item.get("objectId", item.get("object_id"))) == item.get("layer")]
-                retained_ids = {
-                    item.get("objectId", item.get("object_id")) for item in retained
-                }
-                cursor.execute(
-                    """
-                    SELECT object_id, layer, x, y
-                    FROM schemii.workspace_design_position_memory
-                    WHERE owner_id = %s AND workspace_id = %s
-                    ORDER BY updated_at, object_id
-                    """,
-                    (record.owner_id, record.plan.workspace_id),
-                )
-                for memory in cursor.fetchall():
-                    object_id = memory["object_id"]
-                    if object_id not in retained_ids and allowed.get(object_id) == memory["layer"]:
-                        retained.append(
-                            {
-                                "object_id": object_id,
-                                "layer": memory["layer"],
-                                "x": memory["x"],
-                                "y": memory["y"],
-                            }
-                        )
-                cursor.execute(
-                    """
-                    UPDATE schemii.workspace_design_layouts
-                    SET revision = revision + 1, design_revision = %s,
-                        objects = %s::jsonb, updated_at = clock_timestamp()
-                    WHERE owner_id = %s AND workspace_id = %s
-                    """,
-                    (next_design_revision, self._json_dump(retained), record.owner_id, record.plan.workspace_id),
-                )
+                designs._advance_layout(cursor, *key, SchemiiDesign(
+                    workspace_id=record.plan.workspace_id, revision=next_design_revision,
+                    content=resolved_content, fingerprint=fingerprint,
+                ))
                 baseline = self._insert_baseline(
                     cursor,
                     owner_id=record.owner_id,
@@ -1914,6 +1850,9 @@ class PostgresMigrationRepository:
                     ),
                 )
                 cursor.execute("UPDATE schemii.migration_plans SET status = 'resolved' WHERE id = %s", (record.plan.id,))
+                # All metadata waits, including the layout and baseline head, must
+                # precede the final live inspection. Failure rolls back this transaction.
+                authorize(target)
                 return MigrationDriftResolution(
                     id=reconciliation_id,
                     plan_id=record.plan.id,
@@ -2045,6 +1984,7 @@ class PostgresMigrationRepository:
             "rebuildTableIds": list(authority.rebuild_table_ids),
             **({"targetBinding": asdict(authority.target_binding)} if authority.target_binding else {}),
             "targetIdentity": authority.target_identity,
+            "adoptionGrant": authority.adoption_grant,
         }
 
     def _baseline(self, row: dict[str, Any]) -> BaselineRecord:
@@ -2082,6 +2022,7 @@ class PostgresMigrationRepository:
                 allow_destructive=authority["allowDestructive"],
                 connection_id=authority["connectionId"],
                 target_identity=authority.get("targetIdentity"),
+                adoption_grant=tuple(authority["adoptionGrant"]) if authority.get("adoptionGrant") else None,
                 connection_owner_id=authority.get("connectionOwnerId") or row["owner_id"],
                 connection_revision=authority["connectionRevision"],
                 database=authority["database"], namespace=authority["namespace"],
@@ -2188,6 +2129,8 @@ class PostgresMigrationRepository:
             connection.commit()
         except (
             MigrationRepositoryError,
+            MigrationServiceError,
+            GatewayError,
             WriteCancelledError,
             BackendUnavailableError,
             ConnectionTargetForbiddenError,

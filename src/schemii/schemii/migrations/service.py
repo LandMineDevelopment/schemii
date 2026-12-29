@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from schemii.common.backends import BackendUnavailableError, registry
-from schemii.common.backends.ddl import DDLDialect, DDLPlanningError, DDLRequest, DDLSession, MigrationWarning
+from schemii.common.backends.ddl import (
+    AdoptionSession, DDLDialect, DDLPlanningError, DDLRequest, DDLSession, MigrationWarning,
+)
 from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent, design_fingerprint
 from schemii.common.backends.errors import GatewayError
 from schemii.common.backends.schema import SchemaModel
@@ -48,6 +50,7 @@ from schemii.schemii.workspaces.store import (
 )
 from schemii.schemii.workspaces.models import SchemiiWorkspace, WorkspaceCreateRecord
 
+from .adoption import adoption_preview, check_grant
 from .errors import MigrationServiceError, migration_storage_error
 from .execution import (
     TARGET_ERRORS,
@@ -60,6 +63,7 @@ from .execution import (
 from .models import (
     ColumnTypeAnalysis,
     ColumnTypeAnalysisRequest,
+    MigrationAdoptionRequest,
     MigrationDriftResolution,
     MigrationDriftResolutionRequest,
     MigrationExecution,
@@ -69,6 +73,7 @@ from .models import (
     MigrationReconciliationRequest,
 )
 from .planner import import_warnings, reconcile_designs
+from .reconciliation import reconcile_review
 from .review import review_digest
 from .repository import (
     ExecutionRecord,
@@ -396,6 +401,8 @@ class MigrationService:
     ) -> MigrationPlan:
         """An assistant-supplied binding also requires AI read access throughout review."""
         workspace = self._workspace(owner_id, workspace_id)
+        if workspace.revision != request.expected_workspace_revision:
+            raise MigrationServiceError(409, "workspace_changed", "The workspace changed. Refresh the review.")
         if (
             workspace.connection_id is None
             or workspace.database is None
@@ -512,6 +519,17 @@ class MigrationService:
                             tuple(request.rebuild_table_ids) if request.rebuild_table_ids is not None else None
                         ),
                     ))
+                    if (
+                        ddl.binding != binding or ddl.namespace != workspace.namespace
+                        or ddl.catalog_fingerprint != catalog.fingerprint
+                        or ddl.live != reconciliation.live or ddl.desired != merged
+                    ):
+                        raise TargetChangedError()
+                    adoption = (
+                        adoption_preview(baseline, design.content, reconciliation, ddl)
+                        if isinstance(session, AdoptionSession) else None
+                    )
+                permissions = target.permissions
                 connection_revision = binding.identity.revision
                 self._connections.check_operation(
                     owner_id, workspace.connection_id, operation, expected=binding,
@@ -570,7 +588,7 @@ class MigrationService:
         )
         complete = not reconciliation.conflicts and not ddl.blockers
         merged_fingerprint = design_fingerprint(merged)
-        apply_capable = complete and (request.allow_destructive or not destructive)
+        reviewable = complete and not blocking
         now = self._clock()
         authority = PlanAuthority(
             baseline_content=baseline.content,
@@ -584,6 +602,7 @@ class MigrationService:
             connection_revision=connection_revision,
             target_binding=binding,
             target_identity=ddl.target_identity,
+            adoption_grant=(permissions.role_id, permissions.grant_revision) if adoption else None,
             database=workspace.database,
             namespace=workspace.namespace,
             required_empty_tables=ddl.required_empty_tables,
@@ -592,7 +611,7 @@ class MigrationService:
         fields = dict(
             id=f"mpl_{secrets.token_hex(16)}",
             workspace_id=workspace_id,
-            status="reviewable" if apply_capable else "blocked",
+            status="reviewable" if reviewable else "blocked",
             workspace_revision=workspace.revision,
             design_revision=design.revision,
             design_fingerprint=design.fingerprint,
@@ -601,7 +620,8 @@ class MigrationService:
             merged_design_fingerprint=merged_fingerprint,
             drift_status=drift_status,
             complete=complete,
-            apply_capable=apply_capable,
+            apply_capable=reviewable and bool(ddl.steps),
+            adoption=adoption,
             destructive=destructive,
             column_type_conversions=ddl.conversions,
             requires_external_change_acknowledgement=bool(reconciliation.external_changes),
@@ -619,6 +639,7 @@ class MigrationService:
         def authorize_review(locked: LockedConnection | None = None) -> None:
             self._connections.check_operation(
                 owner_id, binding.identity.profile_id, operation, expected=binding, locked=locked,
+                expected_permissions=permissions if adoption else None,
             )
             check_assistant(locked)
 
@@ -630,6 +651,7 @@ class MigrationService:
                     baseline_id=baseline.id,
                     plan=plan,
                     authority=authority,
+                    observed_permissions=permissions if adoption else None,
                 ),
                 authorize=writer_authorization(authorize_review, check_turn),
             )
@@ -659,151 +681,53 @@ class MigrationService:
 
     def get_plan(self, owner_id: str, plan_id: str) -> MigrationPlan:
         record = self._plan(owner_id, plan_id)
+        plan = record.plan
         try:
-            check_plan_target(self._connections, record, TargetOperation.MIGRATION_REVIEW)
+            operation = TargetOperation.MIGRATION_REVIEW
+            binding = check_plan_target(self._connections, record, operation)
+            if plan.status in {"reviewable", "blocked"} and plan.expires_at <= self._clock():
+                return plan.model_copy(update={"status": "expired", "apply_capable": False, "adoption": None})
+            if plan.adoption:
+                if plan.status != "reviewable":
+                    return plan.model_copy(update={"adoption": None})
+                _, permissions = self._connections.check_permissions(
+                    owner_id, record.authority.connection_id, operation, expected=binding,
+                )
+                check_grant(record, permissions)
+                key = owner_id, plan.workspace_id
+                workspace = self._workspace(*key)
+                design = self._design(*key)
+                baseline = self._repository.current_baseline(*key)
+                if (
+                    not matches_plan_target(workspace, record) or workspace.revision != plan.workspace_revision
+                    or design.revision != plan.design_revision or design.fingerprint != plan.design_fingerprint
+                    or baseline is None or baseline.id != record.baseline_id
+                    or baseline.revision != plan.baseline_revision
+                    or baseline.catalog.fingerprint != plan.adoption.baseline_catalog_fingerprint
+                    or self._repository.blocks_workspace_lifecycle(*key)
+                ):
+                    return plan.model_copy(update={"adoption": None})
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
-        if record.plan.status in {"reviewable", "blocked"} and record.plan.expires_at <= self._clock():
-            return record.plan.model_copy(update={"status": "expired", "apply_capable": False})
-        return record.plan
+        except MigrationStorageUnavailableError as error:
+            raise migration_storage_error(error) from error
+        return plan
 
     def resolve_drift(
         self,
         owner_id: str,
         plan_id: str,
-        request: MigrationDriftResolutionRequest,
+        request: MigrationDriftResolutionRequest | MigrationAdoptionRequest,
         *,
         expected: TargetBinding | None = None,
         sources: tuple[ApprovedSource, ...] = (),
         check_turn: WriteCheck | None = None,
     ) -> MigrationDriftResolution:
         record = self._plan(owner_id, plan_id)
-        operation = TargetOperation.MIGRATION_REVIEW
-        try:
-            binding = check_plan_target(self._connections, record, operation)
-            check_assistant_target(self._connections, binding, expected, sources=sources)
-        except TARGET_ERRORS as error:
-            raise migration_target_error(error) from error
-        plan = record.plan
-        if plan.status != "blocked" or not plan.conflicts:
-            raise MigrationServiceError(
-                409,
-                "drift_plan_not_resolvable",
-                "This migration plan is not awaiting drift resolution",
-            )
-        if plan.expires_at <= self._clock():
-            raise MigrationServiceError(409, "migration_plan_expired", "Refresh the migration review")
-        if request.review_digest != plan.review_digest:
-            raise MigrationServiceError(409, "migration_review_changed", "Migration review digest does not match")
-        if request.expected_design_revision != plan.design_revision:
-            raise MigrationServiceError(
-                409,
-                "design_changed",
-                "The requested design revision does not match the drift review",
-                details={"reviewedDesignRevision": plan.design_revision},
-            )
-        conflict_by_id = {conflict.id: conflict for conflict in plan.conflicts}
-        submitted = {item.conflict_id: item.resolution for item in request.resolutions}
-        if set(submitted) != set(conflict_by_id):
-            raise MigrationServiceError(
-                422,
-                "incomplete_drift_resolutions",
-                "Every server-generated conflict must be resolved exactly once",
-                details={
-                    "requiredConflictIds": sorted(conflict_by_id),
-                    "submittedConflictIds": sorted(submitted),
-                },
-            )
-        for identifier, resolution in submitted.items():
-            if resolution not in conflict_by_id[identifier].allowed_resolutions:
-                raise MigrationServiceError(
-                    422,
-                    "drift_resolution_not_allowed",
-                    "The selected resolution is not valid for this conflict",
-                    details={"conflictId": identifier, "resolution": resolution},
-                )
-
-        workspace = self._workspace(owner_id, plan.workspace_id)
-        if not matches_plan_target(workspace, record):
-            raise MigrationServiceError(
-                409,
-                "workspace_target_changed",
-                "Workspace target changed after review",
-            )
-
-        def check_sources(locked: LockedConnection | None = None) -> None:
-            check_assistant_target(self._connections, binding, expected, locked=locked, sources=sources)
-
-        def authorize_drift(locked: LockedConnection | None = None) -> None:
-            self._connections.check_operation(
-                owner_id, record.authority.connection_id, operation, expected=binding, locked=locked,
-            )
-            check_sources(locked)
-
-        try:
-            with self._connections.use_operation(
-                owner_id, record.authority.connection_id, operation, expected=binding,
-                check_access=check_sources,
-            ) as target:
-                if target.adapter.database != record.authority.database:
-                    raise TargetChangedError()
-                check_sources()
-                with target.adapter.session(record.authority.namespace) as session:
-                    current_catalog = session.inspect_catalog()
-                    if current_catalog.identity != binding.identity:
-                        raise TargetChangedError()
-                authorize_drift()
-        except TARGET_ERRORS as error:
-            raise migration_target_error(error) from error
-        except GatewayError as error:
-            raise MigrationServiceError(502, "postgres_inspection_failed", str(error), retryable=True) from error
-        if (
-            current_catalog.database != record.authority.database
-            or current_catalog.namespace != record.authority.namespace
-            or current_catalog.fingerprint != record.authority.live_catalog.fingerprint
-        ):
-            raise MigrationServiceError(
-                409,
-                "catalog_changed",
-                "PostgreSQL changed again after the drift review; refresh before resolving",
-                details={"currentCatalogFingerprint": current_catalog.fingerprint},
-            )
-        reconciliation = reconcile_designs(
-            record.authority.baseline_content,
-            record.authority.desired_content,
-            current_catalog,
-            resolutions=submitted,
+        return reconcile_review(
+            self._connections, self._repository, self._workspaces, record, request,
+            clock=self._clock, expected=expected, sources=sources, check_turn=check_turn,
         )
-        unresolved = [item for item in reconciliation.conflicts if item.id not in submitted]
-        if unresolved or reconciliation.merged is None:
-            raise MigrationServiceError(
-                409,
-                "drift_resolution_incomplete",
-                "The selected changes do not produce a valid lossless design",
-                details={"conflicts": [item.model_dump(mode="json", by_alias=True) for item in unresolved]},
-            )
-        try:
-            return self._repository.reconcile_drift(
-                record=record,
-                expected_design_revision=request.expected_design_revision,
-                resolved_content=reconciliation.merged,
-                live_content=reconciliation.live,
-                resolutions=[item.model_dump(mode="json", by_alias=True) for item in request.resolutions],
-                authorize=writer_authorization(authorize_drift, check_turn),
-            )
-        except TARGET_ERRORS as error:
-            raise migration_target_error(error) from error
-        except DesignConflictError as error:
-            raise MigrationServiceError(
-                409,
-                "design_changed",
-                "The workspace design changed during reconciliation",
-                details={"currentDesignRevision": error.current_revision},
-            ) from error
-        except MigrationConflictError as error:
-            raise self._repository_conflict(error) from error
-        except MigrationStorageUnavailableError as error:
-            raise self._storage_error(error) from error
 
     def create_execution(
         self,
