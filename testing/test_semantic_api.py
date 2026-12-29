@@ -2,19 +2,23 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from schemii.common.api.errors import install_api_error_handlers
+from schemii.common.api.errors import ApiProblem, install_api_error_handlers
 from schemii.common.auth.middleware import AuthenticationMiddleware
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.console import ConsoleResultColumn
+from schemii.common.backends.placement import SessionTrait
 from schemii.common.backends.results import QueryResult
+from schemii.common.connections.handoff import Action, Intent
+from schemii.common.connections.postgres_store import PostgresConnectionRepository
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.common.query_executions import control_http, routes as results
+from schemii.product_placement import resolve
 from schemii.schemii.console.repository import InMemoryConsoleRepository
 from schemii.schemii.console.service import ConsoleService
 from schemii.schemii.workspaces.store import InMemoryWorkspaceRepository
@@ -61,31 +65,16 @@ class SemanticAPI(fixture.ModelFixture):
             calculation("share", "sold"),
             dict(calculation("internal", "sold"), visibility="hidden"),
         ]
+        tag = fixture.field("tag", "id")
+        start = dict(id="start", type="integer", defaultValue=1234567, label="Hidden input")
         self.scope.update(
             label="Hidden filter label",
             alternatives=[
-                dict(
-                    id="first",
-                    conditions=[dict(table="tag", column="id", operator="lte", value=4)],
-                ),
+                dict(id="first", conditions=[dict(tag, operator="lte", value=4)]),
                 dict(
                     id="since",
-                    inputs=[
-                        dict(
-                            id="start",
-                            type="integer",
-                            defaultValue=1234567,
-                            label="Hidden input",
-                        )
-                    ],
-                    conditions=[
-                        dict(
-                            table="tag",
-                            column="id",
-                            operator="gte",
-                            parameterId="start",
-                        )
-                    ],
+                    inputs=[start],
+                    conditions=[dict(tag, operator="gte", parameterId="start")],
                 ),
             ],
         )
@@ -155,6 +144,49 @@ class SemanticAPI(fixture.ModelFixture):
         self.assertEqual(receipt["status"], "succeeded", receipt)
         return result, url + "/results/" + receipt["results"][0]["id"]
 
+    @patch.object(PostgresConnectionRepository, "profile_from_row")
+    def test_model_placement_preserves_the_revision_and_execution_route(self, profile):
+        profile.return_value = self.access.get.return_value
+        model = dict(id=self.model.id, revision=1, connection_id=self.connection, source="author")
+        cursor, session = Mock(), Mock()
+
+        def select(purpose, item=None):
+            cursor.fetchone.side_effect = [model, {"id": self.connection}]
+            intent = Intent(purpose, self.model.id, item)
+            action = resolve(self.access, cursor, "author", session, intent)
+            assert isinstance(action, Action)
+            self.assertIs(action.plan, self.access.plan_operation.return_value)
+            self.assertEqual(action.revisions, (self.model.id, 1))
+            call = self.access.plan_operation.call_args
+            self.assertEqual(call.args, ("author", self.connection, TargetOperation.MODEL_READ))
+            self.assertIs(call.kwargs["locked"].profile, profile.return_value)
+            self.assertIs(call.kwargs["write_session"], session)
+            return action
+
+        for purpose, item, path in (
+            ("model.measures", None, self.discover),
+            ("model.measures", "1", self.discover),
+            ("model.manifest", "1", self.discover + "/manifest"),
+        ):
+            action = select(purpose, item)
+            self.assertEqual((action.method, action.path), ("GET", path))
+            self.assertEqual(action.query, b"expected_revision=1")
+            self.assertFalse(self.access.plan_operation.call_args.kwargs["traits"])
+            self.assertEqual(self.client.get(path + "?" + action.query.decode()).status_code, 200)
+        action = select("model.executions")
+        self.assertEqual((action.method, action.path, action.query), ("POST", self.execute, b""))
+        self.assertEqual(
+            self.access.plan_operation.call_args.kwargs["traits"], {SessionTrait.RETAINED}
+        )
+        for purpose in ("model.measures", "model.manifest"):
+            for item, status in (("2", 409), ("0", 422), ("1&other=2", 422)):
+                with self.assertRaises(ApiProblem) as denied:
+                    select(purpose, item)
+                self.assertEqual(denied.exception.status_code, status)
+        with self.assertRaises(ApiProblem) as missing:
+            select("model.manifest")
+        self.assertEqual(missing.exception.status_code, 422)
+
     def test_one_readable_projection_and_deterministic_public_manifest(self):
         response = self.client.get(self.discover)
         self.assertEqual(response.status_code, 200, response.text)
@@ -181,6 +213,7 @@ class SemanticAPI(fixture.ModelFixture):
         self.assertEqual(by_id["rate"]["dimensions"], [ORDER])
         self.assertEqual(by_id["rate"]["componentIds"], ["sold", "visits"])
         self.assertEqual(by_id["share"]["calculation"]["denominatorGrain"], "total")
+        start = dict(id="start", type="integer", multiple=False, required=False)
         self.assertEqual(
             data["scopes"],
             [
@@ -191,17 +224,7 @@ class SemanticAPI(fixture.ModelFixture):
                     "rowBehavior": "require_matching",
                     "alternatives": [
                         {"id": "first", "inputs": []},
-                        {
-                            "id": "since",
-                            "inputs": [
-                                {
-                                    "id": "start",
-                                    "type": "integer",
-                                    "multiple": False,
-                                    "required": False,
-                                }
-                            ],
-                        },
+                        {"id": "since", "inputs": [start]},
                     ],
                 }
             ],
@@ -428,6 +451,7 @@ class SemanticAPI(fixture.ModelFixture):
         self.session.inspect_readable.side_effect = change
         for response in (
             self.client.get(self.discover),
+            self.client.get(self.discover + "?expected_revision=1"),
             self.client.get(self.manifest),
             self.client.post(self.execute, json=QUERY),
             self.client.get(page),

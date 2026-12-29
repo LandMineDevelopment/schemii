@@ -155,6 +155,23 @@ defaults, and validate the source, permissions and grain before use. The
 manifest cannot execute a query or grant access. These consumer operations are
 excluded from assistant actions because named measures remain owner-only.
 
+### Routing a read to the file owner
+
+When the session advertises `X-Schemii-Placement: 1`, first POST a selector to
+`/api/v1/common/placements` for each request. For example, send
+`{"purpose":"model.manifest","resource":"model_0123456789abcdef0123456789abcdef","item":"7"}`.
+Use the model ID as `resource` and the positive decimal `expected_revision` as
+`item`. It's required for `model.manifest` and optional for `model.measures`.
+For `model.executions`, omit `item` and keep the revision in the execution body.
+
+On `204`, send the original request directly. Otherwise use the returned
+`reservation` once to POST to `/api/v1/common/operations/{reservation}/dispatch`.
+Leave the body empty for GETs. For execution, send the original JSON and any
+`Query-Control` header on dispatch. For status and pages use `retained.common.view`
+and `retained.common.page` with the execution ID as `resource`. Pages take the
+result ID as `item` and the encoded query string (without `?`) in the dispatch
+`Query-Page` header. Send DELETE requests directly.
+
 ## Editing the model
 
 Select **Choose tables and fields** to inspect the source before creating a

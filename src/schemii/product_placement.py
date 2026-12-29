@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from urllib.parse import urlencode
 import re
 
+from schemii.common.api.errors import ApiProblem
 from schemii.common.api.placements import OwnerRequests
 from schemii.common.auth.service import PROVISION_CAPABILITY
 from schemii.common.backends import TargetOperation as Op
@@ -27,6 +28,10 @@ _MODEL = {
     "explain",
     "parameter-values",
     "domain-values",
+}
+_MODEL_DISCOVERY = {
+    "model.measures": "measures",
+    "model.manifest": "measures/manifest",
 }
 _MODEL_EDITS = {
     "model.replace": ("PUT", ""),
@@ -172,6 +177,28 @@ def resolve(sources, cursor, actor, session, intent: Intent) -> Action | Enrollm
             raise PermissionError
         plan, versions = _model(sources, cursor, actor, session, key, "schemer")
         return Action(plan, path, versions)
+    if task in _MODEL_DISCOVERY:
+        if (task == "model.manifest" and item is None) or (
+            item is not None and not re.fullmatch(r"[1-9][0-9]*", item)
+        ):
+            raise ApiProblem(422, "invalid_revision", "Specify a positive model revision.")
+        plan, versions = _model(sources, cursor, actor, session, key, "schemoo")
+        revision = versions[1]
+        if item is not None and item != str(revision):
+            raise ApiProblem(
+                409,
+                "model_revision_conflict",
+                "The model changed. Review and reselect the measure.",
+                details={"currentRevision": revision},
+            )
+        # Pin even initial discovery across the gap between handoff and the owner read.
+        return Action(
+            plan,
+            f"/api/v1/schemoo/models/{key}/{_MODEL_DISCOVERY[task]}",
+            versions,
+            method="GET",
+            query=urlencode(dict(expected_revision=revision)).encode(),
+        )
     if (
         item is not None
         and task not in {"admin.register", "model.catalog"}
