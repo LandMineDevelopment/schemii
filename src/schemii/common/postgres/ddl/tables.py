@@ -6,16 +6,18 @@ from schemii.common.backends.ddl import MigrationWarning
 from schemii.common.backends.design import DesignTable, SchemiiDesignContent
 
 from ..gateway import quote_identifier
-from .draft import (
-    Draft,
-    PendingStep,
-    by_id,
+from ..rendering import (
     column_definition,
     constraint_sql,
     create_index,
     create_table,
     qualified,
     relationship_sql,
+)
+from .draft import (
+    Draft,
+    PendingStep,
+    by_id,
     same_check,
     same_dependency_set,
     same_index,

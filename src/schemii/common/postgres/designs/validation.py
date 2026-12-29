@@ -14,7 +14,11 @@ from schemii.common.backends.design import (
 )
 
 from ..query_analysis import parse_query_definition
-from ..schema_source import SchemaSourceError, expression_column_names, identity_type
+from ..schema_source import (
+    SchemaSourceError,
+    expression_column_names,
+    validate_column_source,
+)
 from ..type_analysis import analyze_type_definition
 
 
@@ -35,18 +39,47 @@ def _unique(values: list[str], *, category: str) -> None:
         )
 
 
-def _safe_fragment(value: str, *, category: str) -> None:
-    if (
-        "\x00" in value
-        or ";" in value
-        or "--" in value
-        or "/*" in value
-        or "*/" in value
-    ):
-        raise DesignValidationError(
-            f"{category} contains unsupported SQL statement boundaries",
-            details={"category": category},
-        )
+def validate_relation_names(content: SchemiiDesignContent) -> None:
+    """Reserve schema relations and table-local constraints in their own scopes."""
+    owners: dict[tuple[str | None, str], str] = {}
+
+    def reserve(name: str, path: str, table: DesignTable | None = None) -> None:
+        key = (table.id if table is not None else None, name)
+        if key in owners:
+            previous = owners[key]
+            scope = "table constraint" if table is not None else "schema relation"
+            raise DesignValidationError(
+                f"Cannot generate SQL. {previous} and {path} both use "
+                f"the {scope} name {name!r}. Rename one of them.",
+                details={"object": path, "conflict": previous, "name": name},
+            )
+        owners[key] = path
+
+    for table in content.tables:
+        path = f"tables.{table.name}"
+        reserve(table.name, path)
+        for key in table.keys:
+            # PostgreSQL creates a same-named index for each primary or unique key.
+            reserve(key.name, f"{path}.keys.{key.name}")
+            reserve(key.name, f"{path}.keys.{key.name}", table)
+        for index in table.indexes:
+            reserve(index.name, f"{path}.indexes.{index.name}")
+        for check in table.checks:
+            reserve(check.name, f"{path}.checks.{check.name}", table)
+        for column in table.columns:
+            if column.not_null_constraint_name is not None:
+                reserve(
+                    column.not_null_constraint_name,
+                    f"{path}.columns.{column.name}",
+                    table,
+                )
+    for view in content.views:
+        reserve(view.name, f"views.{view.name}")
+    tables = {table.id: table for table in content.tables}
+    for fk in content.relationships:
+        source = tables.get(fk.source_table_id)
+        if source is not None:
+            reserve(fk.name, f"tables.{source.name}.relationships.{fk.name}", source)
 
 
 def validate_table_sources(table: DesignTable) -> None:
@@ -56,21 +89,34 @@ def validate_table_sources(table: DesignTable) -> None:
     def check(value: str | None, label: str, *, index_keys: bool = False) -> None:
         if value is None:
             return
-        _safe_fragment(value, category=label)
         try:
             expression_column_names(value, table.name, available, index_keys=index_keys)
         except SchemaSourceError as error:
             raise DesignValidationError(
-                f"{error} in {label}",
-                details={"table": table.name, "category": label},
+                f"Cannot generate SQL for {table.name}. {error} in {label}",
+                details={
+                    "table": table.name,
+                    "category": label,
+                    "object": f"tables.{table.name}",
+                },
             ) from error
 
+    checked: set[tuple[str, str | None, bool]] = set()
     for column in table.columns:
-        if column.identity and not identity_type(column.data_type):
-            raise DesignValidationError(
-                f"Identity for {table.name}.{column.name} requires smallint, integer or bigint",
-                details={"table": table.name, "column": column.name},
-            )
+        source = (column.data_type, column.default_expression, bool(column.identity))
+        if source not in checked:
+            try:
+                validate_column_source(*source)
+            except SchemaSourceError as error:
+                raise DesignValidationError(
+                    f"Cannot generate SQL for {table.name}.{column.name}. {error}.",
+                    details={
+                        "table": table.name,
+                        "column": column.name,
+                        "object": f"tables.{table.name}.columns.{column.name}",
+                    },
+                ) from error
+            checked.add(source)
         check(
             column.generated_expression,
             f"generated expression for {table.name}.{column.name}",
@@ -122,6 +168,7 @@ def design_types_in_dependency_order(content: SchemiiDesignContent) -> list[Desi
 def validate_content(content: SchemiiDesignContent) -> None:
     """Validate cross-object invariants Pydantic cannot express locally."""
 
+    validate_relation_names(content)
     all_ids: list[str] = []
     _unique([design_type.name for design_type in content.types], category="type names")
     relation_names = [table.name for table in content.tables] + [
@@ -159,9 +206,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 _valid_identifier(
                     column.not_null_constraint_name, category="not null constraint name"
                 )
-            _safe_fragment(
-                column.data_type, category=f"data type for {table.name}.{column.name}"
-            )
             value_generators = sum(
                 value is not None
                 for value in (
@@ -179,16 +223,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 raise DesignValidationError(
                     "Identity columns must be non-nullable",
                     details={"table": table.name, "column": column.name},
-                )
-            if column.default_expression is not None:
-                if not column.default_expression.strip():
-                    raise DesignValidationError(
-                        "Default expressions cannot be empty",
-                        details={"table": table.name, "column": column.name},
-                    )
-                _safe_fragment(
-                    column.default_expression,
-                    category=f"default for {table.name}.{column.name}",
                 )
             if column.generated_expression is not None:
                 if not column.generated_expression.strip():
@@ -217,16 +251,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                     details={"table": table.name, "column": column.name},
                 )
             all_ids.append(column.id)
-        _unique(
-            [key.name for key in table.keys]
-            + [check.name for check in table.checks]
-            + [
-                column.not_null_constraint_name
-                for column in table.columns
-                if column.not_null_constraint_name is not None
-            ],
-            category=f"constraints in {table.name}",
-        )
         if sum(key.kind == "primary" for key in table.keys) > 1:
             raise DesignValidationError(
                 "A table may have only one primary key",
@@ -259,9 +283,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                     details={"table": table.name, "constraint": check.name},
                 )
             all_ids.append(check.id)
-        _unique(
-            [index.name for index in table.indexes], category=f"indexes in {table.name}"
-        )
         for index in table.indexes:
             _valid_identifier(index.name, category="index name")
             _valid_identifier(index.method, category="index method")
@@ -330,7 +351,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
             all_ids.append(index.id)
         validate_table_sources(table)
 
-    relationship_names: set[tuple[str, str]] = set()
     for relationship in content.relationships:
         source = table_by_id.get(relationship.source_table_id)
         target = table_by_id.get(relationship.target_table_id)
@@ -339,25 +359,6 @@ def validate_content(content: SchemiiDesignContent) -> None:
                 "Relationships must reference tables in this design",
                 details={"relationship": relationship.name},
             )
-        relationship_identity = (source.id, relationship.name)
-        if any(
-            column.not_null_constraint_name == relationship.name
-            for column in source.columns
-        ):
-            raise DesignValidationError(
-                "A constraint with this name already exists on the source table",
-                details={"table": source.name, "name": relationship.name},
-            )
-        if relationship_identity in relationship_names:
-            raise DesignValidationError(
-                "Relationship names must be unique on their source table",
-                details={
-                    "category": "relationship names",
-                    "table": source.name,
-                    "name": relationship.name,
-                },
-            )
-        relationship_names.add(relationship_identity)
         source_ids = {column.id for column in source.columns}
         target_ids = {column.id for column in target.columns}
         if (
@@ -408,7 +409,7 @@ def validate_content(content: SchemiiDesignContent) -> None:
             parse_query_definition(view.definition)
         except QueryDefinitionError as error:
             raise DesignValidationError(
-                str(error),
+                f"Cannot generate SQL for view {view.name}. {error}",
                 details={"view": view.name, "reason": error.code},
             ) from error
         all_ids.append(view.id)

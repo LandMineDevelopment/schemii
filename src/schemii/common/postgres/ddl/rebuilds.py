@@ -14,18 +14,20 @@ from schemii.common.backends.design import (
 )
 
 from ..gateway import quote_identifier
+from ..rendering import (
+    column_definition,
+    constraint_sql,
+    create_index,
+    qualified,
+    relationship_sql,
+    statement,
+)
 from .conversions import quote_literal
 from .draft import (
     Draft,
     PendingStep,
     by_id,
-    column_definition,
-    constraint_sql,
-    create_index,
     dependent_views_by_table,
-    qualified,
-    relationship_sql,
-    statement,
 )
 from .expressions import uses_sequence
 
