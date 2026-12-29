@@ -2,7 +2,7 @@ import { element, replace } from "#common/dom.js";
 import { clearDraftErrorOnEdit, draftError } from "./draft-validation.js";
 import { updateDesignTable } from "./design.js";
 import { api } from "./api.js";
-import { columnTypeKey, createColumnTypeAnalysis, supportsIdentity } from "./column-type-analysis.js";
+import { columnTypeKey, conversionCheckMessage, createColumnTypeAnalysis, supportsIdentity } from "./column-type-analysis.js";
 import { createIconButton } from "/assets/common/ui.js";
 import { createSearchableSelect } from "/assets/common/searchable-select.js";
 import { installSortableList } from "/assets/common/sortable.js";
@@ -38,40 +38,45 @@ export function createTableEditor({
   const changedRows = new Set();
   const unsavedStatus = element("span", { text: "Unsaved changes · save to edit related objects." });
   let designColumnDraftSequence = 0;
-  const typeAnalysisSessions = new Map();
   const clearTableError = clearDraftErrorOnEdit(elements.designTableForm);
+  const message = element("p", { attrs: { role: "status", "aria-atomic": "true" } });
+  const action = element("button", { type: "button", className: "ui-button compact", hidden: true });
+  const progress = element("div", { className: "design-type-progress" }, [message, action]);
+  elements.inspectorDesignColumns.before(progress);
+  let checks = null;
 
-  function typeAnalysisSession(container) {
-    const existing = typeAnalysisSessions.get(container);
-    if (existing && !existing.session.disposed) return existing.session;
-    existing?.warning.remove();
+  function showProgress(status) {
+    const text = conversionCheckMessage(status);
+    if (text === message.textContent) return;
+    if (!text && document.activeElement === action) elements.inspectorTableName.focus();
+    message.textContent = text;
+    action.hidden = !text;
+    progress.classList.toggle("design-type-warning", Boolean(status.error));
+    const retry = status.stopped || Boolean(status.error);
+    action.onclick = !text ? null : retry ? checks.retry : checks.stop;
+    action.textContent = retry ? "Retry" : "Stop";
+    action.setAttribute("aria-label", `${action.textContent} conversion checks`);
+  }
+
+  // A new revision can retain the mounted draft. Compare its inputs to the
+  // new saved types by ID, even if the analyst reordered or removed rows.
+  function syncTypeAnalysis() {
+    if (checks?.active()) return;
     const { activeWorkspace, design } = getContext();
-    const warning = element("div", { className: "design-type-warning", hidden: true, attrs: { role: "status", "aria-live": "polite" } });
-    const copy = element("p");
-    const retry = element("button", { type: "button", className: "ui-button compact", text: "Retry conversion checks" });
-    warning.append(copy, retry);
-    container.before(warning);
-    const session = createColumnTypeAnalysis({
-      workspaceId: activeWorkspace.id,
-      design,
-      loadHistory: loadTypeAnalysisHistory,
-      analyze: analyzeColumnType,
+    if (!activeWorkspace?.connectionId && !checks) return;
+    checks?.dispose();
+    const container = elements.inspectorDesignColumns;
+    checks = activeWorkspace?.connectionId ? createColumnTypeAnalysis({
+      workspaceId: activeWorkspace.id, design, loadHistory: loadTypeAnalysisHistory, analyze: analyzeColumnType,
       isActive: () => getContext().activeWorkspace?.id === activeWorkspace.id
         && getContext().activeWorkspace?.connectionId === activeWorkspace.connectionId
         && getContext().design === design && container.isConnected,
-      onStatus: ({ error }) => {
-        warning.hidden = !error;
-        if (!error) return;
-        const code = /^[a-z0-9_]+$/.test(error.code || "") ? error.code : "request_failed";
-        const status = error.status ? `HTTP ${error.status} · ` : "";
-        copy.textContent = error.status === 403
-          ? `Conversion checks are not permitted (${status}${code}). Ask an administrator to check your access. You can save this design; migration review must validate type changes before applying them.`
-          : `Conversion checks are unavailable (${status}${code}). Retry the checks or save this design; migration review must validate type changes before applying them.`;
-      },
-    });
-    retry.addEventListener("click", () => session.retry());
-    typeAnalysisSessions.set(container, { session, warning });
-    return session;
+      onStatus: showProgress,
+    }) : null;
+    const saved = design?.content.tables.find(table => table.id === editingId);
+    const types = new Map(saved?.columns.map(column => [column.id, column.dataType]));
+    showProgress({ remaining: 0 });
+    for (const row of container.children) row.__watchType(checks, types.get(row.dataset.designColumnId));
   }
 
   function appendDesignColumn({
@@ -119,25 +124,20 @@ export function createTableEditor({
       noResultsText: "No matching PostgreSQL type",
     });
     const typeInput = typeSelector.input;
-    const typeWarning = element("p", { className: "design-type-warning", hidden: true, attrs: { role: "status", "aria-live": "polite" } });
-    const typeAnalysis = id && getContext().activeWorkspace?.connectionId
-      ? typeAnalysisSession(container).add({
-        columnId: id,
-        targetType: dataType,
-        isActive: () => row.isConnected,
-        onChange: ({ status, analysis }) => {
-          typeWarning.dataset.analysisStatus = status;
-          typeWarning.hidden = !["pending", "conversion-required"].includes(status);
-          typeWarning.textContent = status === "pending"
-            ? "Checking conversion…"
-            : status === "conversion-required"
-              ? `${analysis.reason}. You can save this design. During migration, explicitly choose how existing values should be converted; strict conversion is the recommended default.`
-              : "";
-        },
-      })
-      : null;
-    const scheduleTypeAnalysis = () => typeAnalysis?.select(typeInput.value);
-    row.__cancelTypeAnalysis = () => typeAnalysis?.dispose();
+    const typeWarning = element("p", { className: "design-type-warning", hidden: true });
+    typeWarning.id = `conversion-warning-${designColumnDraftSequence}`;
+    typeInput.setAttribute("aria-describedby", typeWarning.id);
+    const showAnalysis = ({ status, analysis }) => {
+      typeWarning.hidden = status !== "conversion-required";
+      typeWarning.textContent = typeWarning.hidden ? ""
+        : `${analysis.reason}. You can save this design. Choose how to convert existing values during migration. Strict conversion is recommended.`;
+    };
+    row.__watchType = (session, originalType) => {
+      row.__typeAnalysis = id && originalType && session?.add({
+        columnId: id, originalType, targetType: typeInput.value, isActive: () => row.isConnected, onChange: showAnalysis,
+      });
+      if (!row.__typeAnalysis) showAnalysis({ status: "idle" });
+    };
     typeSelector.root.dataset.changeObjectId = transitionId;
     typeSelector.root.dataset.changeField = "dataType";
     const typeModifierCopy = element("span", { className: "design-type-modifier-summary" });
@@ -232,7 +232,7 @@ export function createTableEditor({
         typeSelector.setOptions(typeOptions(finalType));
         typeSelector.setValue(finalType);
         typeModifierCopy.textContent = postgresTypeModifierSummary(parsePostgresTypeModifier(finalType));
-        scheduleTypeAnalysis();
+        row.__typeAnalysis?.select(typeInput.value);
       } catch (error) {
         event.currentTarget.setCustomValidity(error.message);
       }
@@ -244,7 +244,7 @@ export function createTableEditor({
       typeSelector.setOptions(typeOptions(typeInput.value));
       syncTypeModifierEditor({ expand: true });
       syncBehavior();
-      scheduleTypeAnalysis();
+      row.__typeAnalysis?.select(typeInput.value);
     });
     const nullableInput = element("input", { type: "checkbox", dataset: { designColumnNullable: "" } });
     nullableInput.checked = nullable && !primary;
@@ -333,7 +333,7 @@ export function createTableEditor({
           tone: "amber",
         }]);
         typeSelector.destroy();
-        row.__cancelTypeAnalysis();
+        row.__typeAnalysis?.dispose();
         row.remove();
         sorter.refresh();
         onMutate?.();
@@ -390,15 +390,11 @@ export function createTableEditor({
       savedByRow.clear();
       changedRows.clear();
       primaryIds.clear();
+      checks?.dispose();
+      checks = null;
+      showProgress({ remaining: 0 });
     }
-    const analysis = typeAnalysisSessions.get(container);
-    analysis?.session.dispose();
-    analysis?.warning.remove();
-    typeAnalysisSessions.delete(container);
-    for (const row of container.children) {
-      row.__cancelTypeAnalysis?.();
-      row.__designTypeSelector?.destroy();
-    }
+    for (const row of container.children) row.__designTypeSelector?.destroy();
     replace(container);
   }
 
@@ -473,6 +469,7 @@ export function createTableEditor({
 
   function syncRevision() {
     if (!editingId) return;
+    syncTypeAnalysis();
     replace(elements.inspectorTableStatus, dirty ? unsavedStatus : element("span", {
       text: `Saved in design revision ${getContext().design?.revision ?? "current"}.`,
     }));
@@ -526,6 +523,7 @@ export function createTableEditor({
     }
     if (editingId === designedTable.id && dirty) {
       if (savedTable !== designedTable) markInspectorTableDirty();
+      syncTypeAnalysis();
       elements.inspectorTitle.textContent = elements.inspectorTableName.value.trim() || "Untitled table";
       updateInspectorColumnCount();
       updateInspectorTableActions();
@@ -582,7 +580,7 @@ export function createTableEditor({
     if (!dirty) return;
     if (result.kind === "column") {
       const row = elements.inspectorDesignColumns.querySelector(`[data-design-column-id="${CSS.escape(result.object.id)}"]`);
-      row?.__cancelTypeAnalysis?.();
+      row?.__typeAnalysis?.dispose();
       row?.__designTypeSelector?.destroy();
       row?.remove();
       inspectorTableColumnSorter.refresh();
@@ -606,6 +604,7 @@ export function createTableEditor({
   });
 
   signal?.addEventListener("abort", () => {
+    progress.remove();
     inspectorTableColumnSorter.destroy();
     designTableColumnSorter.destroy();
     clearDesignColumns(elements.inspectorDesignColumns);

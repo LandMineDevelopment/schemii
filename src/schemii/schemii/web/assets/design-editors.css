@@ -185,8 +185,30 @@
 .relationship-type-alignment code { color: #c2ddd5; font: inherit; }
 .design-relationship-dialog .form-status { min-height: 16px; padding-bottom: 5px; }
 .design-type-warning { grid-column: 1 / -1; margin: 0; padding: 8px; border: 1px solid #80652b; border-radius: 7px; background: #282114; color: #e9c473; font-size: 12px; line-height: 1.5; }
-.design-type-warning[data-analysis-status="pending"] { padding: 0; border: 0; background: none; color: var(--muted); }
-.design-type-warning > p { margin: 0 0 8px; }
+.design-type-progress > p { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.design-type-progress:has(button:not([hidden])) {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 7px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.design-type-progress:not(.design-type-warning):has(button:not([hidden])) {
+  padding: 4px;
+  font-size: var(--ui-type-control);
+  background: var(--panel);
+}
+.design-type-progress:has(button:not([hidden])) + .design-columns :focus { scroll-margin-top: 54px; }
+.design-type-progress.design-type-warning + .design-columns :focus { scroll-margin-top: 120px; }
+.design-type-progress > .ui-button { min-width: 64px; min-height: 36px; flex: none; }
+@media (max-width: 680px) {
+  .design-type-progress > .ui-button { min-height: 40px; }
+}
 
 /* The two view panes require 720px plus the dialog border and insets. */
 @media (max-width: 750px) {
