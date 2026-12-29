@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="assets/workspace-canvas.css" />
     <link rel="stylesheet" href="assets/workspace-browser.css" />
     <link rel="stylesheet" href="assets/workspace-picker.css" />
+    <link rel="stylesheet" href="assets/design-import.css" />
     <link rel="stylesheet" href="assets/design-editors.css" />
     <link rel="stylesheet" href="assets/workspace-inspector.css" />
     <link rel="stylesheet" href="assets/snapshot-diagram.css" />
@@ -394,9 +395,8 @@
               <div id="workspace-source-status" role="status"></div>
               <ul id="workspace-sources" aria-label="Saved connections"></ul>
               <button class="ui-button" id="workspace-manage-connections" type="button" aria-haspopup="dialog" hidden>Manage connections</button>
-              <button id="workspace-local" type="button" class="workspace-source" data-ui-icon-leading="add">
-                <span><strong>Local design</strong><small>Start without a database</small></span>
-              </button>
+              <button id="workspace-local" type="button" class="workspace-source" data-ui-icon-leading="add"><span><strong>Local design</strong><small>Start without a database</small></span></button>
+              <button id="workspace-import" type="button" class="workspace-source" data-ui-icon-leading="upload" aria-haspopup="dialog"><span><strong>Import design JSON</strong><small>Open a copy as a new local design</small></span></button>
             </div>
             <button class="ui-button compact" type="button" id="workspace-back" data-ui-icon-leading="earlier" hidden>Back to sources</button>
             <div id="workspace-name-field" hidden>
@@ -414,7 +414,7 @@
           </form>
           <section class="workspace-library" aria-labelledby="saved-workspaces">
             <header>
-              <h3 id="saved-workspaces">Saved designs <span id="workspaces-count" role="status"></span></h3>
+              <h3 id="saved-workspaces" tabindex="-1">Saved designs <span id="workspaces-count" role="status"></span></h3>
               <button class="ui-icon-button compact" id="reload-workspaces-button" type="button" data-ui-icon="refresh" aria-label="Reload workspaces"></button>
             </header>
             <label class="workspace-search">

@@ -2,6 +2,7 @@ import { element, errorPanel, formatTimestamp, replace } from "#common/dom.js";
 import { createSearchableSelect } from "#common/searchable-select.js";
 import { closeDetailsMenus, createIconButton, createIconElement } from "#common/ui.js";
 import { createLatestRequestController } from "./request-coordinator.js";
+import { bindDesignImport } from "./design-import.js";
 import { publicText, sourceCount, sourceDescriptions } from "./workspace-sources.js";
 
 const byId = id => document.getElementById(id);
@@ -70,7 +71,8 @@ export function createWorkspacePicker({
     working.refresh(discovery);
   }
 
-  async function loadWorkspaces() {
+  async function loadWorkspaces({ find } = {}) {
+    if (find) { filter.value = find; byId("saved-workspaces").focus(); }
     const request = lists.begin();
     reload.disabled = true;
     loadError = null;
@@ -236,6 +238,7 @@ export function createWorkspacePicker({
     const index = state.workspaces.findIndex(item => item.id === workspace.id);
     if (index < 0) state.workspaces.unshift(workspace);
     else state.workspaces[index] = workspace;
+    if (reload.disabled || loadError) return loadWorkspaces();
     renderWorkspaces();
   }
 
@@ -410,12 +413,10 @@ export function createWorkspacePicker({
     if (!local && (!namespace || !schema.input.reportValidity())) return;
     if (local && !name) {
       nameInput.setCustomValidity("Enter a workspace name.");
-      nameInput.reportValidity();
-      return;
+      return nameInput.reportValidity();
     }
     const current = generation;
-    submitting = true;
-    form.inert = true;
+    form.inert = submitting = true;
     replace(status);
     syncSubmit();
     try {
@@ -428,8 +429,7 @@ export function createWorkspacePicker({
         return;
       }
       if (!local && (!chosen?.canInspect || chosen !== profile(connectionId) || sources.loading || sources.error)) {
-        status.textContent = "Connection changed. Choose the connection and schema again.";
-        return;
+        return replace(status, "Connection changed. Choose the connection and schema again.");
       }
       const result = local ? null : await api.openSchemaWorkspace({ connectionId, namespace });
       const workspace = local ? await api.createWorkspace({ name }) : result.workspace;
@@ -446,13 +446,16 @@ export function createWorkspacePicker({
       if (current === generation) replace(status, errorPanel(error));
       else errorToast(error);
     } finally {
-      submitting = false;
-      form.inert = false;
+      form.inert = submitting = false;
       syncSubmit();
     }
   }
 
+  const closeImport = bindDesignImport({
+    api, state, signal, dialog, openDialog, navigationIssue, flushLayoutBeforeTransition, remember, openWorkspace, loadWorkspaces,
+  });
   function openWorkspaces({ create = false } = {}) {
+    closeImport();
     generation++;
     closeDetailsMenus();
     filter.value = "";
@@ -470,8 +473,7 @@ export function createWorkspacePicker({
     schemas.cancel();
     schema.close();
   }, { signal });
-  reload.addEventListener("click", loadWorkspaces, { signal });
-  reload.addEventListener("click", refreshSources, { signal });
+  reload.addEventListener("click", () => { void loadWorkspaces(); refreshSources(); }, { signal });
   function resume() {
     if (!document.hidden && dialog.open && !snapshots.isOpen && !working.isOpen) refreshSources();
   }
