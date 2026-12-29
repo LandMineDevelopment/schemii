@@ -18,7 +18,7 @@ def pin(revision=1):
     return dict(id="sold", modelRevision=revision)
 
 
-class MeasureQueryTest(fixtures.ModelFixture):
+class MeasureQueryFixture(fixtures.ModelFixture):
     def connect(self, engine, parts=("db",)):
         super().connect(engine, parts)
         self.request.app.state.auth.enabled = False
@@ -66,6 +66,8 @@ class MeasureQueryTest(fixtures.ModelFixture):
         self.assertEqual(statement.purpose, "analytics")
         return statement, result["plan"]
 
+
+class MeasureQueryTest(MeasureQueryFixture):
     def test_saved_groupings_count_equal_lines_once_and_preserve_scope_inputs(self):
         # Reuse the offline row fixture. Lines 1 and 2 each have two matching tags;
         # the independently required author rule excludes line 4 (quantity 7).

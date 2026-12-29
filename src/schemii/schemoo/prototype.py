@@ -6,6 +6,7 @@ per compilation. Filter requirement and unmatched-row handling are independent.
 
 from sqlglot import exp
 
+from .calculation_queries import calculation_query
 from .catalog import ModelCatalog
 from .measure_queries import measure_metadata
 from .join_types import validate_join_types
@@ -356,7 +357,6 @@ class _ScopeParticipation:
 class _OutputCompilation:
     expressions: list[exp.Expression]
     grouping: list[exp.Expression]
-    labels: set[str]
     aggregated: bool
     warnings: list[str]
     repetition_diagnostics: list[dict]
@@ -620,8 +620,7 @@ def _plan_preview(validated: _ValidatedPreview, *, summary) -> _PreviewPlan:
     })
     scope_joins = _path_nodes(model, parents, root, scope_participation.preserved_required_nodes) - selected
     matching = _path_nodes(model, parents, root, {item["table"] for item in scope_participation.matching})
-    # A drill uses the original measures for participation, plus any detail
-    # columns explicitly selected above.
+    # A drill uses the original measures for participation plus the selected details.
     if scope_joins and (summary or any(
         field.get("aggregate", "none") != "none"
         or model.derived.get(field["table"], {}).get("kind") == "aggregate"
@@ -758,8 +757,7 @@ class _PreviewCompiler:
             alias = self.plan.aliases[node]
             expression: exp.Expression = exp.column(name, table=alias, quoted=True)
             aggregate = field.get("aggregate", "none")
-            # Node IDs are stable internal references and may contain generated
-            # alias identifiers. Result columns use the author-facing model label.
+            # Use the author-facing label, since internal node IDs can be generated aliases.
             label = f"{self.model.nodes[node]['label']}.{name}"
             definition = self.model.derived.get(node)
             if definition:
@@ -812,7 +810,7 @@ class _PreviewCompiler:
                         "relationships": relationships,
                     })
                     warnings.append(message)
-                label = self.named_measure["label"] if self.named_measure else f"{aggregate}({label})"
+                label = self.named_measure.definition["label"] if self.named_measure else f"{aggregate}({label})"
                 expression = aggregate_field(expression, aggregate)
             elif aggregate != "derived" or not summary:
                 raise ValueError("Unsupported aggregation.")
@@ -820,7 +818,7 @@ class _PreviewCompiler:
                 raise ValueError(f"Field selected twice: {label}.")
             labels.add(label)
             expressions.append(expression.as_(label, quoted=True))
-        return _OutputCompilation(expressions, grouping, labels, aggregated, warnings, repetition_diagnostics)
+        return _OutputCompilation(expressions, grouping, aggregated, warnings, repetition_diagnostics)
 
     def compile_joins(self, query: exp.Select) -> list[str]:
         warnings, names = [], self.plan.aliases
@@ -907,7 +905,9 @@ class _PreviewCompiler:
         join_warnings = self.compile_joins(query)
         if where:
             query.where(*where, copy=False)
-        if output.aggregated and output.grouping:
+        if self.named_measure and self.named_measure.calculations:
+            query = calculation_query(query, self.named_measure, self.model.dialect, self.plan.aliases[self.validated.root])
+        elif output.aggregated and output.grouping:
             query.group_by(*output.grouping, copy=False)
         if self.bounded:
             query.limit(exp.Literal.number(self.validated.limit), copy=False)

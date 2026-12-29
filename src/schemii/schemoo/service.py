@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import cached_property
 
 from schemii.common.api.errors import ApiProblem
@@ -14,7 +15,7 @@ from sqlglot import exp
 from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import source_issues
 from .measure_queries import resolve_measure
-from .measures import validate_measures
+from .measures import preserve_omitted_measures, validate_measures
 from .source_contract import model_contract
 from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
 from .store import ModelConflictError
@@ -204,8 +205,9 @@ def with_source_contract(catalog, definition, previous=None):
         message = "Review unavailable sources in the model editor." if catalog.assistant else str(error)
         raise ApiProblem(422, "invalid_model_source", message) from error
     saved = definition.model_copy(update={"sourceContract": contract})
-    if not saved.measures:
-        saved.model_fields_set.discard("measures")
+    for key in ("measures", "calculations"):
+        if not getattr(saved, key):
+            saved.model_fields_set.discard(key)
     return saved
 
 
@@ -232,11 +234,9 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
     assistant = assistant_access(services)
     current, profile = load_model_with_profile(services, owner, model_id, body.expected_revision)
     _check_database(current, profile.database)
-    definition = body.definition
-    if "measures" not in definition.model_fields_set:
-        definition = definition.model_copy(update={"measures": current.definition.measures})
-    elif assistant:
+    if assistant and body.definition.model_fields_set & {"measures", "calculations"}:
         raise ApiProblem(422, "invalid_model_definition", "Assistant actions cannot author named measures.")
+    definition = preserve_omitted_measures(body.definition, current.definition)
     # Offline assistant reads cannot disclose the original catalog projection.
     # Preserve both the baseline and any field restrictions across a rebuild.
     if assistant and current.definition.exposedFields is not None:
@@ -245,7 +245,7 @@ def replace_model_definition(services, owner, model_id, body: ModelUpdate):
             raise ApiProblem(422, "invalid_model_definition",
                              "Use a targeted model patch to change field restrictions.")
         definition = definition.model_copy(update={"exposedFields": restricted})
-    measured = bool(definition.measures)
+    measured = bool(definition.named_measures)
     approval = model_write_access(services, owner, current, measured=measured)
     catalog = services.model_catalogs.get(
         services, owner, current.connection_id, current.namespace, fresh=True, expected_profile=profile,
@@ -290,7 +290,7 @@ def patch_model_definition(services, owner, model_id, body):
         definition[label] = list(items.values())
     if body.root is not None:
         definition["root"] = body.root
-    measured = bool(current.definition.measures)
+    measured = bool(current.definition.named_measures)
     approval = model_write_access(services, owner, current, measured=measured)
     catalog = model_catalog(services, owner, current, fresh=True, require_readable=measured,
                             expected=approval.binding if approval else None)
@@ -378,10 +378,12 @@ class QueryPlanner:
         diagnostics = {}
         try:
             preview = self.preview
+            today = datetime.now(timezone.utc).date().isoformat() if named else None
             if named:
-                validate_measures(self.catalog, {**self.rules, "measures": [named]}, preview=preview)
+                inputs = {**self.rules, "measures": named.components, "calculations": []}
+                validate_measures(self.catalog, inputs, preview=preview, today=today)
             diagnostics = {"cycleEdges": list(preview.cycle_edges)}
-            result = preview.compile({**self.rules, **query}, bounded=bounded, named_measure=named,
+            result = preview.compile({**self.rules, **query}, bounded=bounded, named_measure=named, today=today,
                                      participation_fields=participation_fields,
                                      scope_outer_nodes=scope_outer_nodes)
         except ValueError as error:
@@ -403,7 +405,7 @@ def plan_query(catalog, definition, explore, fingerprint="", *, _bounded=True) -
 def plan_explore(services, owner, model, explore, *, draft=None, expected=None) -> QueryPlan:
     """Only an owned saved snapshot can supply revision evidence to the planner."""
     named = explore.measure is not None
-    if named and draft is not None and draft != model.definition:
+    if named and draft is not None and preserve_omitted_measures(draft, model.definition) != model.definition:
         raise ApiProblem(422, "measure_draft", "Save model changes before previewing a named measure.")
     catalog = model_catalog(services, owner, model, fresh=named or expected is not None,
                             expected=expected, require_readable=named)

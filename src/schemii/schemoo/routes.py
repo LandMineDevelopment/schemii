@@ -112,7 +112,7 @@ def create_model_from_source(services, owner, body: CreateRequest):
     access = model_access(services)
     if body.explore.measure:
         raise ApiProblem(422, "measure_unavailable", "Save the model before selecting a named measure.")
-    if isinstance(access, AssistantModelAccess) and body.definition.measures:
+    if isinstance(access, AssistantModelAccess) and body.definition.named_measures:
         raise ApiProblem(422, "invalid_model_definition", "Assistant actions cannot author named measures.")
     binding = access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
     resource = binding.identity.resource
@@ -124,7 +124,7 @@ def create_model_from_source(services, owner, body: CreateRequest):
             raise TargetChangedError()
     catalog = services.model_catalogs.get(
         services, owner, body.connection_id, body.namespace, fresh=True, expected=binding,
-        require_readable=bool(body.definition.measures))
+        require_readable=bool(body.definition.named_measures))
     if ((body.database and body.database != catalog.document["database"])
             or (body.source_token is not None and body.source_token != source_token(binding, body.namespace, catalog.document))
             or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog.document["fingerprint"])):
@@ -164,7 +164,7 @@ def duplicate_model(model_id: str, body: ModelDuplicate, request: Request,
         connection = services.connections.get(principal.user_id, source.connection_id)
         if connection.database != source.database:
             raise ApiProblem(409, "model_source_changed", "The model's connection now targets a different database.")
-        measured = bool(source.definition.measures)
+        measured = bool(source.definition.named_measures)
         approval = model_write_access(services, principal.user_id, source, measured=measured)
         if measured:
             catalog = model_catalog(services, principal.user_id, source, fresh=True, require_readable=True,

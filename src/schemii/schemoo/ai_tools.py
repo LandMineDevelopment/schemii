@@ -305,7 +305,7 @@ def _model_context(model):
         return model.model_dump(mode="json", by_alias=True, include={
             "id", "name", "revision", "layout_revision", "explore_revision", "namespace", "connection_id"})
     result = model.model_dump(mode="json", by_alias=True,
-        exclude={"definition": {"sourceContract", "exposedFields", "measures"}, "explore": True if model.explore.measure else {"fields"}})
+        exclude={"definition": {"sourceContract", "exposedFields", "measures", "calculations"}, "explore": True if model.explore.measure else {"fields"}})
     result["fieldExposureRestricted"] = model.definition.exposedFields is not None
     result["exploreFieldCount"] = len(model.explore.fields)
     return result

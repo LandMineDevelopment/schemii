@@ -1,9 +1,35 @@
 """Bind a pinned Explore selection to one saved measure and its fact grain."""
 
+from dataclasses import replace
+
 from schemii.common.api.errors import ApiProblem
 
+from .calculations import MeasureGraph, ResolvedMeasure
 
-def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> dict:
+
+def _require_saved_inputs(rules: dict, selected: ResolvedMeasure) -> None:
+    fact = selected.fact
+    alias = fact["input"]["table"]
+    contract = rules.get("sourceContract") or {}
+    table = next((n["table"] for n in rules["nodes"] if n["id"] == alias), None)
+    saved: dict = next((t for t in contract.get("tables", []) if t["name"] == table), {})
+    # Require the original fact key and every input as well as today's proof.
+    keys = [saved.get("primaryKey"), *saved.get("uniqueKeys", [])]
+    columns = {c["name"] for c in saved.get("columns", [])}
+    inputs = {m["input"]["column"] for m in selected.components}
+    if (
+        contract.get("scope") != "model"
+        or fact["factKey"] not in keys
+        or not columns.issuperset(inputs | set(fact["factKey"]))
+    ):
+        raise ApiProblem(
+            422,
+            "model_source_drift",
+            "Review and save the model source before using this measure.",
+        )
+
+
+def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> ResolvedMeasure:
     """Lower into ordinary fields and selections on the request-local copy."""
     pin = query.pop("measure")
     if revision is None or catalog.assistant or not catalog.readable:
@@ -19,46 +45,27 @@ def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> 
             "The model changed. Review and reselect the measure.",
             details={"currentRevision": revision},
         )
-    measure = next((m for m in rules.get("measures", []) if m["id"] == pin["id"]), None)
-    if not measure or measure["visibility"] != "visible":
+    try:
+        selected = MeasureGraph(rules).resolve(pin["id"])
+    except ValueError as error:
         raise ApiProblem(
             422,
             "measure_unavailable",
             "This measure is unavailable. Choose a visible measure.",
-        )
-    source = measure["input"]
-    contract = rules.get("sourceContract") or {}
-    table = next(
-        (n["table"] for n in rules["nodes"] if n["id"] == source["table"]), None
-    )
-    saved: dict = next(
-        (t for t in contract.get("tables", []) if t["name"] == table), {}
-    )
-    # Require the original fact key and input evidence as well as today's proof.
-    keys = [saved.get("primaryKey"), *saved.get("uniqueKeys", [])]
-    columns = {c["name"] for c in saved.get("columns", [])}
-    if (
-        contract.get("scope") != "model"
-        or measure["factKey"] not in keys
-        or not columns.issuperset([source["column"], *measure["factKey"]])
-    ):
-        raise ApiProblem(
-            422,
-            "model_source_drift",
-            "Review and save the model source before using this measure.",
-        )
-
+        ) from error
+    _require_saved_inputs(rules, selected)
+    fact = selected.fact
+    source = fact["input"]
     if query["root"] and query["root"] != source["table"]:
         raise ApiProblem(
             422,
             "invalid_measure_root",
             "Start the preview from the measure's fact table.",
         )
-    allowed = {(d["table"], d["column"]) for d in measure["dimensions"]}
+    allowed = {(d["table"], d["column"]) for d in selected.dimensions}
     fields = query["fields"]
     if len(fields) > 63 or any(
-        f["aggregate"] != "none" or (f["table"], f["column"]) not in allowed
-        for f in fields
+        f["aggregate"] != "none" or (f["table"], f["column"]) not in allowed for f in fields
     ):
         raise ApiProblem(
             422,
@@ -71,40 +78,47 @@ def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> 
             "invalid_measure_scope",
             "This filter selection is no longer available.",
         )
-    for scope_id in measure["requiredScopeIds"]:
+    for scope_id in fact["requiredScopeIds"]:
         query["selections"].setdefault(scope_id, {})["active"] = True
     query["root"] = source["table"]
-    fields.append({**source, "aggregate": measure["aggregate"]})
-    return {**measure, "modelRevision": revision}
+    # Every component shares this occurrence, so one output anchors participation
+    # and the fanout proof even when the final projection is a calculation.
+    fields.append({**source, "aggregate": fact["aggregate"]})
+    return replace(selected, definition={**selected.definition, "modelRevision": revision})
 
 
 def measure_metadata(
-    measure: dict, selected_scopes, effective_scopes: set[str], index: int
+    selected: ResolvedMeasure, selected_scopes, effective_scopes: set[str], index: int
 ) -> dict:
     """Report actual participation without copying predicates, keys or input values."""
-    return {
-        **{
+    measure, fact = selected.definition, selected.fact
+    metadata = {
+        key: measure[key] for key in ("id", "modelRevision", "label", "units", "displayFormat")
+    }
+    if selected.calculations:
+        metadata["calculation"] = {
             key: measure[key]
             for key in (
-                "id",
-                "modelRevision",
-                "label",
-                "aggregate",
-                "units",
-                "displayFormat",
-                "dimensions",
+                "operation",
+                "numeratorId",
+                "denominatorId",
+                "denominatorGrain",
+                "filterScope",
             )
-        },
+        }
+        metadata["componentIds"] = [m["id"] for m in selected.components]
+    else:
+        metadata["aggregate"] = measure["aggregate"]
+    return {
+        **metadata,
+        "dimensions": selected.dimensions,
         "outputIndex": index,
-        "grain": {
-            "table": measure["input"]["table"],
-            "keyCount": len(measure["factKey"]),
-        },
+        "grain": {"table": fact["input"]["table"], "keyCount": len(fact["factKey"])},
         "effectiveScopes": [
             {
                 "id": scope.scope["id"],
                 "alternativeId": scope.alternative["id"],
-                "requiredByMeasure": scope.scope["id"] in measure["requiredScopeIds"],
+                "requiredByMeasure": scope.scope["id"] in fact["requiredScopeIds"],
             }
             for scope in selected_scopes
             if scope.scope["id"] in effective_scopes

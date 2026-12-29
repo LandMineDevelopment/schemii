@@ -2,23 +2,34 @@
 
 from datetime import datetime, timezone
 
+from .calculations import MeasureGraph, NUMERIC_FAMILIES
 from .catalog import ModelCatalog
 from .joins import unique_keys
 from .prototype import PreparedPreview, resolve_parameter, validate_definition
 from .query import predicate
 
 
-_NUMERIC = {"integer", "numeric", "float"}
 _CALENDAR = {"date", "timestamp"}
-_ORDERED = _NUMERIC | _CALENDAR | {"text", "time"}
+_ORDERED = NUMERIC_FAMILIES | _CALENDAR | {"text", "time"}
 _GROUPABLE = _ORDERED | {"boolean", "uuid"}
+
+
+def preserve_omitted_measures(draft, saved):
+    """An older editor can replace one collection without knowing about the other."""
+    return draft.model_copy(
+        update={
+            key: getattr(saved, key)
+            for key in ("measures", "calculations")
+            if key not in draft.model_fields_set
+        }
+    )
 
 
 def _input_rules(measure: dict, family: str) -> None:
     if family != measure["input"]["family"]:
         raise ValueError("The measure input type does not match its source column.")
     aggregate = measure["aggregate"]
-    if aggregate in {"sum", "avg"} and family not in _NUMERIC:
+    if aggregate in {"sum", "avg"} and family not in NUMERIC_FAMILIES:
         raise ValueError(f"{aggregate.upper()} requires a numeric measure input.")
     if aggregate in {"min", "max"} and family not in _ORDERED:
         raise ValueError(f"{aggregate.upper()} requires an ordered measure input.")
@@ -26,15 +37,13 @@ def _input_rules(measure: dict, family: str) -> None:
         raise ValueError("Only sums and counts can be marked additive.")
     if (
         measure["displayFormat"] != "auto"
-        and family not in _NUMERIC
+        and family not in NUMERIC_FAMILIES
         and aggregate not in {"count", "count_distinct"}
     ):
         raise ValueError("Choose automatic formatting for a nonnumeric measure.")
 
 
-def _check_path(
-    preview: PreparedPreview, fact: str, node: str, *, grouping: bool
-) -> None:
+def _check_path(preview: PreparedPreview, fact: str, node: str, *, grouping: bool) -> None:
     parents = preview.paths_from(fact)
     if node not in parents:
         raise ValueError(f"Connect {node} to the measure fact {fact}.")
@@ -50,7 +59,7 @@ def _check_path(
 
 
 def _scope_nodes(
-    catalog: ModelCatalog, rules: dict, used: set[str]
+    catalog: ModelCatalog, rules: dict, used: set[str], today: str
 ) -> dict[str, set[str]]:
     if not used:
         return {}
@@ -69,7 +78,6 @@ def _scope_nodes(
         },
     )
     result: dict[str, set[str]] = {}
-    today = datetime.now(timezone.utc).date().isoformat()
     for scope in scopes:
         if scope["kind"] != "required" or scope.get("rowBehavior") == "keep_unmatched":
             raise ValueError(
@@ -81,8 +89,7 @@ def _scope_nodes(
             if not conditions:
                 raise ValueError("Every measure filter alternative needs a condition.")
             values = {
-                p["id"]: resolve_parameter(p, conditions, {}, today)
-                for p in alternative["inputs"]
+                p["id"]: resolve_parameter(p, conditions, {}, today) for p in alternative["inputs"]
             }
             for item in conditions:
                 nodes.add(item["table"])
@@ -96,8 +103,18 @@ def _scope_nodes(
     return result
 
 
-def validate_measures(catalog: ModelCatalog, rules: dict, *, preview: PreparedPreview | None = None) -> None:
+def validate_measures(
+    catalog: ModelCatalog,
+    rules: dict,
+    *,
+    preview: PreparedPreview | None = None,
+    today: str | None = None,
+) -> None:
     """Use the same physical aliases, enabled paths and uniqueness proofs as Explore."""
+    if calculations := rules.get("calculations"):
+        graph = MeasureGraph(rules)
+        for item in calculations:
+            graph.resolve(item["id"], authoring=True)
     measures = rules.get("measures")
     if not measures:
         return
@@ -140,7 +157,9 @@ def validate_measures(catalog: ModelCatalog, rules: dict, *, preview: PreparedPr
             _check_path(preview, fact, time["table"], grouping=True)
 
     used = {key for measure in measures for key in measure["requiredScopeIds"]}
-    scopes = _scope_nodes(catalog, rules, used)
+    scopes = _scope_nodes(
+        catalog, rules, used, today or datetime.now(timezone.utc).date().isoformat()
+    )
     for measure in measures:
         fact = measure["input"]["table"]
         for scope in measure["requiredScopeIds"]:
