@@ -61,9 +61,9 @@ class DashboardMeasuresTest(fixtures.ModelFixture):
         body = DashboardCreate.model_validate(dict(self.base, tiles=tiles, **kwargs))
         return dashboard_routes.create_dashboard(body, self.request, self.principal)
 
-    def update(self, saved, *tiles):
+    def update(self, saved, *tiles, **kwargs):
         body = DashboardUpdate.model_validate(
-            dict(self.base, tiles=tiles, expectedRevision=saved.revision)
+            dict(self.base, tiles=tiles, expectedRevision=saved.revision, **kwargs)
         )
         return dashboard_routes.update_dashboard(
             saved.id, body, self.request, self.principal
@@ -124,6 +124,23 @@ class DashboardMeasuresTest(fixtures.ModelFixture):
         cleared = self.update(saved, dict(INLINE, measure=None))
         self.assertNotIn("measure", document(cleared)["tiles"][0])
         self.assertTrue(self.plan(cleared).document["scalar"])
+
+    def test_delete_pinned_tile_requires_exact_intent_in_one_revision(self):
+        self.publish()
+        other = dict(INLINE, id="other")
+        saved = self.dashboard(KPI, other)
+        self.assertNotIn("removedMeasureTileIds", str(ai_tools.tool_definitions()))
+        for ids in ([], ["other"], ["units", "other"], ["units", "units"]):
+            with self.assertRaisesRegex(ApiProblem, "explicitly"):
+                self.update(saved, other, removedMeasureTileIds=ids)
+        with self.assertRaisesRegex(ApiProblem, "explicitly"):
+            self.update(saved, KPI, other, removedMeasureTileIds=["units"])
+        result = self.update(saved, other, removedMeasureTileIds=["units"])
+        self.assertEqual(result.revision, saved.revision + 1)
+        self.assertEqual(result.tiles, [saved.tiles[1]])
+        self.assertNotIn("removedMeasureTileIds", document(result))
+        with self.assertRaises(ApiProblem):
+            self.update(saved, other, removedMeasureTileIds=["units"])
 
     def test_real_contributors_preserve_membership_null_groups_and_equal_composite_facts(
         self,

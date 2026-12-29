@@ -37,7 +37,8 @@ def _check(request):
 
 
 def _writes_measure(request):
-    return any("measure" in tile.model_fields_set for tile in request.tiles)
+    return (isinstance(request, DashboardUpdate) and bool(request.removed_measure_tile_ids)
+            or any("measure" in tile.model_fields_set for tile in request.tiles))
 
 
 def _check_pins(request, revision):
@@ -52,11 +53,14 @@ def _update(current, request):
         raise DashboardConflictError(current.revision)
     if current.model_id != request.model_id:
         raise ValueError("A dashboard cannot switch models. Create a new dashboard instead.")
-    explicit = {tile.id for tile in request.tiles if "measure" in tile.model_fields_set}
-    if any(tile.measure and tile.id not in explicit for tile in current.tiles):
+    pinned = {tile.id for tile in current.tiles if tile.measure}
+    removed = pinned.difference(tile.id for tile in request.tiles)
+    if sorted(removed) != sorted(request.removed_measure_tile_ids):
+        raise DashboardConflictError(current.revision, "Reload the dashboard and explicitly confirm removed measure tiles.")
+    if any(tile.id in pinned and "measure" not in tile.model_fields_set for tile in request.tiles):
         raise DashboardConflictError(current.revision, "Reload the dashboard and explicitly select or clear each saved measure.")
     return Dashboard.model_validate({**current.model_dump(),
-        **request.model_dump(exclude={"expected_revision"}),
+        **request.model_dump(exclude={"expected_revision", "removed_measure_tile_ids"}),
         "revision": current.revision + 1, "updated_at": datetime.now(timezone.utc)})
 
 

@@ -164,6 +164,11 @@ class DashboardCreate(_DashboardDefinition):
 
 class DashboardUpdate(DashboardCreate):
     expected_revision: int = Field(ge=1)
+    removed_measure_tile_ids: list[str] = Field(
+        default_factory=list, max_length=64,
+        description="Exactly the previously saved measure tiles deleted by this edit. "
+                    "For conversion to inline fields keep the tile and set measure to null.",
+    )
 
 
 class Dashboard(_DashboardDefinition):

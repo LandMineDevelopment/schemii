@@ -19,7 +19,7 @@ from schemii.schemoo.models import Contract, ScopeSelection
 from schemii.schemoo.service import load_model, model_catalog, domain_query
 from schemii.schemoo.domain import ParameterValuesRequest
 from .access import available_dashboards
-from .dashboard_models import DashboardUpdate, InlineDashboardTile
+from .dashboard_models import DashboardCreate, DashboardUpdate, InlineDashboardTile
 from .ai_decision import action_guard, authorize, dashboard_inventory, report_target
 from .viewer import report_planning, check_viewer_parameter, parameter_lookup_errors, readable_fields, viewer_dashboard, viewer_planning, viewer_scopes
 from .dashboard_store import DashboardConflictError
@@ -126,7 +126,8 @@ class ParameterValues(Contract):
     search: str = Field(default="", max_length=500)
 
 AiDashboardUpdate = create_model(
-    "AiDashboardUpdate", __base__=DashboardUpdate,
+    "AiDashboardUpdate", __base__=DashboardCreate,
+    expected_revision=(int, Field(ge=1)),
     tiles=(list[InlineDashboardTile], Field(default_factory=list, max_length=64)),
 )
 
