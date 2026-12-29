@@ -27,7 +27,7 @@ from .draft import (
     Draft,
     PendingStep,
     by_id,
-    dependent_views_by_table,
+    dependent_queries_by_table,
 )
 from .expressions import uses_sequence
 
@@ -72,7 +72,7 @@ def column_order_differences(
     changed_fk_tables: set[str] = set()
     changed_trigger_relations: set[str] = set()
     differences: list[ColumnOrderDifference] = []
-    views_by_table = None
+    queries_by_table = None
     for table_id in sorted(set(live_tables) & set(desired_tables)):
         before = live_tables[table_id]
         after = desired_tables[table_id]
@@ -80,8 +80,8 @@ def column_order_differences(
         desired_ids = tuple(column.id for column in after.columns)
         if current_ids == desired_ids:
             continue
-        if views_by_table is None:
-            views_by_table = dependent_views_by_table(namespace, live, desired)
+        if queries_by_table is None:
+            queries_by_table = dependent_queries_by_table(namespace, live, desired)
             for fk in _changed_objects(live.relationships, desired.relationships):
                 changed_fk_tables.update((fk.source_table_id, fk.target_table_id))
             for trigger in _changed_objects(live.triggers, desired.triggers):
@@ -120,11 +120,13 @@ def column_order_differences(
             reasons.append(
                 "Apply trigger edits on this table before rebuilding its physical order."
             )
-        dependent_views = sorted(views_by_table.get(before.name, ()))
-        if dependent_views:
-            reasons.append(
-                "Rebuild or remove dependent views first: " + ", ".join(dependent_views)
-            )
+        for kind in ("views", "routines"):
+            dependents = sorted(queries_by_table.get((before.name, kind), ()))
+            if dependents:
+                reasons.append(
+                    f"Rebuild or remove dependent {kind} first: "
+                    + ", ".join(dependents)
+                )
         if any(column.generated_expression is not None for column in after.columns):
             reasons.append(
                 "Physical reordering of generated columns is not yet lossless."

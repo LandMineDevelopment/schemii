@@ -34,7 +34,7 @@ from .draft import (
     PendingStep,
     by_id,
     column_type_changes,
-    dependent_views_by_column,
+    dependent_queries_by_column,
 )
 from .rebuilds import (
     ColumnOrderDifference,
@@ -409,7 +409,7 @@ def compile_migration_steps(
         type_changes=type_changes,
         live_dependencies=live_dependencies,
         desired_dependencies=desired_dependencies,
-        column_views=dependent_views_by_column(
+        column_readers=dependent_queries_by_column(
             live_dependencies, desired_dependencies, safe_type_change_ids
         )
         if safe_type_change_ids

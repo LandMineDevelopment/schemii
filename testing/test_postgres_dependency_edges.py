@@ -10,15 +10,13 @@ from schemii.common.backends.design import (
     SchemiiDesignContent,
 )
 from testing.test_migration_sources import COLUMN, DIALECT, EMPTY, table_design
-from testing.test_postgres_dependencies import design_type, export, review, view
-
-
-def two_columns():
-    design = table_design()
-    design.tables[0].columns.append(
-        DesignColumn(id="column_" + "2" * 32, name="id", data_type="integer")
-    )
-    return design
+from testing.test_postgres_dependencies import (
+    design_type,
+    export,
+    review,
+    two_columns,
+    view,
+)
 
 
 def function(definition):

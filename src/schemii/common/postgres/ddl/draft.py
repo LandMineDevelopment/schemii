@@ -48,7 +48,7 @@ class Draft:
     desired_tables: dict[str, DesignTable]
     desired_columns: dict[str, DesignColumn]
     type_changes: dict[str, TypeChangeDecision]
-    column_views: dict[str, set[str]]
+    column_readers: dict[str, set[str]]
     safe_type_change_ids: set[str]
     conversions: Mapping[str, CompiledConversion]
     live_dependencies: Dependencies
@@ -119,29 +119,36 @@ def column_type_changes(
     return changes
 
 
-def dependent_views_by_table(
+def dependent_queries_by_table(
     namespace: str,
     live: SchemiiDesignContent,
     desired: SchemiiDesignContent,
-) -> dict[str, set[str]]:
-    """Index both versions of a view without reparsing it for each column."""
-    dependencies: dict[str, set[str]] = {}
-    views = dict.fromkeys(
-        (view.name, view.definition) for view in (*live.views, *desired.views)
+) -> dict[tuple[str, str], set[str]]:
+    """A physical rebuild drops columns before it drops or replaces routines."""
+    dependencies: dict[tuple[str, str], set[str]] = {}
+    queries = dict.fromkeys(
+        ("views", view.name, view.definition) for view in (*live.views, *desired.views)
     )
-    for name, definition in views:
+    queries.update(
+        dict.fromkeys(("routines", fn.name, fn.definition) for fn in live.functions)
+    )
+    for kind, name, definition in queries:
         try:
-            sources = physical_relations(definition, namespace).sources
+            reads = physical_relations(
+                definition, namespace, routine=kind == "routines"
+            )
         except (ParseError, RecursionError, SchemaSourceError):
-            # The compiler will report the invalid view. Never offer a rebuild
+            # The compiler will report the invalid query. Never offer a rebuild
             # on a table whose dependencies could not be checked.
-            return {table.name: {name} for table in (*live.tables, *desired.tables)}
-        for table, _ in sources:
-            dependencies.setdefault(table, set()).add(name)
+            return {
+                (table.name, kind): {name} for table in (*live.tables, *desired.tables)
+            }
+        for table, _ in reads.sources:
+            dependencies.setdefault((table, kind), set()).add(name)
     return dependencies
 
 
-def dependent_views_by_column(
+def dependent_queries_by_column(
     live: Dependencies,
     desired: Dependencies,
     changing: AbstractSet[str],
@@ -154,10 +161,16 @@ def dependent_views_by_column(
                 candidates.setdefault(table.name, set()).add((column.name, column.id))
     result: dict[str, set[str]] = {}
     for facts in (live, desired):
-        for view in facts.content.views:
-            reads = facts.reads[view.id]
+        labels = {view.id: f"view {view.name}" for view in facts.content.views}
+        if facts is live:
+            labels.update(
+                {fn.id: f"routine {fn.name}" for fn in facts.content.functions}
+            )
+        for owner, reads in facts.reads.items():
+            if owner not in labels:
+                continue
             for table_name, alias in reads.sources:
                 for column_name, column_id in candidates.get(table_name, ()):
                     if reads.reads(alias, column_name):
-                        result.setdefault(column_id, set()).add(view.name)
+                        result.setdefault(column_id, set()).add(labels[owner])
     return result

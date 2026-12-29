@@ -63,13 +63,19 @@ class IndexSource:
     predicate: str | None
 
 
-def physical_relations(definition: str, namespace: str | None) -> QueryReads:
+def physical_relations(
+    definition: str, namespace: str | None, *, routine: bool = False
+) -> QueryReads:
     """Collect physical sources, aliases, columns and casts in the same scope."""
     statements = parse_sql(definition)
-    if len(statements) != 1 or not isinstance(statements[0].stmt, ast.SelectStmt):
-        raise SchemaSourceError("Expected one PostgreSQL SELECT query")
+    expected = ast.CreateFunctionStmt if routine else ast.SelectStmt
+    if len(statements) != 1 or not isinstance(statements[0].stmt, expected):
+        raise SchemaSourceError("Expected one PostgreSQL routine or query")
     reads = QueryReads(namespace)
-    reads(statements)
+    statement = statements[0].stmt
+    reads(statement)
+    if not routine:
+        reads.projection(statement)
     return reads
 
 
@@ -224,6 +230,7 @@ def expression_column_names(
         references.types.update(columns.types)
         references.relations.update(columns.relations)
         references.inputs.update(columns.inputs)
+        references.unary_calls.update(columns.unary_calls)
     return columns.names
 
 

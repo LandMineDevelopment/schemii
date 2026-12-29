@@ -12,6 +12,7 @@ from schemii.common.backends import TargetOperation
 from schemii.common.backends.ddl import DDLRequest, DDLSession
 from schemii.common.backends.design import (
     DesignColumn,
+    DesignFunction,
     DesignRelationship,
     DesignTrigger,
     DesignType,
@@ -78,7 +79,43 @@ def export(design, drops=False):
     return DIALECT.export_design(design, "sql", namespace="books", include_drops=drops)
 
 
+def two_columns(kind="text"):
+    design = table_design(kind)
+    design.tables[0].columns.append(
+        DesignColumn(id="column_" + "2" * 32, name="id", data_type="integer")
+    )
+    return design
+
+
 class PostgreSQLDependencies(TestCase):
+    def test_downstream_reads_see_the_final_shape_of_new_wildcards(self):
+        live = two_columns()
+        desired = live.model_copy(deep=True)
+        desired.tables[0].columns.pop(0)
+        for field in ("label", "id"):
+            desired.views = [
+                view(1, "a", f"SELECT {field} FROM middle"),
+                view(2, "middle", "SELECT q.* FROM (SELECT * FROM z) q"),
+                view(3, "z", "SELECT * FROM items"),
+            ]
+            plan = review(desired, live)
+            self.assertEqual(bool(plan.blockers), field == "label")
+            if plan.blockers:
+                self.assertIn("middle.label", plan.blockers[0].message)
+
+    def test_function_cast_binds_its_designed_type(self):
+        a = design_type(1, "CREATE DOMAIN a AS text DEFAULT z('draft')")
+        z = design_type(2, "CREATE DOMAIN z AS text")
+        design = SchemiiDesignContent(types=[a, z])
+        sql = export(design)
+        self.assertLess(sql.index("DOMAIN z"), sql.index("DOMAIN a"))
+        paths = ["types.z", "types.a"]
+        self.assertEqual([s.object_path for s in review(design).steps], paths)
+        self.assertEqual(
+            [s.object_path for s in review(EMPTY, design).steps], paths[::-1]
+        )
+        self.assertTrue(review(SchemiiDesignContent(types=[a]), design).blockers)
+
     def test_mixed_chains_in_all_orders_share_one_create_and_reverse_drop_order(self):
         views = [
             view(1, "a", "SELECT * FROM books.middle"),
@@ -283,12 +320,9 @@ class PostgreSQLDependencies(TestCase):
             self.assertEqual(compare(after, before).blockers[0].object_path, owner)
 
     def test_column_type_prerequisites_and_independent_column_removal(self):
-        live = table_design('other."Label"[]')
+        live = two_columns('other."Label"[]')
         for sql in [export(live), review(live).steps[0].sql]:
             self.assertIn('-- External prerequisite: type "other"."Label"', sql)
-        live.tables[0].columns.append(
-            DesignColumn(id="column_" + "8" * 32, name="id", data_type="integer")
-        )
         live.views = [view(1, "v", "SELECT label FROM ITEMS")]
         for index, blocked in [(0, True), (1, False)]:
             desired = live.model_copy(deep=True)
@@ -305,10 +339,7 @@ class PostgreSQLDependencies(TestCase):
             ("WITH items AS (SELECT * FROM ITEMS) SELECT * FROM items", True),
             ("SELECT * FROM other.items", False),
         ]:
-            live = table_design()
-            live.tables[0].columns.append(
-                DesignColumn(id="column_" + "8" * 32, name="id", data_type="integer")
-            )
+            live = two_columns()
             live.views = [view(1, "v", query)]
             desired = live.model_copy(deep=True)
             desired.tables[0].columns.reverse()
@@ -319,6 +350,23 @@ class PostgreSQLDependencies(TestCase):
                 self.assertIn(
                     "dependent views first: v", plan.rebuilds[0].blocking_reasons[0]
                 )
+
+    def test_reorder_precedes_even_a_removed_routine(self):
+        live = two_columns()
+        signature = "CREATE FUNCTION f() RETURNS int LANGUAGE SQL "
+        sql = signature + "RETURN (SELECT length(label) FROM items)"
+        live.functions = [
+            DesignFunction.model_validate(
+                dict(id="routine_" + "1" * 32, definition=sql)
+            )
+        ]
+        desired = live.model_copy(deep=True)
+        desired.tables[0].columns.reverse()
+        for routines in [live.functions, []]:
+            desired.functions = routines
+            plan = review(desired, live)
+            self.assertFalse(plan.rebuild_table_ids)
+            self.assertIn("routines first: f", plan.rebuilds[0].blocking_reasons[0])
 
     def test_domain_over_designed_row_type_is_editable_but_cannot_precede_its_table(
         self,

@@ -200,14 +200,14 @@ def _plan_table_column_changes(
                 for column in after.columns
                 if column_id in column.generated_source_column_ids
             )
-            dependent_views = sorted(plan.column_views.get(column_id, ()))
-            if dependent_generated or dependent_views:
+            readers = sorted(plan.column_readers.get(column_id, ()))
+            if dependent_generated or readers:
                 dependencies = [
                     *(
                         f"generated column {after.name}.{name}"
                         for name in dependent_generated
                     ),
-                    *(f"view {name}" for name in dependent_views),
+                    *readers,
                 ]
                 plan.blocking.append(
                     MigrationWarning(

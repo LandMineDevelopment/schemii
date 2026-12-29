@@ -150,6 +150,13 @@ class Dependencies:
 
         for parts in refs.types:
             resolve("type", parts)
+        # A one-argument call can be the PostgreSQL function form of a
+        # cast. Preserve its designed type even for NULL and ordinary domains.
+        for parts in refs.unary_calls:
+            if parts[-1] in self.types and (
+                len(parts) == 1 or parts[-2] == self.namespace
+            ):
+                uses.types.add(parts[-1])
         for parts in refs.relations:
             resolve("relation", parts)
         for kind, binding in refs.bindings(self.inputs):

@@ -38,9 +38,14 @@ def _check_columns(
         return
 
     for facts, candidates in ((live, removed), (desired, missing)):
-        for owner, reads in facts.reads.items():
+        views = {v.id: v.name for v in facts.content.views}
+        for owner in sorted(
+            facts.reads,
+            key=lambda key: facts.view_order[views[key]] if key in views else -1,
+        ):
             if owner not in desired.objects:
                 continue
+            reads = facts.reads[owner]
             uses = facts.objects[owner]
             # A typed composite can be dereferenced without a FROM clause.
             for name in sorted(uses.types & candidates.keys()):
@@ -51,6 +56,14 @@ def _check_columns(
                 for column in sorted(candidates.get(name, ())):
                     if reads.reads(alias, column, whole_rows=facts is live):
                         _blocked(uses.path, f"{name}.{column}")
+                    # A new wildcard can legally shrink. Check its consumers
+                    # against the resulting shape, in view dependency order.
+                    if (
+                        facts is desired
+                        and owner in views
+                        and reads.projects(alias, column)
+                    ):
+                        candidates.setdefault(views[owner], set()).add(column)
 
 
 def prepare_migration(

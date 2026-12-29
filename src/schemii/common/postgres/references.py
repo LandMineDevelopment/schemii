@@ -100,6 +100,7 @@ class SourceReferences(Visitor):
         self.types: set[tuple[str, ...]] = set()
         self.relations: set[tuple[str, ...]] = set()
         self.inputs: set[tuple[tuple[str, ...], str | None]] = set()
+        self.unary_calls: set[tuple[str, ...]] = set()
 
     def _binding(self, parts, arg):
         if isinstance(arg, ast.A_Const) and arg.isnull:
@@ -140,6 +141,8 @@ class SourceReferences(Visitor):
             return
         parts = tuple(part.sval for part in node.funcname)
         name = parts[-1] if parts[:-1] in ((), ("pg_catalog",)) else None
+        if len(args) == 1:
+            self.unary_calls.add(parts)
         if (
             len(args) == 1
             and name not in _REGCLASS_FIRST
@@ -174,6 +177,8 @@ class QueryReads(SourceReferences):
         self.whole: set[_Source] = set()
         self.fields: set[str] = set()
         self._outputs: dict[_Source, set[_Source]] = defaultdict(set)
+        self._projected: set[_Source] = set()
+        self._named: set[str] = set()
         self._positional: set[_Source] = set()
         self._aliases: dict[int, set[str]] = defaultdict(set)
 
@@ -201,7 +206,7 @@ class QueryReads(SourceReferences):
             self._positional.add(key)
         return key
 
-    def _projection(self, query, consumer: _Source):
+    def projection(self, query, consumer: _Source | None = None):
         # Explicit expressions are visited directly. Only a projected star
         # can pass a name from the outer query through to the inner source.
         pending = [query]
@@ -212,21 +217,29 @@ class QueryReads(SourceReferences):
             if stmt.larg:
                 # Set operations combine columns by position, including
                 # branches that use different names for the same output.
-                self._positional.add(consumer)
+                if consumer is not None:
+                    self._positional.add(consumer)
                 pending.extend((stmt.larg, stmt.rarg))
             for target in stmt.targetList or ():
                 value = target.val
+                if consumer is None and target.name:
+                    self._named.add(target.name)
                 if isinstance(value, ast.ColumnRef) and isinstance(
                     value.fields[-1], ast.A_Star
                 ):
                     alias = value.fields[-2].sval if len(value.fields) > 1 else ""
-                    self._outputs[id(stmt), alias].add(consumer)
                 elif (
                     isinstance(value, ast.A_Indirection)
                     and isinstance(value.arg, ast.ColumnRef)
                     and isinstance(value.indirection[0], ast.A_Star)
                 ):
-                    self._outputs[id(stmt), value.arg.fields[-1].sval].add(consumer)
+                    alias = value.arg.fields[-1].sval
+                else:
+                    continue
+                if consumer is None:
+                    self._projected.add((id(stmt), alias))
+                else:
+                    self._outputs[id(stmt), alias].add(consumer)
 
     def visit_RangeVar(self, ancestors, node):
         key = self._source(ancestors, node, node.relname)
@@ -234,7 +247,7 @@ class QueryReads(SourceReferences):
         if cte:
             if cte.aliascolnames:
                 self._positional.add(key)
-            self._projection(cte.ctequery, key)
+            self.projection(cte.ctequery, key)
             return
         parts = (node.catalogname, node.schemaname, node.relname)
         self.relations.add(tuple(part for part in parts if part is not None))
@@ -242,7 +255,7 @@ class QueryReads(SourceReferences):
             self.sources.add((node.relname, key))
 
     def visit_RangeSubselect(self, ancestors, node):
-        self._projection(node.subquery, self._source(ancestors, node))
+        self.projection(node.subquery, self._source(ancestors, node))
 
     def visit_A_Indirection(self, ancestors, node):
         # A projected row can be renamed by each subquery. Keep explicit field
@@ -292,9 +305,8 @@ class QueryReads(SourceReferences):
         for field in node.usingClause or ():
             self.columns[key].add(field.sval)
 
-    def reads(self, source: _Source, column: str, *, whole_rows: bool = True) -> bool:
-        # Recursive CTEs can feed their own output. Renamed positional
-        # projections cannot safely be mapped after a column disappears.
+    def _consumers(self, source: _Source):
+        # Recursive CTEs can feed their own output.
         pending = [source]
         seen: set[_Source] = set()
         while pending:
@@ -302,6 +314,17 @@ class QueryReads(SourceReferences):
             if key in seen:
                 continue
             seen.add(key)
+            yield key
+            pending.extend(self._outputs.get(key, ()))
+
+    def projects(self, source: _Source, column: str) -> bool:
+        return column not in self._named and not self._projected.isdisjoint(
+            self._consumers(source)
+        )
+
+    def reads(self, source: _Source, column: str, *, whole_rows: bool = True) -> bool:
+        # Renamed positional projections cannot safely be mapped after a drop.
+        for key in self._consumers(source):
             scope, alias = key
             if key in self._positional or column in self.columns.get(key, ()):
                 return True
@@ -311,5 +334,4 @@ class QueryReads(SourceReferences):
                 (scope, ""), ()
             ):
                 return True
-            pending.extend(self._outputs.get(key, ()))
         return False
