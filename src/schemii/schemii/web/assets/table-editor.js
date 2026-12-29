@@ -540,18 +540,15 @@ export function createTableEditor({
     elements.inspectorTableName.focus();
   }
 
-  async function submitInspectorTable(event) {
-    event.preventDefault();
-    if (getContext().designSubmitting || !dirty || !getContext().editable || !getContext().design) return;
+  async function save(afterSave) {
+    const { design, editable, designSubmitting } = getContext();
+    if (!editable || !design || !dirty || designSubmitting || elements.saveInspectorTableButton.disabled) return;
+    if (!elements.inspectorTableForm.reportValidity()) return;
     const tableId = editingId;
     let table;
     try {
-      table = updateDesignTable(
-        getContext().design.content,
-        tableId,
-        elements.inspectorTableName.value,
-        designColumnValues(elements.inspectorDesignColumns),
-      );
+      table = updateDesignTable(design.content, tableId, elements.inspectorTableName.value,
+        designColumnValues(elements.inspectorDesignColumns));
     } catch (error) {
       replace(elements.inspectorTableStatus, draftError("table", error));
       return;
@@ -564,9 +561,10 @@ export function createTableEditor({
     try {
       // Keep the draft through the layout wait, write and snapshot read.
       // Release it only when the confirmed row is about to be mounted.
-      const design = await saveTable(table, () => { dirty = false; });
-      if (design) onSaved(table, design);
+      const saved = await saveTable(table, () => { dirty = false; });
+      if (saved) afterSave?.(table, saved);
       else if (editingId === tableId) syncRevision();
+      return saved;
     } catch (error) {
       if (editingId === tableId) replace(elements.inspectorTableStatus, conflictPanel(error));
     } finally {
@@ -622,11 +620,13 @@ export function createTableEditor({
     markInspectorTableDirty(event);
   }, { signal });
   elements.inspectorTableForm.addEventListener("change", markInspectorTableDirty, { signal });
-  elements.inspectorTableForm.addEventListener("submit", submitInspectorTable, { signal });
+  // Only the form returns focus to the canvas. Other callers own their next action.
+  elements.inspectorTableForm.addEventListener("submit", event => { event.preventDefault(); void save(onSaved); }, { signal });
   elements.discardInspectorTableButton.addEventListener("click", discardInspectorTableChanges, { signal });
 
   return {
     get hasDraft() { return dirty; },
+    save,
     appendColumn: appendDesignColumn,
     clearColumns: clearDesignColumns,
     columnValues: designColumnValues,

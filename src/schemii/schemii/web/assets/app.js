@@ -254,7 +254,7 @@ const tableEditor = createTableEditor({
     editable: isDesignWorkspace(),
   }),
   setSubmitting: value => { state.designSubmitting = value; },
-  onDraftChange: updateDesignControls,
+  onDraftChange: updateHeader,
   onSettled: updateHeader,
   saveTable: commands.saveTable,
   onSaved: (table, design) => {

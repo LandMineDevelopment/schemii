@@ -1,6 +1,7 @@
 import { element, errorPanel, replace } from "#common/dom.js";
 import { byId } from "./workspace-elements.js";
-import { createStatePanel, closeDetailsMenus, downloadContent } from "#common/ui.js";
+import { createStatePanel } from "#common/ui.js";
+import { bindDesignExport } from "./design-export.js";
 import { syncWorkspaceToolbar } from "./workspace-toolbar.js";
 import { catalogTableId, catalogViewId, selectedCatalogTable } from "./workspace-state.js";
 import { renderCatalogStats } from "./catalog.js";
@@ -30,11 +31,14 @@ export function bindWorkspaceDisplay({
   showToast, errorToast, syncWorkspaceNavigation, setLayer, refreshCatalog, bootstrap, isMutating,
 }) {
   let frame = null;
+  const designExport = bindDesignExport({
+    state, elements, signal, api, tableEditor, inspectorPane, setLayer, showToast, errorToast,
+  });
   const updateDesignControls = designControls.update;
   const { openDesignTriggerEditor, confirmDeleteDesignTrigger } = designEditors;
   const {
-    browseViewsTool, canvas: canvasElement, catalogState, catalogStats, downloadCatalogButton,
-    downloadCatalogLabel, exportDesignSqlButton, inspector, inspectorContent, inspectorEmpty,
+    browseViewsTool, canvas: canvasElement, catalogState, catalogStats,
+    inspector, inspectorContent, inspectorEmpty,
     inspectorEmptyCopy, inspectorEyebrow, inspectorTableName, inspectorTitle, refreshCatalogButton,
     reviewMigrationButton, toolRail, viewsSearch,
   } = elements;
@@ -81,8 +85,7 @@ export function bindWorkspaceDisplay({
     refreshCatalogButton.setAttribute("aria-label", refreshCatalogButton.dataset.uiTooltip);
     updateDesignControls();
     tableEditor.updateActions();
-    downloadCatalogLabel.textContent = designWorkspace ? "Download desired design JSON" : "Download live catalog JSON";
-    exportDesignSqlButton.disabled = !designWorkspace || !state.design || state.catalogLoading;
+    designExport.update();
     reviewMigrationButton.disabled = !migrationReview.available()
       || state.catalogLoading
       || state.designSubmitting
@@ -239,34 +242,12 @@ export function bindWorkspaceDisplay({
     }) : null;
   }
 
-  async function download(format) {
-    closeDetailsMenus();
-    const workspace = state.activeWorkspace;
-    const design = state.design;
-    if (!workspace || !design) {
-      showToast("No schema workspace is loaded. Open a workspace first.");
-      return;
-    }
-    try {
-      const exported = await api.exportDesign(workspace.id, { expectedDesignRevision: design.revision, format });
-      if (signal.aborted) return;
-      downloadContent(exported.content, exported.fileName, exported.mediaType);
-      showToast(format === "schemii_json"
-        ? `Desired design revision ${exported.designRevision} downloaded.`
-        : `PostgreSQL SQL for design revision ${exported.designRevision} downloaded.`);
-    } catch (error) {
-      errorToast(error);
-    }
-  }
-
   reviewMigrationButton.addEventListener("click", () => {
     byId("objects-dialog").close();
     void migrationReview.open();
   }, { signal });
   byId("migration-dialog").addEventListener("close", migrationReview.close, { signal });
   refreshCatalogButton.addEventListener("click", refreshCatalog, { signal });
-  downloadCatalogButton.addEventListener("click", () => download("schemii_json"), { signal });
-  exportDesignSqlButton.addEventListener("click", () => download("postgresql_sql"), { signal });
   for (const button of document.querySelectorAll("[data-layer]")) {
     button.addEventListener("click", () => setLayer(button.dataset.layer), { signal });
   }
