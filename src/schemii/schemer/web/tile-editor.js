@@ -14,7 +14,8 @@ import { fieldProblems } from './repair-state.js';
 function icon(name, label, onClick, disabled = false) {
   const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = onClick; button.disabled = disabled; return button;
 }
-export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext, saveLabel = 'Apply & run', exposed }) {
+export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext,
+  saveLabel = 'Apply & run', exposed, focusAfterSave }) {
   const current = structuredClone(tile);
   current.selections ||= {};
   current.detailFields ||= [];
@@ -220,7 +221,11 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     }
     pending = true;
     const unlock = lockForSave(dialog, save);
-    try { await onSave(edited); dialog.close(); }
+    try {
+      await onSave(edited);
+      dialog.close();
+      focusAfterSave?.focus();
+    }
     catch (failure) { error.textContent = failure.message; }
     finally { pending = false; unlock(); }
   };

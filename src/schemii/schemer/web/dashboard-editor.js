@@ -88,14 +88,14 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   }
 
   // Keep each sequence local until its last tile is accepted.
-  function configureTiles(queue, submit, saveLabel, exposed) {
+  function configureTiles(queue, submit, options = {}) {
     const { model, dashboard } = report;
     const edits = [];
     function configure(index) {
       if (signal.aborted || dashboard !== report.dashboard || model !== report.model) return;
       openTileEditor({
         tile: queue[index], model, catalog: report.catalog, onLoadDomain: report.loadDomainOptions,
-        step: index + 1, total: queue.length, saveLabel, exposed,
+        step: index + 1, total: queue.length, ...options,
         onNext: edited => {
           edits.push(edited);
           configure(index + 1);

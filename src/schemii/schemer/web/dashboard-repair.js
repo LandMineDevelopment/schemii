@@ -112,9 +112,7 @@ export async function openDashboardRepair({ dashboard, model, catalog, selection
       edits.forEach((tile, index) => Object.assign(rows[index], { tile, edited: true }));
       dirty = true;
       renderTiles();
-      // Restore a keyboard target after the tile dialog returns to the review.
-      requestAnimationFrame(() => { if (dialog.open) submit.focus(); });
-    }, 'Stage changes', draft.exposed);
+    }, { saveLabel: 'Stage changes', exposed: draft.exposed, focusAfterSave: submit });
   }
   function renderTiles() {
     error.textContent = '';

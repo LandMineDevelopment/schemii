@@ -131,7 +131,9 @@ test('review, cancel and atomically replace fields, pins and filter overrides', 
     await press(editor, 'Remove Measures 1');
     await choose('Add measures', 'amount');
     await press(editor, 'Stage changes');
-    await press(review, 'Update to v4');
+    await expect(review.getByRole('button', { name: 'Update to v4' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await page.evaluate(() => new Promise(requestAnimationFrame));
     await expect(review.getByLabel('Confirm removals for Quarterly orders')).toBeFocused();
     await page.keyboard.press('Space');
     await press(review, 'Update to v4');
