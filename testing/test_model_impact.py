@@ -36,7 +36,7 @@ def findings(item):
     return {(issue.code, issue.path) for issue in item.issues}
 
 
-class ImpactTest(DashboardFixture):
+class ImpactFixture(DashboardFixture):
     def start(self):
         self.publish()
         self.access.binding = self.access.check_operation.return_value
@@ -68,6 +68,8 @@ class ImpactTest(DashboardFixture):
             ),
         )
 
+
+class ImpactTest(ImpactFixture):
     def test_read_only_wire_contract_and_rename_at_stable_ids(self):
         self.start()
         saved = self.dashboard(GROUPED, INLINE | {"id": "inline"})
@@ -294,9 +296,8 @@ class ImpactTest(DashboardFixture):
         conditional["kind"] = "required"
         result = self.review(self.draft)
         report = result.dashboards[0]
-        self.assertIn(
-            ("invalid_optional_filter", "/optionalFilters/0"), findings(report)
-        )
+        self.assertIn(("invalid_optional_filter", "/optionalFilters/0"), findings(report))
+        self.assertIn(("invalid_activation", "/selections/completed/active"), findings(report))
         self.assertIn(
             ("invalid_input", "/selections/range~1~0/values/start"), findings(report)
         )

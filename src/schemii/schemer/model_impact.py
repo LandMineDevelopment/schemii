@@ -35,7 +35,7 @@ from .time_analysis import validate_time_analysis
 from .viewer import dashboard_prompts
 
 
-def _tile(analysis, dashboard, tile, prompts):
+def _tile(analysis, dashboard, tile, prompts, shared):
     review = BindingReview(analysis)
     for key, selection in tile.selections.items():
         if not tile_scope(analysis.scopes.get(key)):
@@ -78,7 +78,17 @@ def _tile(analysis, dashboard, tile, prompts):
                     "Choose a scalar aggregation for this KPI.",
                 )
             else:
-                review.plan_error(error)
+                scope = analysis.scopes.get((error.details or {}).get("scopeId"))
+                if error.status_code != 422 or not scope or tile_scope(scope):
+                    review.plan_error(error)
+                elif scope.requirement == "optional" and scope.id not in dashboard.optional_filters:
+                    shared.add(
+                        "offer_filter",
+                        "/optionalFilters",
+                        f"Offer “{scope.label or scope.id}” as a dashboard filter or set a model default.",
+                    )
+                else:
+                    shared.plan_error(error)
         else:
             for key in original.metadata["activeScopes"]:
                 if key not in tile.selections and not dashboard_scope(
@@ -109,6 +119,11 @@ def _tile(analysis, dashboard, tile, prompts):
     return TileImpact(id=tile.id, title=tile.title, issues=review.issues)
 
 
+def _partial(item):
+    # A repair can stop compilation before later bindings have been checked.
+    return len(item.issues) > MAX_ISSUES or any(i.kind == "repair" for i in item.issues)
+
+
 def _dashboard(analysis, dashboard, maximum):
     review = BindingReview(analysis)
     if dashboard.model_revision != analysis.revision:
@@ -118,6 +133,7 @@ def _dashboard(analysis, dashboard, maximum):
             "Update the dashboard to this model revision.",
             "repin",
         )
+    offered = set()
     for i, key in enumerate(dashboard.optional_filters):
         scope = analysis.scopes.get(key)
         path = f"/optionalFilters/{i}"
@@ -127,21 +143,25 @@ def _dashboard(analysis, dashboard, maximum):
                 path,
                 "Remove this filter from the exposed optional filters.",
             )
-        elif key not in dashboard.selections:
+            continue
+        offered.add(key)
+        if key not in dashboard.selections:
             review.scope_change(key, path)
     for key, selection in dashboard.selections.items():
         scope = analysis.scopes.get(key)
-        if scope and (
-            not dashboard_scope(scope, dashboard.optional_filters)
-            or selection.active
-            and key not in dashboard.optional_filters
-        ):
+        if scope and not dashboard_scope(scope, offered):
             review.add(
                 "invalid_dashboard_selection",
                 "/selections/" + pointer(key),
                 "Move this filter to a tile or clear the dashboard selection.",
             )
         else:
+            if scope and selection.active and key not in offered:
+                review.add(
+                    "invalid_activation",
+                    "/selections/" + pointer(key) + "/active",
+                    "Clear optional activation for this required filter.",
+                )
             review.selection(key, selection)
     review.required_changes("/selections", dashboard.selections)
     controls_valid = review.can_plan
@@ -156,7 +176,7 @@ def _dashboard(analysis, dashboard, maximum):
         if controls_valid
         else None
     )
-    tiles = [_tile(analysis, dashboard, tile, prompts) for tile in dashboard.tiles]
+    tiles = [_tile(analysis, dashboard, tile, prompts, review) for tile in dashboard.tiles]
     result = DashboardImpact(
         id=dashboard.id,
         name=dashboard.name,
@@ -165,11 +185,7 @@ def _dashboard(analysis, dashboard, maximum):
         issues=review.issues,
         tiles=tiles,
     )
-    # Invalid shared controls block complete compilation, not individual field checks.
-    partial = not controls_valid or any(
-        len(i.issues) > MAX_ISSUES for i in [result, *tiles]
-    )
-    return result, partial
+    return result, _partial(result) or any(map(_partial, tiles))
 
 
 def _reports(services, owner, model, analysis):
@@ -211,7 +227,7 @@ def _previews(services, connections, owner, model, analysis):
     partial = (
         analysis.blocked
         or len(saved) > MAX_PREVIEWS
-        or any(len(p.issues) > MAX_ISSUES for p in previews)
+        or any(map(_partial, previews))
     )
     access.check_operation(
         owner,
