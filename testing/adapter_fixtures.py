@@ -44,6 +44,24 @@ SEED = (
 )
 
 
+def number_scope_request(base, keys):
+    request = dict(base, name="Required book number")
+    definition = request["definition"]
+    # Both pages match book 7. The link's summary should still total 7 on each page.
+    definition["edges"][0] = dict(id="book", kind="logical", source="link", target="src",
+                                  sourceColumn="book", targetColumn="book")
+    total = dict(id="total", label="Total", operation="sum", column="book")
+    summary = dict(kind="aggregate", source="link", groupBy=keys["links"], outputs=[total])
+    definition["nodes"].append(dict(id="summary", table="links", label="Summary", derivation=summary))
+    request["explore"]["fields"] = [dict(table="src", column="book"), dict(table="summary", column="total")]
+    alternative = dict(id="by-book", inputs=[dict(id="book", type="number", label="Book")],
+                       conditions=[dict(table=t, column="book", parameterId="book") for t in ("link", "src")])
+    definition["scopes"] = [dict(id="books", kind="required", rowBehavior="keep_unmatched", alternatives=[alternative])]
+    definition["measures"] = [dict(id="pages", label="Page total", visibility="visible", aggregate="sum",
+        input=dict(table="src", column="book", family="integer"), factKey=keys["pages"], additivity="additive")]
+    return request
+
+
 def add_column(document):
     from schemii.common.backends.design import DesignColumn
 

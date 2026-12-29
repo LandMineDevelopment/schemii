@@ -20,7 +20,7 @@ from .models import (
 )
 from .service import (
     AssistantModelAccess, assistant_access, document, domain_query, domain_values_plan, execute_query,
-    load_model, model_access, model_catalog, model_write_access, patch_model_definition, plan_query,
+    load_model, model_access, model_catalog, model_write_access, patch_model_definition, plan_explore,
     replace_model_definition, validate_draft_connections, with_source_contract,
 )
 
@@ -110,6 +110,8 @@ def create_model(body: CreateRequest, request: Request, principal: Principal = D
 
 def create_model_from_source(services, owner, body: CreateRequest):
     access = model_access(services)
+    if body.explore.measure:
+        raise ApiProblem(422, "measure_unavailable", "Save the model before selecting a named measure.")
     if isinstance(access, AssistantModelAccess) and body.definition.measures:
         raise ApiProblem(422, "invalid_model_definition", "Assistant actions cannot author named measures.")
     binding = access.check_operation(owner, body.connection_id, TargetOperation.MODEL_READ)
@@ -194,12 +196,23 @@ def patch_model(model_id: str, body: ModelPatch, request: Request, principal: Pr
         return patch_model_definition(_services(request), principal.user_id, model_id, body)
 
 
+def _preview_access(services, owner, model_id, explore, *, working=False):
+    if not working and not explore.measure:
+        return assistant_access(services)
+    model = load_model(services, owner, model_id)
+    if working and model.explore.measure and "measure" not in explore.model_fields_set:
+        raise ApiProblem(409, "measure_selection_required", "Reload Explore and explicitly select or clear the measure.")
+    approval = model_write_access(services, owner, model, measured=bool(explore.measure))
+    if explore.measure:
+        plan_explore(services, owner, model, explore, expected=approval.binding)
+    return approval
+
+
 @router.put("/models/{model_id}/explore", response_model=SchemooModel)
 def update_explore(model_id: str, body: ExploreUpdate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
         services = _services(request)
-        model = load_model(services, principal.user_id, model_id)
-        approval = model_write_access(services, principal.user_id, model)
+        approval = _preview_access(services, principal.user_id, model_id, body.explore, working=True)
         return services.models.update_explore(principal.user_id, model_id, body, approval=approval)
 
 
@@ -228,16 +241,18 @@ def list_previews(model_id: str, request: Request, principal: Principal = Depend
 @router.post("/models/{model_id}/previews", response_model=SavedPreview, status_code=201)
 def create_preview(model_id: str, body: PreviewCreate, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = request.app.state.services
-        return services.models.create_preview(principal.user_id, model_id, body, approval=assistant_access(services))
+        services = _services(request)
+        approval = _preview_access(services, principal.user_id, model_id, body.explore)
+        return services.models.create_preview(principal.user_id, model_id, body, approval=approval)
 
 
 @router.put("/models/{model_id}/previews/{preview_id}", response_model=SavedPreview)
 def update_preview(model_id: str, preview_id: str, body: PreviewUpdate, request: Request,
                    principal: Principal = Depends(get_current_principal)):
     with api_errors():
-        services = request.app.state.services
-        return services.models.update_preview(principal.user_id, model_id, preview_id, body, approval=assistant_access(services))
+        services = _services(request)
+        approval = _preview_access(services, principal.user_id, model_id, body.explore)
+        return services.models.update_preview(principal.user_id, model_id, preview_id, body, approval=approval)
 
 
 @router.delete("/models/{model_id}/previews/{preview_id}", status_code=204)
@@ -255,8 +270,7 @@ def validate_model(model_id: str, body: ValidateRequest, request: Request, princ
     with api_errors():
         services = _services(request)
         model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        return plan_query(model_catalog(services, principal.user_id, model), body.definition or model.definition,
-                          body.explore, model.catalog_fingerprint).document
+        return plan_explore(services, principal.user_id, model, body.explore, draft=body.definition).document
 
 
 @router.post("/models/{model_id}/plan")
@@ -264,7 +278,7 @@ def plan_model(model_id: str, body: PlanRequest, request: Request, principal: Pr
     with api_errors():
         services = _services(request)
         model = load_model(services, principal.user_id, model_id, body.expected_revision)
-        return plan_query(model_catalog(services, principal.user_id, model), model.definition, body.explore, model.catalog_fingerprint).document
+        return plan_explore(services, principal.user_id, model, body.explore).document
 
 
 def _execution_source(services, request, owner, model_id, body):
@@ -275,8 +289,7 @@ def _execution_source(services, request, owner, model_id, body):
         owner, model.connection_id, TargetOperation.MODEL_READ,
         also=(TargetOperation.EXPLAIN,) if isinstance(body, ExplainRequest) else (),
     )
-    catalog = model_catalog(services, owner, model, fresh=True, expected=binding)
-    return model, catalog, binding, check
+    return model, binding, check
 
 
 @router.post("/models/{model_id}/executions", status_code=201)
@@ -284,8 +297,8 @@ def execute_model(model_id: str, body: ExecutionRequest, request: Request, backg
                   principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = _services(request)
-        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
-        plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
+        model, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
+        plan = plan_explore(services, principal.user_id, model, body.explore, expected=binding)
         return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
                              expected=binding, check_session=check)
 
@@ -296,8 +309,8 @@ def explain_model(model_id: str, body: ExplainRequest, request: Request, backgro
     """Explain an owned saved model on a fresh read-only snapshot."""
     with api_errors():
         services = _services(request)
-        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
-        plan = plan_query(catalog, model.definition, body.explore, model.catalog_fingerprint)
+        model, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
+        plan = plan_explore(services, principal.user_id, model, body.explore, expected=binding)
         return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
                              expected=binding, explain=body.analyze, check_session=check)
 
@@ -307,7 +320,8 @@ def parameter_values(model_id: str, body: ParameterValuesRequest, request: Reque
                      principal: Principal = Depends(get_current_principal)) -> dict:
     with api_errors():
         services = _services(request)
-        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
+        model, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
+        catalog = model_catalog(services, principal.user_id, model, fresh=True, expected=binding)
         return execute_query(services, principal.user_id, model, body.console_id,
                              domain_query(catalog, model, body), background_tasks,
                              expected=binding, check_session=check)
@@ -319,7 +333,8 @@ def author_domain_values(model_id: str, body: AuthorDomainRequest, request: Requ
     """Browse draft bindings using the owned model's live source, without saving the draft."""
     with api_errors():
         services = _services(request)
-        model, catalog, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
+        model, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
+        catalog = model_catalog(services, principal.user_id, model, fresh=True, expected=binding)
         domain = document(body.domain)
         try:
             table = domain_table(domain, document(body.definition)["nodes"])

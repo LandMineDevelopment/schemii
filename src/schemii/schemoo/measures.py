@@ -96,12 +96,12 @@ def _scope_nodes(
     return result
 
 
-def validate_measures(catalog: ModelCatalog, rules: dict) -> None:
+def validate_measures(catalog: ModelCatalog, rules: dict, *, preview: PreparedPreview | None = None) -> None:
     """Use the same physical aliases, enabled paths and uniqueness proofs as Explore."""
     measures = rules.get("measures")
     if not measures:
         return
-    preview = PreparedPreview(catalog, rules)
+    preview = preview or PreparedPreview(catalog, rules)
     model = preview.model
     fields = rules.get("exposedFields")
     exposed = None if fields is None else {(f["table"], f["column"]) for f in fields}
