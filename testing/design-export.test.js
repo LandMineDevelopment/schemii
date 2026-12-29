@@ -25,6 +25,14 @@ function design(revision, name, id = workspaceId) {
 
 function file(saved, format) {
   const { workspaceId, revision: designRevision, content, fingerprint } = saved;
+  if (format === "schemii_handoff") return {
+    workspaceId, designRevision, mediaType: "application/json", fileName: `schemii-handoff-r${designRevision}.json`,
+    content: JSON.stringify({
+      format, formatVersion: 1, designRevision, checksum: "a".repeat(64),
+      dictionary: { tables: content.tables.map(({ name }) => ({ name })) },
+      warnings: ["Schema names are visible."], blockers: [], creationOrder: [], operatorSteps: [], boundaries: [],
+    }, null, 2) + "\n",
+  };
   const extension = format === "postgresql_sql" ? "sql" : "json";
   const portable = format === "schemii_portable";
   return {
@@ -39,7 +47,7 @@ function file(saved, format) {
   };
 }
 
-async function editor(t, width) {
+async function editor(t, width, binding = {}) {
   const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
   page.setDefaultTimeout(1800);
   const errors = [], downloads = [], exports = [], writes = [];
@@ -47,14 +55,19 @@ async function editor(t, width) {
   page.on("download", download => downloads.push(download));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   const server = { saved: design(7, "orders") };
-  const workspaces = [{ id: workspaceId, name: "Billing" }, { id: other, name: "Inventory" }].map(item => ({
+  const workspaces = [{ id: workspaceId, name: "Billing", ...binding }, { id: other, name: "Inventory" }].map(item => ({
     ...item, revision: 1, updatedAt: "2026-01-01T12:00:00Z",
   }));
+  const consoleRoot = `/api/v1/schemii/workspaces/${workspaceId}/console`;
   const bootstrap = {
     "/api/v1/auth/me": { user: { username: "tester" }, capabilities: ["schemii:access"] },
     "/api/v1/session": {}, "/api/v1/readiness": { ready: true, persistence: "local" },
     "/api/v1/connections/discovery": { connections: [] }, "/api/v1/schemii/workspaces": { workspaces },
     "/api/v1/schemii/snapshot-workspaces": { workspaces: [] },
+    [`${consoleRoot}/sessions`]: { sessionIds: [] },
+    [`${consoleRoot}/history`]: { queries: [] },
+    [`${consoleRoot}/saved-queries`]: { queries: [] },
+    [`${root}/history`]: { designRevision: server.saved.revision, baseline: { kind: "postgresql", fingerprint: server.saved.fingerprint } },
   };
   await page.route("**/*", route => {
     const request = route.request();
@@ -105,19 +118,26 @@ async function editor(t, width) {
     await trigger.press("Enter");
     await menu.getByRole("button", { name: label, exact: true }).press("Enter");
   }
+  async function confirmHandoff(label) {
+    await choose(label);
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("button", { name: "Download handoff" })).toBeFocused();
+    await page.keyboard.press("Enter");
+  }
   async function capture(state) {
     if (process.env.SCHEMII_SCREENSHOTS) await page.screenshot({
       path: `${process.env.SCHEMII_SCREENSHOTS}/export-${state}-${width}.png`, animations: "disabled",
     });
   }
   async function download(label, saved, format) {
-    const [result] = await Promise.all([page.waitForEvent("download"), choose(label)]);
+    const start = format === "schemii_handoff" ? confirmHandoff : choose;
+    const [result] = await Promise.all([page.waitForEvent("download"), start(label)]);
     const expected = file(saved, format);
     assert.equal(result.suggestedFilename(), expected.fileName);
     assert.deepEqual(await readFile(await result.path()), Buffer.from(expected.content));
     assert.deepEqual(exports.at(-1), { path: root + "/exports", format, expectedDesignRevision: saved.revision });
   }
-  return { page, name, menu, trigger, status, toast, choose, capture, download, server, downloads, exports, writes };
+  return { page, name, menu, trigger, status, toast, choose, confirmHandoff, capture, download, server, downloads, exports, writes };
 }
 
 test("a rejected portable export offers a separate, explicit recovery copy", async t => {
@@ -140,6 +160,40 @@ test("a rejected portable export offers a separate, explicit recovery copy", asy
 });
 
 for (const width of [390, 1440]) {
+  test(`keyboard handoff shares only the saved revision and keeps the draft at ${width}px`, async t => {
+    const binding = width === 1440 ? { connectionId: "db", database: "billing", namespace: "archive" } : {};
+    const { page, name, menu, trigger, status, toast, download, capture, downloads, exports, writes } = await editor(t, width, binding);
+    const label = "Schema handoff · saved revision 7 only";
+    await name.fill("invoices");
+    await expect(page.locator(".design-type-progress [role=status]")).toHaveText("");
+    await expect(toast).toBeHidden();
+    await trigger.press("ArrowUp");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowUp");
+    await expect(menu.getByRole("button", { name: label })).toBeFocused();
+    await capture("handoff-menu");
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Schema handoff · saved revision 7" });
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await expect(dialog).toContainText("Unsaved edits are excluded");
+    await expect(dialog).toContainText("Schema names remain visible");
+    await expect(dialog).toContainText("grants no access");
+    await expect(dialog).toContainText("fresh review and separate approval");
+    await expect(dialog).toBeInViewport({ ratio: 0.99 });
+    await capture("handoff-review");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    assert.deepEqual([exports, downloads], [[], []]);
+    await download(label, design(7, "orders"), "schemii_handoff");
+    await expect(toast).toHaveText("Schema handoff for design revision 7 downloaded.");
+    await expect(trigger).toBeFocused();
+    await expect(name).toHaveValue("invoices");
+    await expect(status).toContainText("Unsaved changes");
+    assert.deepEqual([writes.length, exports.length, downloads.length], [0, 1, 1]);
+    await capture("handoff-saved");
+  });
+
   test(`saved and edited downloads use the selected revision and exact file bytes at ${width}px`, async t => {
     const { page, name, menu, trigger, status, download, capture, downloads, exports, writes } = await editor(t, width);
     const json = page.locator("#download-catalog-button");
@@ -176,6 +230,35 @@ for (const width of [390, 1440]) {
     assert.equal(exports.length, 3);
   });
 }
+
+test("a handoff rejects full design JSON and a cancelled response, then allows retry", async t => {
+  const { page, menu, trigger, toast, confirmHandoff, server, download, downloads, exports, writes } = await editor(t, 390);
+  const label = "Schema handoff · saved revision 7";
+  const portable = file(server.saved, "schemii_portable");
+  for (const mismatch of [
+    { content: portable.content }, { fileName: portable.fileName },
+    { content: file(design(8, "other"), "schemii_handoff").content },
+  ]) {
+    server.mismatch = mismatch;
+    await confirmHandoff(label);
+    await expect(toast).toContainText("did not match");
+    await expect(trigger).toBeFocused();
+  }
+  server.mismatch = null;
+  server.hold = true;
+  await confirmHandoff(label);
+  await expect.poll(() => Boolean(server.held)).toBe(true);
+  await trigger.press("ArrowUp");
+  await expect(menu.getByRole("button", { name: label })).toBeDisabled();
+  await expect(menu.getByRole("button", { name: "Cancel download" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(trigger).toBeFocused();
+  await expect(toast).toHaveText("Download cancelled.");
+  await server.held.fulfill({ json: file(server.saved, "schemii_handoff") });
+  server.hold = false;
+  await download(label, server.saved, "schemii_handoff");
+  assert.deepEqual([writes.length, exports.length, downloads.length], [0, 5, 1]);
+});
 
 test("invalid edits, conflicting saves and failed reloads keep the draft without exporting", async t => {
   const { page, name, status, choose, server, exports, writes, downloads, capture, download } = await editor(t, 1440);
