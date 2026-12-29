@@ -18,7 +18,10 @@ export function createModelSession() {
       const next = await fetchModel(id, { source: model, ...options, signal });
       signal.throwIfAborted();
       const loaded = joinModel(next.model);
+      // A missing dimension must not silently broaden a named query to a total.
+      const grouping = loaded.measure && loaded.fields;
       sourceNotice = reconcileSourceCatalog(loaded, next.catalog);
+      if (grouping) loaded.fields = grouping;
       ({ model, catalog } = next);
       draft = loaded;
       initialLayout = undefined;
@@ -35,6 +38,7 @@ export function createModelSession() {
   }
 
   function track(event = {}) {
+    if (event.nameOnly) return;
     if (event.layoutOnly) edits.layout = layoutChanged(draft, initialLayout);
     else if (event.outputs || event.exploreOnly) edits.explore = exploreChanged(model, draft);
     else edits = changedParts(model, draft, model.name, initialLayout);
@@ -46,14 +50,16 @@ export function createModelSession() {
 
   function replace(factory) {
     const next = factory(catalog);
+    if (draft.measures && !next.measures) next.measures = draft.measures;
     ensureAliasConnections(next, catalog);
     draft = next;
   }
 
   async function save(name) {
     const before = model;
+    let retainedExplore;
     try {
-      await persistModel({ model, draft, catalog, name, initialLayout, onSaved(saved, part) {
+      retainedExplore = await persistModel({ model, draft, catalog, name, initialLayout, onSaved(saved, part) {
         // A pending write may finish after final page teardown. Never
         // publish into a retired draft or start the next part of its save.
         if (!model) throw new DOMException("Model closed", "AbortError");
@@ -69,6 +75,8 @@ export function createModelSession() {
     // Keep the editor, selection and scroll intact for a layout-only save.
     if (before.revision !== model.revision || before.exploreRevision !== model.exploreRevision) {
       draft = joinModel(model);
+      if (retainedExplore) Object.assign(draft, retainedExplore);
+      edits = { explore: !!retainedExplore };
       sourceNotice = "";
       return true;
     }
@@ -86,6 +94,8 @@ export function createModelSession() {
 
   return {
     open, save, replace, track, clear, dirty, definitionDirty,
+    pendingExplore: () => !!edits.explore,
+    pendingLayout: () => !!edits.layout,
     captureLayout() { initialLayout = draftLayout(draft); },
     markConflict() { conflicted = true; },
     get model() { return model; },

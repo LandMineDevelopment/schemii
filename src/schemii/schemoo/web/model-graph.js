@@ -3,7 +3,8 @@ import { modelSelect, disposeSelects, modelPickerFor } from "./select.js";
 import { createModelCanvas } from "./canvas.js";
 import { renderParameterValues, renderReportFilters, updateParameterActivity } from "./filter-controls.js";
 import { renderModelFilters, openModelFilter } from "./filter-dialog.js";
-import { PREVIEW_OUTPUT_LIMIT } from "./preview-state.js";
+import { previewOutputs } from "./preview-state.js";
+import { createMeasurePreview } from "./measure-preview.js";
 import { renderPreviewFields } from "./preview-fields.js";
 import { boundFilterSources } from "./model-filter-links.js";
 import { createModelInspector } from "./model-inspector.js";
@@ -13,9 +14,11 @@ const $ = id => document.getElementById(id);
 
 // One canvas per catalog. A saved definition or Explore revision replaces its
 // draft, while a layout-only save leaves the whole workbench mounted.
-export function createModelGraph({ query, validation, changed, loadDomainOptions, showError, signal }) {
+export function createModelGraph({ query, validation, changed, loadDomainOptions, showError, signal, getContext }) {
   let draft, catalog, canvas, inspector, updateOutputs, fitFrame;
   let inspectorTab = "model", selectedFilterId = null;
+  const outputs = () => previewOutputs(draft, getContext().model);
+  const measures = createMeasurePreview({ getContext, changed, onSelect: previewChanged });
   // Match the overlay layout in prototype.css, including partially covered canvases.
   const inspectorOverlay = matchMedia("(max-width: 850px)");
   const outline = createModelOutline({
@@ -81,7 +84,11 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
     if (opening && inspectorOverlay.matches) close.focus();
   }
 
-  function filterOptions(force = false) { return { draft, catalog, onChange: changed, activeScopes: validation.diagnostics.activeScopes, force, onLoadDomain: loadDomainOptions, onSelect: highlightFilter }; }
+  function filterOptions(force = false) {
+    return { draft, catalog, onChange: changed, activeScopes: validation.diagnostics.activeScopes,
+      effectiveScopes: validation.plan?.measure?.effectiveScopes,
+      requiredScopeIds: outputs().measure?.requiredScopeIds, force, onLoadDomain: loadDomainOptions, onSelect: highlightFilter };
+  }
   function refreshFilterNavigation() {
     if(!draft)return;
     const issues = renderModelFilters($("model-filters"), filterOptions());
@@ -102,6 +109,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
     host.replaceChildren(modelSelect(label, draft.nodes.filter(n => !n.derivation).map(n => [n.id, n.label]), value, choose));
   }
   function renderPreviewRoot() {
+    $("preview-root").parentElement.hidden = !!draft.measure;
     renderRoot($("preview-root"), "Preview starting object", draft.root, value => {
       draft.root = value;
       changed({ root: true, exploreOnly: true });
@@ -110,17 +118,27 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
   function exploreOptions() {
     return { ...filterOptions(true), onChange: () => changed({ exploreOnly: true }) };
   }
+  function previewChanged() {
+    query.reset();
+    $("result-status").textContent = "Preview changed · nothing run yet";
+    refreshExplore();
+    changed({ outputs: true, immediate: true });
+  }
   function refreshExplore() {
+    const stale = !!outputs().stale;
+    $("parameter-values").hidden = $("report-filters").hidden = stale;
     renderReportFilters($("report-filters"), exploreOptions());
     renderParameterValues($("parameter-values"), exploreOptions());
     renderPreviewRoot();
+    measures.render();
+    renderFields();
   }
   function refreshForms(renamed) {
     refreshFilterNavigation();
     refreshExplore();
-    renderFields();
     renderRoot($("root"), "Starting model object", draft.defaultRoot ?? draft.root, value => {
-      draft.defaultRoot = draft.root = value;
+      draft.defaultRoot = value;
+      if (!draft.measure) draft.root = value;
       renderPreviewRoot();
       changed({ root: true });
     });
@@ -149,9 +167,11 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
   feedback.observe($("preview-feedback"));
 
   function renderFields(outputsOnly = false) {
-    $("field-count").textContent = `${draft.fields.length} / ${PREVIEW_OUTPUT_LIMIT}`;
+    const rules = outputs();
+    $("output-label").textContent = draft.measure ? "Group by" : "Preview outputs";
+    $("field-count").textContent = `${draft.fields.length} / ${rules.limit}`;
     if (outputsOnly) return updateOutputs();
-    updateOutputs = renderPreviewFields($("fields"), { draft, catalog, onChange: () => changed({ outputs: true }) });
+    updateOutputs = renderPreviewFields($("fields"), { draft, catalog, rules, onChange: () => changed({ outputs: true }) });
   }
 
   function updateGraph() {
@@ -166,6 +186,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
     if ($("results").querySelector("table")) $("result-status").textContent = "Previous preview · selections changed";
     $("plan-status").className = "checking";
     $("show-explore").classList.remove("has-warning");
+    if (event.measures || event.definitionStatus) measures.render();
     if (event.structure) {
       renderParameterValues($("parameter-values"), exploreOptions());
       refreshFilterNavigation();
@@ -208,6 +229,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
   function open(nextDraft, nextCatalog) {
     cancelAnimationFrame(fitFrame);
     if (!canvas && !inspectorOverlay.matches) panel("model");
+    measures.reset();
     catalog = nextCatalog;
     draft = nextDraft;
     selectedFilterId = null;
@@ -220,7 +242,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
     $("graph-status").textContent = "Checking relationships…";
     canvas = createModelCanvas({
       host: $("canvas-host"), connectionButton: $("draw-connection"), zoomOutput: $("zoom-level"),
-      catalog, getDraft: () => draft, onChange: changed,
+      catalog, outputs, getDraft: () => draft, onChange: changed,
       onSelect: next => inspector.inspectSelection(next),
       onCreateConnection(edge) {
         draft.edges.push(edge);
@@ -233,6 +255,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
   }
 
   function replaceDraft(next) {
+    measures.reset();
     bindDraft(next);
     panel("model");
     $("model-pane").scrollTop = 0;
@@ -246,6 +269,7 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
     canvas?.destroy();
     inspector?.destroy();
     outline.clear();
+    measures.reset();
     disposeSelects($("model-shell"));
     catalog = draft = canvas = inspector = updateOutputs = selectedFilterId = null;
     inspectorTab = "model";
@@ -282,7 +306,13 @@ export function createModelGraph({ query, validation, changed, loadDomainOptions
   syncInspectorTools();
 
   return {
-    open, clear, replaceDraft, reflectEdit, refreshExplore, syncInspectorTools, showValidation,
+    open, clear, replaceDraft, reflectEdit, syncInspectorTools, showValidation,
+    refreshMeasures: measures.render,
+    applyExplore(explore) {
+      measures.reset();
+      Object.assign(draft, { measure: undefined }, explore);
+      previewChanged();
+    },
     showConflict() {
       $("plan-status").className = "invalid";
       $("plan-status").textContent = $("sql").textContent = "Save conflict · reload to continue";

@@ -3,6 +3,48 @@ import { nodeColumns } from "./model-columns.js";
 
 export const PREVIEW_OUTPUT_LIMIT = 64;
 
+export const fieldKey = field => JSON.stringify([field.table, field.column]);
+
+// A measure always occupies the last output. Keep incompatible saved choices
+// available for review, but never send them as a different query.
+export function previewOutputs(draft, model) {
+  const pin = draft.measure;
+  if (!pin) return { limit: PREVIEW_OUTPUT_LIMIT, allows: () => true };
+  const selected = model.definition.measures?.find(item => item.id === pin.id);
+  const problem = !selected ? "This measure is unavailable."
+    : selected.visibility !== "visible" ? "This measure is hidden."
+    : pin.modelRevision !== model.revision ? `This measure uses revision ${pin.modelRevision}. The model is now at revision ${model.revision}.`
+    : "";
+  const measure = problem ? null : selected;
+  const allowed = new Set(measure?.dimensions?.map(fieldKey));
+  const allows = field => (!field.aggregate || field.aggregate === "none") && allowed.has(fieldKey(field));
+  const limit = PREVIEW_OUTPUT_LIMIT - 1;
+  const seen = new Set();
+  const groups = draft.fields.filter(field => {
+    const key = fieldKey(field);
+    if (!allows(field) || seen.has(key) || seen.size >= limit) return false;
+    seen.add(key);
+    return true;
+  });
+  const wrongRoot = measure && draft.root && draft.root !== measure.input.table;
+  const issue = problem ? `${problem} Choose a saved measure again or switch to inline fields.`
+    : wrongRoot ? "Choose the measure again to start from its fact table."
+    : draft.fields.length > limit ? `Choose up to ${limit} grouping fields.`
+    : groups.length !== draft.fields.length
+      ? "Remove incompatible or duplicate grouping fields before previewing." : "";
+  return { measure, limit, allows, groups, issue, stale: !measure, reselect: !measure || wrongRoot };
+}
+
+export function measurePlanIssue(draft, plan) {
+  const pin = draft.measure;
+  if (!pin && !plan?.measure) return "";
+  if (!pin || pin.id !== plan?.measure?.id || pin.modelRevision !== plan.measure.modelRevision
+    || plan.measure.outputIndex !== draft.fields.length || !plan.measure.grain || !Array.isArray(plan.measure.effectiveScopes)) {
+    return "The returned plan does not match this measure. Reload the model before running.";
+  }
+  return "";
+}
+
 export function previewGraphStatus({ issues, cycles, notice, ready, objects }) {
   if (issues) return `${issues} source ${issues === 1 ? "change needs" : "changes need"} review`;
   if (cycles) return `${cycles} ${cycles === 1 ? "connection belongs" : "connections belong"} to cycles · resolve before running`;
@@ -29,14 +71,17 @@ export const samePreview = sameDocument;
 // and selections can be pruned here. Keep missing tables, roots, obsolete
 // alternatives and report predicates visible for explicit repair.
 export function reconcilePreview(explore, draft, catalog) {
-  const next = previewState({ ...draftExplore(draft), ...explore });
+  const next = previewState({ ...draftExplore(draft), ...explore, measure: explore.measure });
+  // Never turn a missing grouping into an ungrouped total, or rebind a
+  // stale saved preview while opening it.
+  if (next.measure) return { explore: next, removedOutputs: 0, changed: false };
   const nodes = new Map(draft.nodes.map(node => [node.id, node]));
   const tables = new Map(catalog.tables.map(table => [table.name, table]));
-  const exposure = draft.exposedFields && new Set(draft.exposedFields.map(f => JSON.stringify([f.table, f.column])));
+  const exposure = draft.exposedFields && new Set(draft.exposedFields.map(fieldKey));
   const columns = new Map();
   next.fields = next.fields.filter(field => {
     const node = nodes.get(field.table);
-    if (!node || (exposure && !exposure.has(JSON.stringify([field.table, field.column])))) return false;
+    if (!node || (exposure && !exposure.has(fieldKey(field)))) return false;
     if (!node.derivation && !tables.has(node.table)) return true;
     if (!columns.has(node)) columns.set(node, new Set(nodeColumns(draft, catalog, node).map(c => c.name)));
     return columns.get(node).has(field.column);
@@ -44,5 +89,5 @@ export function reconcilePreview(explore, draft, catalog) {
   const scopes = new Set(draft.scopes.map(scope => scope.id));
   next.selections = Object.fromEntries(Object.entries(next.selections || {}).filter(([id]) => scopes.has(id)));
   return { explore: next, removedOutputs: (explore.fields || []).length - next.fields.length,
-    changed: !samePreview(explore, next) };
+    changed: !samePreview(draftExplore(explore), next) };
 }

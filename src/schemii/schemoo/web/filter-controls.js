@@ -323,22 +323,40 @@ export function renderFilterDefinition(host, options) {
   }
 }
 
+function participation(scope, { draft, activeScopes, requiredScopeIds, effectiveScopes }) {
+  const required = requiredScopeIds?.includes(scope.id);
+  const enabled = required || scope.requirement !== "optional" || draft.selections?.[scope.id]?.active === true;
+  if (enabled && draft.measure) {
+    const active = effectiveScopes?.some(item => item.id === scope.id);
+    const kind = required ? "Required by measure" : "Enabled";
+    const status = active === undefined ? "checking" : active ? "active" : "not applied to this query";
+    return { active, enabled, required, status: `${kind} · ${status}` };
+  }
+  const active = enabled && (scope.kind === "required" || activeScopes?.includes(scope.id));
+  const status = required ? "Required by measure · active"
+    : !enabled ? "Optional · inactive"
+    : scope.kind === "required" ? "Always evaluated · active"
+    : activeScopes === undefined ? "Source-conditional · checked when compiling"
+    : active ? "Source-conditional · active for this query" : "Source-conditional · not needed by this query";
+  return { active, enabled, required, status };
+}
+
 // Validation changes participation only. Keep the controls, text selection and
 // any in-flight domain lookup intact regardless of where keyboard focus moved.
-export function updateParameterActivity(host, { draft, activeScopes }) {
+export function updateParameterActivity(host, options) {
+  const { draft } = options;
   for (const block of host.querySelectorAll("[data-scope-id]")) {
     const scope = draft.scopes.find(s => s.id === block.dataset.scopeId);
     if (!scope) continue;
-    const enabled = scope.requirement !== "optional" || draft.selections?.[scope.id]?.active === true;
-    const active = enabled && (scope.kind === "required" || activeScopes?.includes(scope.id));
+    const { active, status } = participation(scope, options);
     block.classList.toggle("active", Boolean(active));
-    block.querySelector(".mf-scope-status").textContent = scopeStatus(scope, active, activeScopes, enabled);
+    block.querySelector(".mf-scope-status").textContent = status;
   }
 }
 
 /** Report input controls keep defaults separate from overrides. */
 export function renderParameterValues(host, options) {
-  const { draft, onChange, activeScopes } = options;
+  const { draft, onChange } = options;
   if (!options.force && host.contains(document.activeElement)) return updateParameterActivity(host, options);
   draft.selections ||= {};
   disposeSelects(host);
@@ -346,13 +364,11 @@ export function renderParameterValues(host, options) {
   if (!draft.scopes?.length) { host.append(note("No model parameters configured. Add them in Model filters.")); return; }
   for (const scope of draft.scopes) {
     const selection = draft.selections[scope.id] || { alternativeId: scope.alternatives[0]?.id || "", values: {} };
-    const enabled = scope.requirement !== "optional" || selection.active === true;
-    const active = enabled && (scope.kind === "required" || activeScopes?.includes(scope.id));
-    const status = scopeStatus(scope, active, activeScopes, enabled);
+    const { active, enabled, required, status } = participation(scope, options);
     const alternative = scope.alternatives.find(a => a.id === selection.alternativeId) || scope.alternatives[0];
     const block = element("div", { className: `mf-parameter-block${active ? " active" : ""}`, dataset: { scopeId: scope.id } });
     block.append(element("strong", { text: scope.label }), helpButton(scope.kind), element("p", { className: "mf-help mf-scope-status", text: status }));
-    if (scope.requirement === "optional") {
+    if (scope.requirement === "optional" && !required) {
       const optionalSelectionLabel = options.optionalSelectionLabel || "Include in preview";
       const toggle = element("input", { attrs: { type: "checkbox", "aria-label": `${optionalSelectionLabel} ${scope.label}`, "data-scope-toggle": "" } });
       toggle.checked = enabled;
@@ -410,11 +426,6 @@ export function renderParameterValues(host, options) {
     if (!enabled) for (const control of block.querySelectorAll("input,button,select,textarea")) if (!control.hasAttribute("data-scope-toggle")) control.disabled = true;
     host.append(block);
   }
-}
-
-function scopeStatus(scope, active, activeScopes, enabled = true) {
-  if (!enabled) return "Optional · inactive";
-  return scope.kind === "required" ? "Always evaluated · active" : activeScopes === undefined ? "Source-conditional · checked when compiling" : active ? "Source-conditional · active for this query" : "Source-conditional · not needed by this query";
 }
 
 export function renderReportFilters(host, options) {

@@ -11,18 +11,20 @@ import { createModelAssistant } from "#common/model-assistant.js";
 import { initializeExposureFromPreview } from "./model-state.js";
 import { createModelSession } from "./model-session.js";
 import { createModelGraph } from "./model-graph.js";
+import { previewOutputs } from "./preview-state.js";
 import { createPreviewValidation } from "./preview-validation.js";
 
 const $ = id => document.getElementById(id);
 const lifetime = new AbortController();
 const { signal } = lifetime;
 const session = createModelSession();
-let busy = false, saving = false;
+let busy = false, saving = false, needsSave = false;
 const name = () => $("model-name").value.trim();
-const dirty = () => session.dirty(name());
+const dirty = () => session.dirty(name()) || !!document.querySelector(".measure-editor[open][data-modified]");
 const blocked = () => busy || saving || session.opening || session.conflicted;
 const context = () => ({
-  model: session.model, draft: session.draft, access: session.catalog?.previewAccess, name: name(),
+  model: session.model, draft: session.draft, catalog: session.catalog, definitionDirty: session.definitionDirty(name()),
+  access: session.catalog?.previewAccess, name: name(),
   ready: Boolean(validation.plan && session.model && !blocked() && !session.definitionDirty(name())),
 });
 const loadDomainOptions = options => domainOptions(context(), options);
@@ -43,41 +45,41 @@ const query = createQueryPreview({
     syncDraft();
   },
 });
-const graph = createModelGraph({ signal, query, validation, changed, showError, loadDomainOptions });
+const graph = createModelGraph({ signal, query, validation, changed, showError, loadDomainOptions, getContext: context });
 const previewLibrary = createPreviewLibrary({
   host: $("saved-previews"), signal,
   onPendingChange: () => { refreshModelLibraryActions(); syncDraft(); },
-  getContext: () => ({ draft: session.draft, catalog: session.catalog, get definitionDirty() {
-    return session.definitionDirty(name());
-  } }),
+  getContext: context,
   isBlocked: () => blocked() || !session.model,
-  applyExplore: explore => {
-    Object.assign(session.draft, explore);
-    query.reset();
-    $("result-status").textContent = "Preview changed · nothing run yet";
-    graph.refreshExplore();
-    changed({ outputs: true });
-  },
+  applyExplore: graph.applyExplore,
 });
 
 function syncDraft({ layoutOnly = false, nameOnly = false } = {}) {
   if (!session.model || signal.aborted) return;
   query.enable(context().ready);
+  needsSave = session.definitionDirty(name());
   renderDraftStatus({
-    model: session.model, dirty: dirty(), needsSave: session.definitionDirty(name()),
+    model: session.model, dirty: dirty(), needsSave,
     saving, conflicted: session.conflicted, blocked: blocked() || previewLibrary.isPending(),
   });
+  const { draft, model } = session;
+  if (!blocked() && draft.measure && !needsSave && previewOutputs(draft, model).issue) {
+    const pending = session.pendingExplore();
+    $("draft-status").textContent = pending ? "Explore unsaved · reselect a measure" : "Review measure in Explore";
+    if (!session.pendingLayout()) $("save-model").disabled = true;
+  }
   if (!layoutOnly) previewLibrary.update({ nameOnly });
 }
 
 function changed(event = {}) {
   if (!session.model || signal.aborted) return;
+  session.track(event);
   if (!event.layoutOnly) {
     query.enable(false);
-    validation.schedule(session.model, session.draft, event.immediate);
-    graph.reflectEdit(event);
+    const definitionDirty = session.definitionDirty(name());
+    validation.schedule(session.model, session.draft, event.immediate, definitionDirty);
+    graph.reflectEdit({ ...event, definitionStatus: definitionDirty !== needsSave });
   }
-  session.track(event);
   syncDraft(event);
 }
 
@@ -209,7 +211,7 @@ async function saveModel() {
       session.captureLayout();
       session.track();
     }
-    await validation.schedule(session.model, session.draft, true);
+    await validation.schedule(session.model, session.draft, true, session.definitionDirty(name()));
   } catch (error) {
     if (signal.aborted) return;
     if (session.conflicted) {
@@ -231,7 +233,14 @@ async function saveModel() {
   }
 }
 
-$("model-name").oninput=()=>{setModelName($("model-name").value);syncDraft({ nameOnly: true });};
+$("model-name").oninput = () => {
+  setModelName($("model-name").value);
+  if (needsSave !== session.definitionDirty(name())) {
+    if (session.draft?.measure) return changed({ nameOnly: true, immediate: true });
+    if (session.draft?.measures?.length) graph.refreshMeasures();
+  }
+  syncDraft({ nameOnly: true });
+};
 $("save-model").onclick=saveModel;
 function openLibrary() {
   return openModelLibrary(loadConfirmedModel, {

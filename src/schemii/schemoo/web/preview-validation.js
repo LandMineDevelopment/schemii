@@ -1,14 +1,21 @@
 import { element } from "#common/dom.js";
-import { previewGraphStatus } from "./preview-state.js";
+import { previewGraphStatus, previewOutputs, measurePlanIssue } from "./preview-state.js";
+import { renderMeasurePlan } from "./measure-preview.js";
 import { validateModel } from "./model-api.js";
 import { repetitionDiagnostics, repetitionNotice, summarySeed } from "./repetition.js";
 
 const $ = id => document.getElementById(id);
 
-export async function checkPreview(model, draft, signal) {
-  if (!draft.fields.length) return { message: "Select at least one preview output in Explore." };
+export async function checkPreview(model, draft, signal, definitionDirty = false) {
+  if (draft.measure) {
+    if (definitionDirty) return { message: "Save model changes before using a saved measure." };
+    const { issue } = previewOutputs(draft, model);
+    if (issue) return { message: issue };
+  } else if (!draft.fields.length) return { message: "Select at least one preview output in Explore." };
   try {
-    return { plan: await validateModel(model, draft, signal) };
+    const plan = await validateModel(model, draft, signal);
+    const message = measurePlanIssue(draft, plan);
+    return message ? { message } : { plan };
   } catch (error) {
     if (!error.status || error.status >= 500 || error.status === 429 || error.retryable) {
       return { message: `Preview validation unavailable. ${error.message}`, retry: true };
@@ -28,6 +35,7 @@ function renderPlan(next, { draft, editDerived, sourceIssueNotice }) {
   $("warnings").replaceChildren(...sourceIssues.map(sourceIssueNotice), ...warnings.map(text => element("p", {
     className: text.startsWith("Preview is limited to ") ? "hint" : "warning", text,
   })));
+  if (next.measure) $("warnings").prepend(renderMeasurePlan(next.measure, draft));
   const repetition = repetitionNotice(next, { draft,
     onCreateSummary: measure => { const initial = summarySeed(draft, measure); if (initial) editDerived(null, null, initial); },
     onEditSummary: summary => editDerived(null, summary),
@@ -44,7 +52,7 @@ function renderProblem({ message, retry }, { draft, diagnostics, sourceIssueNoti
     const button = element("button", { type: "button", className: "ui-button", text: "Recheck preview" });
     button.onclick = onRetry;
     warnings.unshift(button);
-  } else if (root && draft.nodes.some(node => node.id === root.id && !node.derivation)) {
+  } else if (!draft.measure && root && draft.nodes.some(node => node.id === root.id && !node.derivation)) {
     const button = element("button", { type: "button", className: "ui-button", text: `Use ${root.label}` });
     button.onclick = () => onRoot(root.id);
     warnings.unshift(button);
@@ -60,7 +68,7 @@ export function renderValidation(result, options) {
   const changes = (diagnostics.issues || diagnostics.sourceIssues || []).length;
   $("show-explore").classList.toggle("has-warning", !result.plan);
   const notice = result.retry ? "Validation unavailable · Recheck preview in Explore"
-    : !draft.fields.length ? result.message : "";
+    : !draft.measure && !draft.fields.length ? result.message : "";
   $("graph-status").textContent = previewGraphStatus({
     issues: changes, cycles: count, notice, ready: Boolean(result.plan), objects: draft.nodes.length,
   });
@@ -81,20 +89,20 @@ export function createPreviewValidation(onResult) {
     plan = null;
     diagnostics = {};
   }
-  function schedule(model, draft, immediate = false) {
+  function schedule(model, draft, immediate = false, definitionDirty = false) {
     cancel();
     plan = null;
     diagnostics = { ...diagnostics, activeScopes: undefined };
     const owner = request = new AbortController();
     async function run() {
-      const result = await checkPreview(model, draft, owner.signal);
+      const result = await checkPreview(model, draft, owner.signal, definitionDirty);
       if (request !== owner) return;
       request = null;
       plan = result.plan ?? null;
       diagnostics = plan ?? result.diagnostics ?? {};
       onResult(result);
     }
-    if (immediate || !draft.fields.length) return run();
+    if (immediate || (!draft.measure && !draft.fields.length)) return run();
     timer = setTimeout(run, 300);
   }
   return {
