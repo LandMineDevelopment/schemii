@@ -68,7 +68,7 @@ class ModelDocumentLimitError(RuntimeError):
         super().__init__(f"The semantic model {document} exceeds the configured {limit}-byte document limit. Reduce its size or ask the administrator to raise the limit.")
 
 
-def _check_documents(documents, limit):
+def check_documents(documents, limit):
     for name in ("definition", "layout", "explore"):
         if name not in documents:
             continue
@@ -133,7 +133,6 @@ class ModelWriteApproval(Protocol):
 
 class ModelRepository(Protocol):
     dependency_name: str
-    def list(self, owner_id: str) -> list[ModelSummary]: ...
     def get(self, owner_id: str, model_id: str) -> SchemooModel: ...
     def create(self, owner_id: str, request: ModelCreate, *, connection_owner_id: str | None = None,
                check_source: SourceCheck | None = None, require_account: bool = False,
@@ -143,12 +142,13 @@ class ModelRepository(Protocol):
     def update(self, owner_id: str, model_id: str, request: ModelUpdate, *, approval: ModelWriteApproval | None = None) -> SchemooModel: ...
     def update_layout(self, owner_id: str, model_id: str, request: LayoutUpdate, *, approval: ModelWriteApproval | None = None) -> SchemooModel: ...
     def update_explore(self, owner_id: str, model_id: str, request: ExploreUpdate, *, approval: ModelWriteApproval | None = None) -> SchemooModel: ...
-    def list_previews(self, owner_id: str, model_id: str) -> list[SavedPreview]: ...
+    def list_previews(self, owner_id: str, model_id: str, *, limit: int | None = None) -> list[SavedPreview]: ...
     def create_preview(self, owner_id: str, model_id: str, request: PreviewCreate, *, approval: ModelWriteApproval | None = None) -> SavedPreview: ...
     def update_preview(self, owner_id: str, model_id: str, preview_id: str, request: PreviewUpdate, *, approval: ModelWriteApproval | None = None) -> SavedPreview: ...
     def delete_preview(self, owner_id: str, model_id: str, preview_id: str, expected_revision: int, *, approval: ModelWriteApproval | None = None) -> None: ...
     def dashboard_dependencies(self, owner_id: str, model_id: str) -> list[dict[str, str]]: ...
     def delete(self, owner_id: str, model_id: str, expected_revision: int, *, approval: ModelWriteApproval | None = None) -> None: ...
+    def list(self, owner_id: str) -> list[ModelSummary]: ...
     def count_for_connection(self, owner_id: str, connection_id: str) -> int: ...
     def dependencies_for_connection(self, owner_id: str, connection_id: str) -> tuple[ConnectionDependentResource, ...]: ...
 
@@ -176,7 +176,7 @@ def _duplicate_snapshot(source, previews, request, document_limit):
             if pin.modelRevision != source.revision or pin.id not in visible:
                 raise ModelConflictError(source.revision, "Reselect or clear unavailable measures in Explore and saved previews before copying.")
             pin.modelRevision = model.revision
-    _check_documents(model.model_dump(mode="json"), document_limit)
+    check_documents(model.model_dump(mode="json"), document_limit)
     _check_previews(copies, document_limit)
     return model, copies
 
@@ -184,10 +184,10 @@ def _duplicate_snapshot(source, previews, request, document_limit):
 class _Dependencies:
     dependency_name = "schemooModels"
 
-    def count_for_connection(self, owner_id, connection_id):
+    def count_for_connection(self: ModelRepository, owner_id, connection_id):
         return len(self.dependencies_for_connection(owner_id, connection_id))
 
-    def dependencies_for_connection(self, owner_id, connection_id):
+    def dependencies_for_connection(self: ModelRepository, owner_id, connection_id):
         return tuple(ConnectionDependentResource(
             provider=self.dependency_name, kind="semantic_model", resource_id=model.id,
             revision=model.revision, name=model.name, target=f"{model.database}.{model.namespace}",
@@ -236,7 +236,7 @@ class InMemoryModelRepository(_Dependencies):
 
     def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False, approval=None):
         request = ModelCreate.model_validate(request)
-        _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
+        check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         with self._lock:
             if check_source is not None:
                 check_source()
@@ -266,7 +266,7 @@ class InMemoryModelRepository(_Dependencies):
             return model
 
     def _update(self, owner_id, model_id, expected, revision_key, changes, approval):
-        _check_documents(changes, self._maximum_document_bytes)
+        check_documents(changes, self._maximum_document_bytes)
         with self._lock:
             model = self.get(owner_id, model_id)
             if getattr(model, revision_key) != expected:
@@ -311,10 +311,10 @@ class InMemoryModelRepository(_Dependencies):
             del self._records[owner_id, model_id]
             self._previews.pop((owner_id, model_id), None)
 
-    def list_previews(self, owner_id, model_id):
+    def list_previews(self, owner_id, model_id, *, limit=None):
         with self._lock:
             self.get(owner_id, model_id)
-            return [item.model_copy(deep=True) for item in self._previews.get((owner_id, model_id), {}).values()]
+            return [item.model_copy(deep=True) for item in list(self._previews.get((owner_id, model_id), {}).values())[:limit]]
 
     def create_preview(self, owner_id, model_id, request, *, approval=None):
         request = PreviewCreate.model_validate(request)
@@ -407,7 +407,7 @@ class PostgresModelRepository(_Dependencies):
 
     def create(self, owner_id, request, *, connection_owner_id=None, check_source=None, require_account=False, approval=None):
         request = ModelCreate.model_validate(request)
-        _check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
+        check_documents(request.model_dump(mode="json"), self._maximum_document_bytes)
         with self._transaction() as cursor:
             connection_owner_id = connection_owner_id or owner_id
             self._lock_creation(cursor, owner_id, request, connection_owner_id, require_account, check_source,
@@ -491,7 +491,7 @@ class PostgresModelRepository(_Dependencies):
             return saved
 
     def _update(self, owner_id, model_id, expected, revision_key, changes, approval):
-        _check_documents(changes, self._maximum_document_bytes)
+        check_documents(changes, self._maximum_document_bytes)
         # Column names are internal fixed constants, never caller-controlled SQL.
         with self._transaction() as cursor:
             model = self._write_row(cursor, owner_id, model_id, approval)
@@ -538,15 +538,15 @@ class PostgresModelRepository(_Dependencies):
             cursor.execute("DELETE FROM schemoo.models WHERE owner_id = %s AND id = %s", (owner_id, model_id))
 
     @staticmethod
-    def _preview_rows(cursor, owner_id, model_id):
-        columns = ", ".join(SavedPreview.model_fields)
-        cursor.execute(f"SELECT {columns} FROM schemoo.model_previews WHERE owner_id = %s AND model_id = %s ORDER BY created_at, id", (owner_id, model_id))
+    def _preview_rows(cursor, owner_id, model_id, limit=None):
+        cursor.execute(f"""SELECT {', '.join(SavedPreview.model_fields)} FROM schemoo.model_previews
+                           WHERE owner_id = %s AND model_id = %s ORDER BY created_at, id LIMIT %s""", (owner_id, model_id, limit))
         return [SavedPreview.model_validate(row) for row in cursor.fetchall()]
 
-    def list_previews(self, owner_id, model_id):
+    def list_previews(self, owner_id, model_id, *, limit=None):
         with self._transaction() as cursor:
             self._row(cursor, owner_id, model_id)
-            return self._preview_rows(cursor, owner_id, model_id)
+            return self._preview_rows(cursor, owner_id, model_id, limit)
 
     def create_preview(self, owner_id, model_id, request, *, approval=None):
         request = PreviewCreate.model_validate(request)

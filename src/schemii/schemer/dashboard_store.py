@@ -1,6 +1,7 @@
 """Owner-scoped dashboard repositories with optimistic concurrency."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import islice
 from threading import RLock
 import json
 import secrets
@@ -81,6 +82,11 @@ class InMemoryDashboardRepository:
         with self._lock:
             return [self._summary(v) if summary else v.model_copy(deep=True)
                     for (o, _), v in self._records.items() if o == owner]
+
+    def for_model(self, owner, model_id, limit):
+        with self._lock:
+            owned = (item for (o, _), item in self._records.items() if o == owner and item.model_id == model_id)
+            return [item.model_copy(deep=True) for item in islice(owned, limit)]
 
     def shared(self, keys, *, summary=False):
         with self._lock:
@@ -184,6 +190,12 @@ class PostgresDashboardRepository:
             cursor.execute(f"SELECT {columns} FROM schemer.dashboards d WHERE owner_id=%s ORDER BY created_at,id",
                            (owner,))
             return [model.model_validate(row) for row in cursor.fetchall()]
+
+    def for_model(self, owner, model_id, limit):
+        with self._transaction() as cursor:
+            cursor.execute("""SELECT * FROM schemer.dashboards WHERE owner_id=%s AND model_id=%s
+                              ORDER BY created_at,id LIMIT %s""", (owner, model_id, limit))
+            return [Dashboard.model_validate(row) for row in cursor.fetchall()]
 
     def shared(self, keys, *, summary=False):
         """Match exact granted pairs in grant order, skipping deleted dashboards."""

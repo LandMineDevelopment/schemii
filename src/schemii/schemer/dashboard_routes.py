@@ -8,9 +8,12 @@ from schemii.schemoo.models import ExploreState, ModelScope, ScopeSelection
 from schemii.schemoo.prototype import resolve_parameter
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
-from .time_analysis import source_type, validate_time_analysis
-from .tile_measures import measure_fields, validation_selections
-from .tile_queries import plan_drill_fields, plan_tile_output, tile_report_query
+from .dashboard_validation import dashboard_scope, tile_scope, validate_inline_measure, validate_output
+from .impact_models import ImpactRequest, ModelImpact
+from .model_impact import review_model
+from .time_analysis import validate_time_analysis
+from .tile_measures import validation_selections
+from .tile_queries import plan_tile_output, tile_report_query
 from .viewer import viewer_dashboard, viewer_scopes
 from .access import available_dashboards, owned_report_services, prepare_dashboard
 from .dashboard_models import Dashboard, DashboardCreate, DashboardUpdate
@@ -77,9 +80,7 @@ def validate_dashboard(services, owner, body):
     if invalid_optional:
         raise ValueError("Optional dashboard filters must be model scopes marked optional in Schemoo")
     invalid_current_selections = [scope_id for scope_id in body.selections
-                                  if scope_id in scopes and not (
-                                      scopes[scope_id].kind == "required" and scopes[scope_id].requirement == "required"
-                                      or scope_id in body.optional_filters)]
+                                  if scope_id in scopes and not dashboard_scope(scopes[scope_id], body.optional_filters)]
     if invalid_current_selections:
         raise ValueError("Dashboard selections must belong to always-evaluated scopes or exposed optional filters")
     if any(selection.active and scope_id not in body.optional_filters
@@ -98,21 +99,14 @@ def validate_dashboard(services, owner, body):
         saved = QueryPlanner(catalog, model.definition, model.catalog_fingerprint, model_revision=model.revision)
         prompts = viewer_scopes(model, body, catalog)
 
-    def numeric(node_id, column):
-        return source_type(catalog, definition, node_id, column)[0] == "numeric"
-
     for tile in body.tiles:
-        if any(key not in scopes or scopes[key].kind == "required" or scopes[key].requirement == "optional"
-               for key in tile.selections):
+        if any(not tile_scope(scopes.get(key)) for key in tile.selections):
             raise ValueError("Tile selections may only override required source-conditional model filters")
         _validate_selections(scopes, tile.selections)
         if tile.measure:
             selections = validation_selections(prompts, body, tile)
             explore = tile_report_query(body, tile, selections).explore
-            original = plan_tile_output(saved, tile, explore, bounded=True)
-            measures = measure_fields(original, tile)
-            if tile.detail_fields:
-                plan_drill_fields(saved, explore, original, tile.drill_sources(measures))
+            validate_output(saved, tile, explore)
             continue
         if tile.measures:
             explore = ExploreState(root=definition.root, fields=tile.dimensions + tile.measures,
@@ -123,15 +117,20 @@ def validate_dashboard(services, owner, body):
                                       reportFilters=tile.report_filters, limit=tile.limit))
         validate_time_analysis(tile, catalog, definition)
         for field in tile.measures:
-            if tile.kind in {"bar", "line", "donut"} and field.aggregate not in {"count", "count_distinct"} and not numeric(field.table, field.column):
-                raise ValueError("Charts require numeric measures")
-            if field.aggregate in {"sum", "avg"} and not numeric(field.table, field.column):
-                raise ValueError("SUM and AVG measures require numeric fields")
-            if field.aggregate == "none":
-                node = next((n for n in definition.nodes if n.id == field.table), None)
-                if not node or not node.derivation or node.derivation.kind != "aggregate" or not any(
-                    output.id == field.column for output in node.derivation.outputs):
-                    raise ValueError("Raw measures require an aggregation; only model aggregate outputs may use none")
+            validate_inline_measure(catalog, definition, tile.kind, field)
+
+
+@router.post("/models/{model_id}/impact")
+def model_impact(model_id: str, body: ImpactRequest, request: Request,
+                 principal: Principal = Depends(get_current_principal)) -> ModelImpact:
+    """Review owned dashboard and saved preview bindings without executing or saving."""
+    with dashboard_errors():
+        owner = principal.user_id
+        scoped = owned_report_services(request, owner, model_id)
+        try:
+            return review_model(scoped, request.app.state.services.connections, owner, model_id, body)
+        except ValueError as error:
+            raise ApiProblem(422, "invalid_impact", "Review the model definition and saved bindings.") from error
 
 
 @router.get("")
