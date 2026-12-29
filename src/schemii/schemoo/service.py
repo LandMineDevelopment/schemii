@@ -14,7 +14,7 @@ from sqlglot import exp
 from .query import GeneratedQuery, QueryPlan, bind, contains
 from .catalog import source_issues
 from .source_contract import model_contract
-from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField
+from .models import ModelDefinition, ModelNode, ModelUpdate, ExploreState, SelectedField, SourceContract
 from .store import ModelConflictError
 from .prototype import PreparedPreview, validate_connections, validate_definition
 from .domain import domain_table, parameter_domains
@@ -417,16 +417,26 @@ def domain_query(catalog, model, body):
         if changed:
             raise ApiProblem(422, "model_source_drift", "The parameter lookup changed. Review its source in the model.")
         table, column, label = lookup["table"], lookup["column"], lookup["labelColumn"]
-    return domain_values_plan(catalog, table, column, label, body.search)
+    return domain_values_plan(catalog, table, column, label, body.search, saved=model.definition.sourceContract)
 
 
-def domain_values_plan(catalog, table, column, label, search=""):
+def domain_values_plan(catalog, table, column, label, search="", *, saved=None):
     """Shared bounded lookup compiler for authoring and saved report inputs."""
     if not table or not column:
         raise ApiProblem(422, "parameter_unbound", "Choose a domain value column in the model parameter setup before browsing values.")
     fields = [SelectedField(table=table, column=c) for c in dict.fromkeys([column, label])]
     fields.append(SelectedField(table=table, column=column, aggregate="count"))
-    rules = ModelDefinition(root=table, nodes=[ModelNode(id=table, table=table, label=table)])
+    # Saved pickers use the same drift checks as model queries. Only the
+    # lookup's own table and projected columns participate in this read.
+    contract = None
+    if saved:
+        source = next((t for t in saved.tables if t.name == table), None)
+        if source:
+            columns = [c for c in source.columns if c.name in (column, label)]
+            lookup = source.model_copy(update={"columns": columns, "uniqueKeys": []})
+            contract = SourceContract(scope=saved.scope, tables=[lookup])
+    rules = ModelDefinition(root=table, nodes=[ModelNode(id=table, table=table, label=table)],
+                            sourceContract=contract)
     plan = QueryPlanner(catalog, rules).plan(ExploreState(root=table, fields=fields))
     if search:
         # Literal substring search matches both stored values and display labels.

@@ -188,3 +188,50 @@ class SelectionTest(TestCase):
         repaired = deepcopy(self.rules)
         repaired["scopes"][1] = scope("parent", domain=dict(table="people", column="id"))
         self.assertEqual(columns(self.save(model, repaired))["people"], ["id"])
+
+    def test_unreviewed_key_changes_cannot_replace_hidden_dependencies(self):
+        self.live["relationships"] = [self.fk]
+        self.rules["nodes"].append(node("buyer", "people"))
+        self.rules["edges"] = [dict(id="to", source="role", target="buyer", relationshipId="parent")]
+        model = self.create()
+        saved = document(model.definition)
+        orders = self.live["tables"][0]
+        for source, field, value in [(orders, "primaryKey", ["tenant"]),
+                                     (self.fk["pairs"][0], "sourceColumn", "tenant")]:
+            with self.subTest(field=field):
+                before = source[field]
+                source[field] = value
+                with self.assertRaises(ApiProblem):
+                    self.save(model, saved)
+                source[field] = before
+        self.assertEqual(self.services.models.get("user", model.id), model)
+        for name in ("id", "parent_id"):
+            next(c for c in orders["columns"] if c["name"] == name)["dataType"] = "text"
+        issues = source_issues(self.live, saved)
+        self.assertEqual({i["column"] for i in issues}, {"id", "parent_id"})
+        orders["primaryKey"] = saved["sourceContract"]["tables"][0]["primaryKey"] = ["tenant"]
+        self.fk["pairs"][0]["sourceColumn"] = "tenant"
+        saved["sourceContract"]["relationships"][0]["pairs"][0]["sourceColumn"] = "tenant"
+        reviewed = self.save(model, saved)
+        self.assertEqual(columns(reviewed)["orders"], ["tenant", "amount"])
+        self.assertFalse(source_issues(self.live, document(reviewed.definition)))
+
+    def test_saved_lookups_validate_only_their_own_value_and_label(self):
+        self.live["relationships"] = [self.fk]
+        self.rules["scopes"] = [scope("parent"), scope("local", type="source"),
+                                scope("explicit", domain=dict(table="people", column="id", labelColumn="name"))]
+        saved = self.create()
+        request = SimpleNamespace(alternative_id="pick", parameter_id="value", search="")
+        for index, change in ((0, "dataType"), (2, "nullable")):
+            column = self.live["tables"][1]["columns"][index]
+            before = column[change]
+            column[change] = "text" if change == "dataType" else True
+            for key in ("parent", "explicit"):
+                request.scope_id = key
+                with self.subTest(key=key, change=change):
+                    with self.assertRaises(ApiProblem) as error:
+                        domain_query(self.catalog(), saved, request)
+                    self.assertEqual(error.exception.code, "model_source_drift")
+            request.scope_id = "local"
+            self.assertIn('"orders"', domain_query(self.catalog(), saved, request).document["sql"])
+            column[change] = before

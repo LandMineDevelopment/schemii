@@ -166,13 +166,13 @@ def model_contract(catalog, definition, previous) -> SourceContract:
             continue
         saved, review = old.get(name, {}), submitted.get(name, {})
         primary = table.get("primaryKey", [])
+        if saved.get("primaryKey", primary) != primary and review.get("primaryKey") != primary:
+            raise ValueError(f"Review the changed primary key on {name} before saving.")
         selected.update(primary)
         # A unique key can prove a join or summary only if all its parts are present.
         unique = [key for key in table.get("uniqueKeys", []) if key and selected.issuperset(key)]
         if review.get("uniqueKeys") != unique:
             unique.extend(key for key in saved.get("uniqueKeys", []) if selected.issuperset(key) and key not in unique)
-        if review.get("primaryKey") != primary:
-            primary = saved.get("primaryKey", primary)
         before = {c["name"]: c for c in saved.get("columns", [])}
         offered = {c["name"]: c for c in review.get("columns", [])}
         columns = []
@@ -190,10 +190,10 @@ def model_contract(catalog, definition, previous) -> SourceContract:
         key = relation["id"]
         if key in refs.edges:
             current = baseline(relation, catalog["namespace"])
-            offered_key = acknowledged.get(key)
-            if (previous and offered_key and offered_key != original.get(key)
-                    and signature(offered_key, catalog["namespace"]) != signature(current, catalog["namespace"])):
-                raise ValueError("Reload the source before accepting a changed foreign key.")
-            relationships.append(current if offered_key == current else original.get(key, current))
+            # Never combine an old pair mapping with a projection of new key columns.
+            evidence = acknowledged.get(key) or original.get(key)
+            if evidence and signature(evidence, catalog["namespace"]) != signature(current, catalog["namespace"]):
+                raise ValueError(f"Review the changed foreign key {key} before saving.")
+            relationships.append(current)
     return SourceContract.model_validate(dict(scope="model", tables=tables, relationships=relationships,
                                               parameterDomains=refs.domains))
