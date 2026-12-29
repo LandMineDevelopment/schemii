@@ -97,8 +97,63 @@ recheck these dependencies against the current authorized catalog.
 
 Only sums and counts can declare additivity. Visibility (`visible` or `hidden`)
 is a model setting and grants no access. The assistant cannot read or submit
-measure definitions. Named selection and scope activation in Explore are pending.
-Existing inline aggregate choices remain independent.
+measure definitions. Existing inline aggregate choices remain independent.
+
+## Reading a saved measure
+
+Use the existing Schemoo session and an owned model ID. Under
+`/api/v1/schemoo/models/{id}`, `GET /measures` returns `modelId`, `modelRevision`,
+`measures` and `scopes`. Add `?expected_revision=7` to require revision 7. Each
+visible measure lists its fact alias and key count, grouping dimensions, units,
+format and forced `requiredScopeIds`. Calculations include their operation,
+operand IDs and shared dimensions. An empty list means there are no visible
+definitions. A source that needs repair returns an error.
+
+For the example above, send this JSON to `POST /executions` with the revision
+returned by discovery. The same request works for a calculation ID.
+
+```json
+{"measure":{"id":"sold","modelRevision":7}}
+```
+
+The `201` response identifies the reserved read and the filters that applied.
+
+```json
+{
+  "modelId":"model_0123456789abcdef0123456789abcdef",
+  "measure":{"id":"sold","modelRevision":7},
+  "effectiveScopes":[{"id":"completed","alternativeId":"only","requiredByMeasure":true}],
+  "outputIndex":0,"rowLimit":100,"completeness":"single_aggregate",
+  "executionUrl":"/api/v1/common/query-executions/cex_0123456789abcdef0123456789abcdef"
+}
+```
+
+Optionally supply `dimensions` in output order, such as
+`[{"table":"order","column":"region"}]`, and a `limit` of 1–100 rows. The
+measure follows the grouping columns. Scope requirement, reach and matching
+follow Explore. Forced scopes apply even when optional on the model. Each
+`selections` entry activates a scope, for example
+`{"period":{"alternativeId":"since","values":{"start":"2026-01-01"}}}`.
+Omit `alternativeId` for the first alternative and omit values to use saved defaults.
+Discovery describes input types, multiplicity and which values are required.
+
+Poll `GET {executionUrl}` until it succeeds, fails or stops. On success, read
+`GET {executionUrl}/results/{results[0].id}` and follow each `nextCursor` once
+with `?cursor=...`. A missing page or any `truncated: true` prevents a claim of
+completeness. After the last page, `unknown_at_limit` means grouped results
+reaching `rowLimit` may omit groups even when the provider reported no truncation.
+Use `DELETE {executionUrl}` to stop and DELETE the result URL to release it.
+For Stop before the receipt arrives, reserve the POST method and full execution
+path at `/api/v1/common/query-controls`, send the returned ID in `Query-Control`
+and DELETE that control to stop. A changed model revision invalidates the
+selection and retained read. Rediscover and review the new revision before retrying.
+
+`GET /measures/manifest?expected_revision=7` returns the same public definitions
+without the live model ID. Version 1 requires rebinding and revalidation. Bind
+the aliases and inputs to the destination, restore private filter rules and
+defaults, and validate the source, permissions and grain before use. The
+manifest cannot execute a query or grant access. These consumer operations are
+excluded from assistant actions because named measures remain owner-only.
 
 ## Editing the model
 
