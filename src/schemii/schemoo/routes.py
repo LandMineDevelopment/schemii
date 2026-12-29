@@ -124,8 +124,7 @@ def create_model_from_source(services, owner, body: CreateRequest):
             or (body.source_token is not None and body.source_token != source_token(binding, body.namespace, catalog.document))
             or ("catalog_fingerprint" in body.model_fields_set and body.catalog_fingerprint != catalog.document["fingerprint"])):
         raise ApiProblem(409, "model_source_changed", "The source schema changed. Inspect it again before creating the model.")
-    if any(edge.kind == "logical" for edge in body.definition.edges):
-        validate_draft_connections(catalog, body.definition)
+    validate_draft_connections(catalog, body.definition)
     record = ModelCreate(name=body.name, connection_id=body.connection_id, namespace=body.namespace,
                          database=catalog.document["database"], catalog_fingerprint=body.catalog_fingerprint or catalog.document["fingerprint"],
                          definition=with_source_contract(catalog, body.definition),

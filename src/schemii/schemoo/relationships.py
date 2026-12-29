@@ -15,7 +15,7 @@ def column_pairs(relation: dict) -> tuple[tuple[str, str], ...]:
     return tuple((pair["sourceColumn"], pair["targetColumn"]) for pair in pairs)
 
 
-def lookup_parent(relationships: list[dict], table: str, column: str) -> tuple[str, str] | None:
+def lookup_parent(relationships: list[dict], table: str, column: str) -> dict | None:
     """A single value may follow only one whole, unambiguous reference."""
     target = None
     for relation in relationships:
@@ -25,7 +25,7 @@ def lookup_parent(relationships: list[dict], table: str, column: str) -> tuple[s
         if any(child == column for child, _ in pairs):
             if target is not None or len(pairs) != 1:
                 return None
-            target = relation["targetTable"], pairs[0][1]
+            target = relation
     return target
 
 

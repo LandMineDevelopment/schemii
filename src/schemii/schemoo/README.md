@@ -37,8 +37,8 @@ API routes under `/api/v1/schemoo`:
 - `POST /models/{id}/duplicate`: independent saved copy with a new name and checks
   against the source definition, layout, and Explore revisions.
 - `PATCH /models/{id}`: atomic, revision-checked node/edge/scope upserts and removals
-  by stable ID, plus name/root and field exposure changes. Omitted records and the
-  server-owned source baseline stay unchanged; bindings are validated before save.
+  by stable ID, plus name/root and field exposure changes. Each definition write
+  validates the bindings and updates the source dependencies on the server.
 - `PUT /models/{id}/layout` and `/explore`: separately revisioned presentation/input state.
 - `POST /models/{id}/validate`: diagnose unsaved author rules without execution.
 - `POST /models/{id}/plan`: compile saved rules plus Explore selections.
@@ -113,12 +113,13 @@ The grid, viewport, DOM/HTTP utilities, icons and selectors live under `common`.
 Rows are never put in browser storage or the metadata database.
 
 Saved definitions include a bounded, schema-only `sourceContract` containing
-column shapes, primary keys, and foreign-key signatures. It contains no source
-values or query rows. Refreshing incorporates new tables and columns into the
-author draft and creates new foreign-key paths disabled. Removed references stay
-repairable. Primary-key, foreign-key, type, and nullability changes are labeled
-for explicit review; accepting a changed foreign key disables its affected model
-connections before adopting the new signature.
+the columns needed by model objects, keys, calculations, filter scopes and
+parameter lookups. Aliases share physical evidence. Foreign keys retain their
+ordered column pairs. An inferred parameter lookup stays bound to its original
+source and label until the input is rebound, even if a new foreign key appears.
+Older catalog baselines are readable and migrate on the next definition save.
+Removed references stay repairable. Key, type and nullability changes require
+review. Accepting a changed foreign key disables the affected connections.
 
 This is an interaction prototype, not a published semantic engine:
 
@@ -147,7 +148,7 @@ This is an interaction prototype, not a published semantic engine:
 - Up to 100 unordered preview rows. No full export or materialization.
 - Source changes preserve saved models and surface missing references for repair.
   Incomplete models may be saved but cannot execute invalid queries. Renames are
-  not guessed. Unrelated changes warn without unnecessarily blocking valid queries.
+  not guessed. Changes outside the saved dependencies leave a scoped model intact.
 
 For a catalog change, open an owned model in a [manual QA lane](../../../testing/README.md),
 refresh its source and preview a known result. Use only `./start.sh` to refresh the app.
