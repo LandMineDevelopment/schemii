@@ -31,7 +31,7 @@ INLINE = dict(
 POINT = dict(dimensions=[], measureIndex=0)
 
 
-class DashboardMeasuresTest(fixtures.ModelFixture):
+class DashboardFixture(fixtures.ModelFixture):
     def publish(self, engine="postgresql"):
         if engine != "postgresql":
             self.connect(engine)
@@ -72,6 +72,8 @@ class DashboardMeasuresTest(fixtures.ModelFixture):
     def plan(self, saved, **options):
         return tile_plan(self.services, "author", saved, "units", **options)[1]
 
+
+class DashboardMeasuresTest(DashboardFixture):
     def test_author_pin_limits_legacy_replacement_and_assistant_boundary(self):
         self.publish()
         saved = self.dashboard(KPI)
@@ -190,6 +192,7 @@ class DashboardMeasuresTest(fixtures.ModelFixture):
         self.session.inspect_catalog.assert_not_called()
         self.assertFalse(saved.selections)
         for bad in (
+            dict(point, componentIndex=0),
             dict(point, measureIndex=1),
             dict(point, dimensions=[dict(TAG, value=1)]),
         ):

@@ -31,7 +31,7 @@ def _require_saved_inputs(rules: dict, selected: ResolvedMeasure) -> None:
 
 def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> ResolvedMeasure:
     """Lower into ordinary fields and selections on the request-local copy."""
-    pin = query.pop("measure")
+    pin = query["measure"]
     if revision is None or catalog.assistant or not catalog.readable:
         raise ApiProblem(
             422,
@@ -78,13 +78,21 @@ def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> 
             "invalid_measure_scope",
             "This filter selection is no longer available.",
         )
+    lower_measure(query, selected)
+    return replace(selected, definition={**selected.definition, "modelRevision": revision})
+
+
+def lower_measure(query: dict, selected: ResolvedMeasure) -> None:
+    """Apply the approved fact and forced scopes to a request-local query."""
+    query.pop("measure")
+    fact = selected.fact
+    source = fact["input"]
     for scope_id in fact["requiredScopeIds"]:
         query["selections"].setdefault(scope_id, {})["active"] = True
     query["root"] = source["table"]
     # Every component shares this occurrence, so one output anchors participation
     # and the fanout proof even when the final projection is a calculation.
-    fields.append({**source, "aggregate": fact["aggregate"]})
-    return replace(selected, definition={**selected.definition, "modelRevision": revision})
+    query["fields"].append({**source, "aggregate": fact["aggregate"]})
 
 
 def measure_metadata(

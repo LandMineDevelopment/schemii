@@ -54,7 +54,11 @@ async def run_report(body: ReportQuery, request: Request,
 # Dashboard queries accept saved tile IDs, not client-authored SQL or models.
 class TileRequest(Contract):
     expected_revision: int = Field(ge=1)
-    selection: dict | None = None
+    selection: dict | None = Field(
+        default=None,
+        description="For drill, supply dimensions and measureIndex. Calculations also require "
+                    "componentIndex from the tile plan's drillComponents.",
+    )
     selections: dict[str, ScopeSelection] | None = Field(default=None, max_length=20)
 
 
@@ -83,7 +87,9 @@ def plan_tile(dashboard_id: str, tile_id: str, body: TileRequest, request: Reque
         with report_planning(permissions):
             _, plan = tile_plan(services, principal.user_id, dashboard, tile_id,
                                 selection=body.selection, planning=planning)
-        return _deliver(services.report_access, plan.document if permissions["edit"] else viewer_plan(plan.document))
+        result = plan.document if permissions["edit"] else viewer_plan(
+            plan.document, can_drill=permissions["drill"])
+        return _deliver(services.report_access, result)
 
 
 @router.post("/dashboards/{dashboard_id}/tiles/{tile_id}/executions", response_class=StreamingResponse, responses=NDJSON_STREAM)

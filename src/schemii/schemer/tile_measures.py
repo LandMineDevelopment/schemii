@@ -1,6 +1,10 @@
-"""Report-specific constraints on a single saved Schemoo base measure."""
+"""Report-specific constraints on saved Schemoo measures and their contributors."""
+
+from dataclasses import dataclass
 
 from schemii.common.api.errors import ApiProblem
+from schemii.schemoo.calculation_queries import calculation_operands
+from schemii.schemoo.calculations import NUMERIC_FAMILIES, ResolvedMeasure
 from schemii.schemoo.models import ScopeSelection, SelectedField
 
 _PROMPT_OPERANDS: dict[str, str | int | bool] = {
@@ -15,37 +19,77 @@ _PROMPT_OPERANDS: dict[str, str | int | bool] = {
 }
 
 
-def base_field(planner, pin, *, numeric=False):
-    """Exclude calculations, even when Explore gains additional measure kinds.
-
-    The planner still owns pin resolution, exposure, fact grain and filters.
-    Only the server uses this field for ordering and contributor projection.
-    """
-    for measure in planner.rules.get("measures", ()):
-        if measure["id"] == pin.id and measure["visibility"] == "visible":
-            source = measure["input"]
-            if (
-                numeric
-                and measure["aggregate"] in {"min", "max"}
-                and source["family"] not in {"integer", "numeric", "float"}
-            ):
-                raise ApiProblem(
-                    422, "invalid_dashboard", "Charts require numeric measures."
-                )
-            return SelectedField(
-                table=source["table"],
-                column=source["column"],
-                aggregate=measure["aggregate"],
-            )
-    raise ApiProblem(422, "measure_unavailable", "Choose a visible base measure.")
+def _field(measure: dict) -> SelectedField:
+    source = measure["input"]
+    return SelectedField(
+        table=source["table"], column=source["column"], aggregate=measure["aggregate"]
+    )
 
 
-def measure_fields(planner, tile):
-    if not tile.measure:
+def measure_fields(plan, tile):
+    """Only approved input fields participate in the drill column budget."""
+    named = plan.named_measure
+    if not named:
         return tile.measures
-    return [
-        base_field(planner, tile.measure, numeric=tile.kind in {"bar", "line", "donut"})
-    ]
+    if (
+        tile.kind in {"bar", "line", "donut"}
+        and not named.calculations
+        and named.fact["aggregate"] in {"min", "max"}
+        and named.fact["input"]["family"] not in NUMERIC_FAMILIES
+    ):
+        raise ApiProblem(422, "invalid_dashboard", "Charts require numeric measures.")
+    return [_field(measure) for measure in named.components]
+
+
+@dataclass(frozen=True)
+class DrillComponent:
+    field: SelectedField
+    label: str
+    role: str
+    total: bool
+
+    def describe(self, index: int) -> dict:
+        return {
+            "componentIndex": index,
+            "label": self.label,
+            "role": self.role,
+            "grain": "total" if self.total else "group",
+        }
+
+
+def drill_components(
+    named: ResolvedMeasure | None, *, grouped: bool
+) -> list[DrillComponent]:
+    """Follow the approved dependency graph, preserving each operand's role."""
+    if not named or not named.calculations:
+        return []
+    steps = {step["id"]: step for step in named.calculations}
+    leaves = {measure["id"]: measure for measure in named.components}
+    choices = []
+
+    def visit(key: str, total: bool, path: tuple[str, ...]) -> None:
+        if key in leaves:
+            measure = leaves[key]
+            label = "".join(c if c.isprintable() else " " for c in measure["label"])
+            choices.append(
+                DrillComponent(
+                    _field(measure),
+                    label.strip() or "Measure",
+                    " / ".join(path),
+                    total or not grouped,
+                )
+            )
+            return
+        left, right = calculation_operands(steps[key], total, grouped=grouped)
+        if left == right:
+            # A reused quotient can feed both sides at every level.
+            visit(*left, (*path, "Numerator and denominator"))
+        else:
+            visit(*left, (*path, "Numerator"))
+            visit(*right, (*path, "Denominator"))
+
+    visit(named.definition["id"], False, ())
+    return choices
 
 
 def validation_selections(prompts, dashboard, tile):

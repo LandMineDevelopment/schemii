@@ -11,6 +11,8 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.common.backends.results import Statement
 
+from .calculations import ResolvedMeasure
+
 
 @dataclass(frozen=True)
 class QueryPlan:
@@ -26,6 +28,10 @@ class GeneratedQuery:
     dialect: AnalyticsDialect
     parameters: list[object]
     metadata: dict
+    # Compiler evidence for consumers that transform a plan before rendering.
+    # Never serialize the resolved source fields or dependency graph.
+    scalar: bool = False
+    named_measure: ResolvedMeasure | None = None
 
     def render(self) -> QueryPlan:
         try:
