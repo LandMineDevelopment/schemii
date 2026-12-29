@@ -14,6 +14,7 @@ import psycopg
 from psycopg import sql
 
 import adapter_fixtures as inputs
+from ddl_transfer import WORKSPACES, reopen
 from working_claims import application, claim_settings
 from working_reviews import stage
 
@@ -31,7 +32,6 @@ from schemii.schemii.migrations.repository import MigrationStorageUnavailableErr
 from schemii.schemii.migrations.review import verified_design
 
 raises = TestCase().assertRaises
-WORKSPACES = "/schemii/workspaces"
 EMPTY, EXISTING = "A1.New", "A1.Live"
 # This connection owns setup and independent observations only. The migration
 # itself must go through a saved design, reviewed digest and execution worker.
@@ -360,6 +360,7 @@ def exercise(db, request, connections, actor, profile, timings):
         assert not initial["content"]["tables"]
         desired = desired_from(initial["content"], EMPTY)
         revision = save(path, initial["revision"], desired)
+        reopen(request, path, revision)
         body = dict(expectedDesignRevision=revision)
         script = request("POST", path + "/design/exports", body)["content"]
         db.execute("SET search_path TO public")

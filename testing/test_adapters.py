@@ -460,9 +460,10 @@ if __name__ == "__main__":
     evidence = [__file__, bulk.__file__]
     if sys.argv[1:] == ["--ddl"]:
         import ddl_roundtrip
+        import ddl_transfer
 
         suites[("--ddl",)] = ("ddl-roundtrip", ddl_roundtrip.check)
-        evidence.append(ddl_roundtrip.__file__)
+        evidence.extend((ddl_roundtrip.__file__, ddl_transfer.__file__))
     suite, check = suites.get(tuple(sys.argv[1:]), (None, None))
     report = dict(suite=suite, status="failed", timings_ms={})
     try:
