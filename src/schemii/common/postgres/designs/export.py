@@ -2,150 +2,170 @@
 
 from __future__ import annotations
 
-from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.design import DesignValidationError
 
+from ..ddl.expressions import uses_sequence
+from ..dependencies import Dependencies
 from ..gateway import quote_identifier
-from .validation import design_types_in_dependency_order
+from ..rendering import (
+    create_index,
+    create_table,
+    create_view,
+    relationship_sql,
+    statement,
+    table_maps,
+)
+from ..statements import Statement, checked_script
 
 
-def _statement(value: str) -> str:
-    return value.strip().rstrip(";")
+def _require_standalone_default(path: str, default: str | None) -> None:
+    if default is None:
+        return
+    try:
+        sequence = uses_sequence(default)
+    except ValueError as error:
+        raise DesignValidationError(
+            f"Cannot export standalone SQL for {path}. The default could not be "
+            "parsed to verify its sequence prerequisites.",
+            details={"object": path, "operation": "sql_export"},
+        ) from error
+    if sequence:
+        raise DesignValidationError(
+            f"Cannot export standalone SQL for {path}. The nextval default needs "
+            "an external sequence whose definition and ownership are not in the design. "
+            "Export JSON to keep the original default.",
+            details={"object": path, "operation": "sql_export"},
+        )
 
 
-def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
-    lines: list[str] = []
+def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
+    content = dependencies.content
+    dependencies.prepare_sql()
+    statements: list[Statement] = []
+    types = sorted(content.types, key=lambda item: dependencies.type_order[item.name])
+    ordered_tables = sorted(
+        content.tables, key=lambda item: dependencies.table_order[item.name]
+    )
+    views = sorted(content.views, key=lambda item: dependencies.view_order[item.name])
     if include_drops:
         for trigger in reversed(content.triggers):
-            lines.append(
-                f"DROP TRIGGER IF EXISTS {quote_identifier(trigger.name)} ON {quote_identifier(trigger.relation_name)} CASCADE;"
+            statements.append(
+                Statement(
+                    "trigger",
+                    f"triggers.{trigger.relation_name}.{trigger.name}",
+                    f"DROP TRIGGER IF EXISTS {quote_identifier(trigger.name)} ON {quote_identifier(trigger.relation_name)} CASCADE;",
+                    "drop",
+                )
             )
-        for view in reversed(content.views):
+        for view in reversed(views):
             kind = "MATERIALIZED VIEW" if view.kind == "materialized_view" else "VIEW"
-            lines.append(
-                f"DROP {kind} IF EXISTS {quote_identifier(view.name)} CASCADE;"
+            statements.append(
+                Statement(
+                    view.kind,
+                    f"views.{view.name}",
+                    f"DROP {kind} IF EXISTS {quote_identifier(view.name)} CASCADE;",
+                    "drop",
+                )
             )
         for routine in reversed(content.functions):
             kind = "PROCEDURE" if routine.kind == "procedure" else "FUNCTION"
-            lines.append(
-                f"DROP {kind} IF EXISTS {quote_identifier(routine.name)}({routine.identity_arguments.strip()}) CASCADE;"
-            )
-        for table in reversed(content.tables):
-            lines.append(
-                f"DROP TABLE IF EXISTS {quote_identifier(table.name)} CASCADE;"
-            )
-        for design_type in reversed(design_types_in_dependency_order(content)):
-            kind = "DOMAIN" if design_type.kind == "domain" else "TYPE"
-            lines.append(
-                f"DROP {kind} IF EXISTS {quote_identifier(design_type.name)} CASCADE;"
-            )
-        if (
-            content.types
-            or content.tables
-            or content.views
-            or content.functions
-            or content.triggers
-        ):
-            lines.append("")
-
-    for design_type in design_types_in_dependency_order(content):
-        lines.extend([_statement(design_type.definition) + ";", ""])
-
-    table_by_id = {table.id: table for table in content.tables}
-    column_by_id = {
-        column.id: column for table in content.tables for column in table.columns
-    }
-    for table in content.tables:
-        definitions: list[str] = []
-        for column in table.columns:
-            parts = [quote_identifier(column.name), column.data_type.strip()]
-            if column.generated_expression is not None:
-                parts.append(
-                    f"GENERATED ALWAYS AS ({column.generated_expression.strip()}) STORED"
+            statements.append(
+                Statement(
+                    routine.kind,
+                    f"functions.{routine.name}",
+                    f"DROP {kind} IF EXISTS {quote_identifier(routine.name)}({routine.identity_arguments.strip()}) CASCADE;",
+                    "drop",
                 )
-            elif column.identity is not None:
-                identity = "ALWAYS" if column.identity == "always" else "BY DEFAULT"
-                parts.append(f"GENERATED {identity} AS IDENTITY")
-            elif column.default_expression is not None:
-                parts.append(f"DEFAULT {column.default_expression.strip()}")
-            if not column.nullable:
-                if column.not_null_constraint_name is not None:
-                    parts.append(
-                        f"CONSTRAINT {quote_identifier(column.not_null_constraint_name)}"
-                    )
-                parts.append("NOT NULL")
-            definitions.append("    " + " ".join(parts))
-        for key in table.keys:
-            columns = ", ".join(
-                quote_identifier(column_by_id[column_id].name)
-                for column_id in key.column_ids
             )
-            kind = "PRIMARY KEY" if key.kind == "primary" else "UNIQUE"
-            definitions.append(
-                f"    CONSTRAINT {quote_identifier(key.name)} {kind} ({columns})"
+        for table in reversed(ordered_tables):
+            statements.append(
+                Statement(
+                    "table",
+                    f"tables.{table.name}",
+                    f"DROP TABLE IF EXISTS {quote_identifier(table.name)} CASCADE;",
+                    "drop",
+                )
             )
-        for check in table.checks:
-            definitions.append(
-                f"    CONSTRAINT {quote_identifier(check.name)} CHECK ({check.expression.strip()})"
+        for design_type in reversed(types):
+            kind = "DOMAIN" if design_type.kind == "domain" else "TYPE"
+            statements.append(
+                Statement(
+                    "type",
+                    f"types.{design_type.name}",
+                    f"DROP {kind} IF EXISTS {quote_identifier(design_type.name)} CASCADE;",
+                    "drop",
+                )
             )
-        body = ",\n".join(definitions)
-        lines.extend([f"CREATE TABLE {quote_identifier(table.name)} (", body, ");", ""])
+
+    for design_type in types:
+        _require_standalone_default(design_type.name, design_type.default_expression)
+        statements.append(
+            Statement(
+                "type",
+                f"types.{design_type.name}",
+                dependencies.sql(design_type.id, statement(design_type.definition)),
+            )
+        )
+
+    tables, columns = table_maps(content)
+    for table in ordered_tables:
+        for column in table.columns:
+            _require_standalone_default(
+                f"{table.name}.{column.name}", column.default_expression
+            )
+        statements.append(
+            Statement(
+                "table",
+                f"tables.{table.name}",
+                dependencies.sql(
+                    table.id, create_table(None, table, columns, indent="    ")
+                ),
+            )
+        )
 
     for relationship in content.relationships:
-        source = table_by_id[relationship.source_table_id]
-        target = table_by_id[relationship.target_table_id]
-        source_columns = ", ".join(
-            quote_identifier(column_by_id[column_id].name)
-            for column_id in relationship.source_column_ids
-        )
-        target_columns = ", ".join(
-            quote_identifier(column_by_id[column_id].name)
-            for column_id in relationship.target_column_ids
-        )
-        statement = (
-            f"ALTER TABLE {quote_identifier(source.name)} ADD CONSTRAINT {quote_identifier(relationship.name)} "
-            f"FOREIGN KEY ({source_columns}) REFERENCES {quote_identifier(target.name)} ({target_columns}) "
-            f"ON UPDATE {relationship.on_update} ON DELETE {relationship.on_delete}"
-        )
-        if relationship.deferrable:
-            statement += " DEFERRABLE"
-            if relationship.initially_deferred:
-                statement += " INITIALLY DEFERRED"
-        lines.extend([statement + ";", ""])
-
-    for table in content.tables:
-        for index in table.indexes:
-            entries = [
-                quote_identifier(column_by_id[column_id].name)
-                for column_id in index.column_ids
-            ]
-            if index.expression:
-                entries.append(index.expression.strip())
-            unique = "UNIQUE " if index.unique else ""
-            statement = (
-                f"CREATE {unique}INDEX {quote_identifier(index.name)} ON {quote_identifier(table.name)} "
-                f"USING {quote_identifier(index.method)} ({', '.join(entries)})"
+        statements.append(
+            Statement(
+                "relationship",
+                f"relationships.{relationship.name}",
+                relationship_sql(None, relationship, tables, columns),
             )
-            if index.include_column_ids:
-                included = ", ".join(
-                    quote_identifier(column_by_id[column_id].name)
-                    for column_id in index.include_column_ids
+        )
+
+    for table in ordered_tables:
+        for index in table.indexes:
+            statements.append(
+                Statement(
+                    "index",
+                    f"tables.{table.name}.indexes.{index.name}",
+                    dependencies.sql(
+                        index.id, create_index(None, table, index, columns)
+                    ),
                 )
-                statement += f" INCLUDE ({included})"
-            if index.predicate:
-                statement += f" WHERE {index.predicate.strip()}"
-            lines.extend([statement + ";", ""])
+            )
 
     for routine in content.functions:
-        lines.extend([_statement(routine.definition) + ";", ""])
-    for view in content.views:
-        kind = "MATERIALIZED VIEW" if view.kind == "materialized_view" else "VIEW"
-        statement = _statement(view.definition)
-        if view.kind == "materialized_view":
-            population = "WITH DATA" if view.populate_on_create else "WITH NO DATA"
-            statement = f"{statement}\n{population}"
-        lines.extend(
-            [f"CREATE {kind} {quote_identifier(view.name)} AS", statement + ";", ""]
+        statements.append(
+            Statement(
+                routine.kind,
+                f"functions.{routine.name}",
+                dependencies.sql(routine.id, statement(routine.definition)),
+            )
+        )
+    for view in views:
+        statements.append(
+            Statement(
+                view.kind,
+                f"views.{view.name}",
+                dependencies.sql(view.id, create_view(None, view)),
+            )
         )
     for trigger in content.triggers:
-        lines.extend([_statement(trigger.definition) + ";", ""])
-    return "\n".join(lines).rstrip() + "\n"
+        statements.append(
+            Statement(
+                "trigger",
+                f"triggers.{trigger.relation_name}.{trigger.name}",
+                dependencies.sql(trigger.id, statement(trigger.definition)),
+            )
+        )
+    return checked_script(statements, operation="export")

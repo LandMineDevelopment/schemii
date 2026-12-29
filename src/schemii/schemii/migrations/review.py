@@ -133,11 +133,27 @@ def reviewed_ddl(
     )
 
 
+def _result_mismatch(details: dict[str, Any]) -> MigrationServiceError:
+    return MigrationServiceError(
+        409,
+        "migration_result_mismatch",
+        "PostgreSQL did not produce the complete reviewed schema; the transaction was rolled back",
+        details=details,
+    )
+
+
 def verified_design(
     ddl: DDLPlan, catalog: SchemaModel, dialect: DDLDialect
 ) -> SchemiiDesignContent:
     """Prove the catalog represents the approved result, including physical order."""
-    inspected_candidate, issues, complete = catalog_design(catalog, ddl.desired)
+    try:
+        inspected_candidate, issues, complete = catalog_design(catalog, ddl.desired)
+    except MigrationServiceError as error:
+        if error.code != "unsupported_design_import":
+            raise
+        # Failure to represent the inspected result rejects the precommit
+        # verification just like any other difference from the approved plan.
+        raise _result_mismatch(error.details) from error
     comparison = dialect.compare_ddl(ddl, inspected_candidate)
     candidate = preserve_column_display_order(inspected_candidate, ddl.desired)
     if (
@@ -147,11 +163,8 @@ def verified_design(
         or comparison.blockers
         or comparison.physical_order_mismatches
     ):
-        raise MigrationServiceError(
-            409,
-            "migration_result_mismatch",
-            "PostgreSQL did not produce the complete reviewed schema; the transaction was rolled back",
-            details={
+        raise _result_mismatch(
+            {
                 "remainingStepCount": comparison.remaining_step_count,
                 "issues": [
                     item.model_dump(mode="json", by_alias=True) for item in issues

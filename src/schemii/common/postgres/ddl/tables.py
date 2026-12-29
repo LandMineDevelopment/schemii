@@ -6,20 +6,47 @@ from schemii.common.backends.ddl import MigrationWarning
 from schemii.common.backends.design import DesignTable, SchemiiDesignContent
 
 from ..gateway import quote_identifier
-from .draft import (
-    Draft,
-    PendingStep,
-    by_id,
+from ..rendering import (
     column_definition,
     constraint_sql,
     create_index,
     create_table,
     qualified,
     relationship_sql,
+)
+from .draft import (
+    Draft,
+    PendingStep,
+    by_id,
     same_check,
     same_dependency_set,
     same_index,
 )
+from .expressions import same_default
+
+
+def named_not_null_changes(
+    before: DesignTable | None, after: DesignTable
+) -> list[MigrationWarning]:
+    """The catalog importer cannot attest to constraint names on reinspection."""
+    columns = by_id(before.columns) if before is not None else {}
+    blockers = []
+    for new in after.columns:
+        old = columns.get(new.id)
+        previous = old.not_null_constraint_name if old is not None else None
+        requested = new.not_null_constraint_name
+        if previous != requested:
+            blockers.append(
+                MigrationWarning(
+                    code="named_not_null_change_unsupported",
+                    message=(
+                        f"Cannot migrate {after.name}.{new.name}. PostgreSQL inspection "
+                        f"cannot verify the NOT NULL constraint name {requested or previous!r}."
+                    ),
+                    object_path=f"tables.{after.name}.columns.{new.name}",
+                )
+            )
+    return blockers
 
 
 def tables_requiring_empty_for_required_columns(
@@ -52,27 +79,25 @@ def plan_relationship_changes(plan: Draft) -> None:
     for identifier in sorted(set(live_relationships) | set(desired_relationships)):
         before = live_relationships.get(identifier)
         after = desired_relationships.get(identifier)
-        changed_relationship_column = bool(
-            plan.safe_type_change_ids
-            & set(
-                [
-                    *(before.source_column_ids if before is not None else ()),
-                    *(before.target_column_ids if before is not None else ()),
-                    *(after.source_column_ids if after is not None else ()),
-                    *(after.target_column_ids if after is not None else ()),
-                ]
-            )
+        rebuild = before is not None and (
+            before.source_table_id in plan.rebuilt_ids
+            or before.target_table_id in plan.rebuilt_ids
         )
-        if before == after and not changed_relationship_column:
-            continue
+        if before == after and not rebuild:
+            # A type change at either end needs the same detachment as an edit.
+            if before is None or (
+                plan.safe_type_change_ids.isdisjoint(before.source_column_ids)
+                and plan.safe_type_change_ids.isdisjoint(before.target_column_ids)
+            ):
+                continue
         if before is not None:
             table = plan.live_tables[before.source_table_id]
             plan.pending.append(
                 PendingStep(
-                    10,
+                    5 if rebuild else 10,
                     "relationship",
                     f"relationships.{before.name}",
-                    "drop",
+                    "drop_for_physical_reorder" if rebuild else "drop",
                     f"ALTER TABLE {qualified(plan.namespace, table.name)} DROP CONSTRAINT {quote_identifier(before.name)};",
                     destructive=after is None,
                 )
@@ -83,7 +108,7 @@ def plan_relationship_changes(plan: Draft) -> None:
                     70,
                     "relationship",
                     f"relationships.{after.name}",
-                    "create",
+                    "restore_after_physical_reorder" if rebuild else "create",
                     relationship_sql(
                         plan.namespace, after, plan.desired_tables, plan.desired_columns
                     ),
@@ -130,6 +155,7 @@ def _plan_table_column_changes(
                     path,
                     "add",
                     f"ALTER TABLE {qualified(plan.namespace, active_name)} ADD COLUMN {column_definition(new)};",
+                    owner=new.id,
                     data_movement=bool(
                         new.default_expression is not None
                         or new.identity is not None
@@ -174,14 +200,14 @@ def _plan_table_column_changes(
                 for column in after.columns
                 if column_id in column.generated_source_column_ids
             )
-            dependent_views = sorted(plan.column_views.get(column_id, ()))
-            if dependent_generated or dependent_views:
+            readers = sorted(plan.column_readers.get(column_id, ()))
+            if dependent_generated or readers:
                 dependencies = [
                     *(
                         f"generated column {after.name}.{name}"
                         for name in dependent_generated
                     ),
-                    *(f"view {name}" for name in dependent_views),
+                    *readers,
                 ]
                 plan.blocking.append(
                     MigrationWarning(
@@ -236,6 +262,7 @@ def _plan_table_column_changes(
                             + (f" USING {conversion.expression}" if conversion else "")
                             + ";"
                         ),
+                        owner=new.id,
                         destructive=bool(
                             conversion and conversion.review.strategy == "custom"
                         ),
@@ -270,7 +297,7 @@ def _plan_table_column_changes(
                 )
             )
         if (
-            old.default_expression != new.default_expression
+            not same_default(old, new)
             or (conversion is not None and old.default_expression is not None)
         ) and new.generated_expression is None:
             if new.default_expression is None:
@@ -284,6 +311,7 @@ def _plan_table_column_changes(
                     path,
                     "alter_default",
                     f"ALTER TABLE {qualified(plan.namespace, active_name)} ALTER COLUMN {quote_identifier(current_column_name)} {action};",
+                    owner=new.id if new.default_expression is not None else None,
                 )
             )
         if old.nullable != new.nullable:
@@ -306,6 +334,15 @@ def _plan_table_constraint_changes(
     after: DesignTable,
     active_name: str,
 ) -> None:
+    check_types = {}
+    if before.checks and after.checks:
+        old_names = {column.id: column.name for column in before.columns}
+        check_types = {
+            column.name: column.data_type
+            for column in after.columns
+            if old_names.get(column.id) == column.name
+            and column.id not in plan.type_changes
+        }
     for category, before_items, after_items in (
         ("keys", before.keys, after.keys),
         ("checks", before.checks, after.checks),
@@ -319,11 +356,7 @@ def _plan_table_constraint_changes(
                 category == "checks"
                 and old is not None
                 and new is not None
-                and same_check(
-                    old,
-                    new,
-                    {column.name: column.data_type for column in after.columns},
-                )
+                and same_check(old, new, check_types)
             ):
                 continue
             if old is not None:
@@ -347,6 +380,7 @@ def _plan_table_constraint_changes(
                         constraint_sql(
                             plan.namespace, after, new, plan.desired_columns
                         ),
+                        owner=new.id,
                     )
                 )
 
@@ -382,6 +416,7 @@ def _plan_table_index_changes(
                     f"tables.{after.name}.indexes.{new.name}",
                     "create",
                     create_index(plan.namespace, after, new, plan.desired_columns),
+                    owner=new.id,
                 )
             )
 
@@ -398,6 +433,8 @@ def plan_table_changes(plan: Draft) -> None:
                     f"tables.{after.name}",
                     "create",
                     create_table(plan.namespace, after, plan.desired_columns),
+                    owner=after.id,
+                    order=plan.desired_dependencies.table_order[after.name],
                 )
             )
             for index in after.indexes:
@@ -410,6 +447,7 @@ def plan_table_changes(plan: Draft) -> None:
                         create_index(
                             plan.namespace, after, index, plan.desired_columns
                         ),
+                        owner=index.id,
                     )
                 )
             continue
@@ -421,6 +459,7 @@ def plan_table_changes(plan: Draft) -> None:
                     f"tables.{before.name}",
                     "drop",
                     f"DROP TABLE {qualified(plan.namespace, before.name)};",
+                    order=-plan.live_dependencies.table_order[before.name],
                     destructive=True,
                     data_movement=True,
                 )

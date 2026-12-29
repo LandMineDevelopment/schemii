@@ -3,31 +3,33 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
-from typing import AbstractSet, Sequence
+from typing import AbstractSet, Iterable, Iterator, Sequence, TypeVar
 
 from schemii.common.backends.ddl import MigrationWarning
 from schemii.common.backends.design import (
     DesignCheckConstraint,
     DesignKeyConstraint,
+    DesignRelationship,
+    DesignTrigger,
     SchemiiDesignContent,
 )
 
 from ..gateway import quote_identifier
+from ..rendering import (
+    column_definition,
+    constraint_sql,
+    create_index,
+    qualified,
+)
 from .conversions import quote_literal
 from .draft import (
     Draft,
     PendingStep,
     by_id,
-    column_definition,
-    constraint_sql,
-    create_index,
-    dependent_views_by_table,
-    qualified,
-    relationship_sql,
-    statement,
+    dependent_queries_by_table,
 )
+from .expressions import uses_sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +43,23 @@ class ColumnOrderDifference:
     blocking_reasons: tuple[str, ...] = ()
 
 
+_Object = TypeVar("_Object", DesignRelationship, DesignTrigger)
+
+
+def _changed_objects(
+    before: Iterable[_Object], after: Iterable[_Object]
+) -> Iterator[_Object]:
+    """Index both endpoints of edits, including moves, additions and removals."""
+    old = by_id(before)
+    new = by_id(after)
+    for identifier in old.keys() | new.keys():
+        if old.get(identifier) != new.get(identifier):
+            if identifier in old:
+                yield old[identifier]
+            if identifier in new:
+                yield new[identifier]
+
+
 def column_order_differences(
     namespace: str,
     live: SchemiiDesignContent,
@@ -50,12 +69,10 @@ def column_order_differences(
 
     live_tables = by_id(live.tables)
     desired_tables = by_id(desired.tables)
-    live_relationships = by_id(live.relationships)
-    desired_relationships = by_id(desired.relationships)
-    live_triggers = by_id(live.triggers)
-    desired_triggers = by_id(desired.triggers)
+    changed_fk_tables: set[str] = set()
+    changed_trigger_relations: set[str] = set()
     differences: list[ColumnOrderDifference] = []
-    views_by_table = None
+    queries_by_table = None
     for table_id in sorted(set(live_tables) & set(desired_tables)):
         before = live_tables[table_id]
         after = desired_tables[table_id]
@@ -63,6 +80,12 @@ def column_order_differences(
         desired_ids = tuple(column.id for column in after.columns)
         if current_ids == desired_ids:
             continue
+        if queries_by_table is None:
+            queries_by_table = dependent_queries_by_table(namespace, live, desired)
+            for fk in _changed_objects(live.relationships, desired.relationships):
+                changed_fk_tables.update((fk.source_table_id, fk.target_table_id))
+            for trigger in _changed_objects(live.triggers, desired.triggers):
+                changed_trigger_relations.add(trigger.relation_name)
         reasons: list[str] = []
         before_columns = by_id(before.columns)
         after_columns = by_id(after.columns)
@@ -86,53 +109,40 @@ def column_order_differences(
             reasons.append(
                 "Apply this table's constraint and index edits before rebuilding its physical order."
             )
-        for relationship_id in sorted(
-            set(live_relationships) | set(desired_relationships)
-        ):
-            old_relationship = live_relationships.get(relationship_id)
-            new_relationship = desired_relationships.get(relationship_id)
-            involved = any(
-                relationship is not None
-                and table_id
-                in {relationship.source_table_id, relationship.target_table_id}
-                for relationship in (old_relationship, new_relationship)
-            )
-            if involved and old_relationship != new_relationship:
-                reasons.append(
-                    "Apply foreign-key edits involving this table before rebuilding its physical order."
-                )
-                break
-        for trigger_id in sorted(set(live_triggers) | set(desired_triggers)):
-            old_trigger = live_triggers.get(trigger_id)
-            new_trigger = desired_triggers.get(trigger_id)
-            involved = any(
-                trigger is not None
-                and trigger.relation_name in {before.name, after.name}
-                for trigger in (old_trigger, new_trigger)
-            )
-            if involved and old_trigger != new_trigger:
-                reasons.append(
-                    "Apply trigger edits on this table before rebuilding its physical order."
-                )
-                break
-        if views_by_table is None:
-            views_by_table = dependent_views_by_table(namespace, live, desired)
-        dependent_views = sorted(views_by_table.get(before.name, ()))
-        if dependent_views:
+        if table_id in changed_fk_tables:
             reasons.append(
-                "Rebuild or remove dependent views first: " + ", ".join(dependent_views)
+                "Apply foreign-key edits involving this table before rebuilding its physical order."
             )
+        if (
+            before.name in changed_trigger_relations
+            or after.name in changed_trigger_relations
+        ):
+            reasons.append(
+                "Apply trigger edits on this table before rebuilding its physical order."
+            )
+        for kind in ("views", "routines"):
+            dependents = sorted(queries_by_table.get((before.name, kind), ()))
+            if dependents:
+                reasons.append(
+                    f"Rebuild or remove dependent {kind} first: "
+                    + ", ".join(dependents)
+                )
         if any(column.generated_expression is not None for column in after.columns):
             reasons.append(
                 "Physical reordering of generated columns is not yet lossless."
             )
-        if any(
-            column.default_expression is not None
-            and re.search(r"\bnextval\s*\(", column.default_expression, re.IGNORECASE)
-            for column in after.columns
-        ):
+        try:
+            if any(
+                column.default_expression is not None
+                and uses_sequence(column.default_expression)
+                for column in after.columns
+            ):
+                reasons.append(
+                    "Serial-sequence defaults must be converted to identity columns before physical reordering."
+                )
+        except ValueError:
             reasons.append(
-                "Serial-sequence defaults must be converted to identity columns before physical reordering."
+                "Cannot verify sequence dependencies before physical reordering."
             )
         differences.append(
             ColumnOrderDifference(
@@ -178,7 +188,6 @@ def _append_column_order_rebuild(
     """Rebuild one unchanged table's columns in place inside the migration transaction."""
 
     pending, namespace = plan.pending, plan.namespace
-    live, desired = plan.live, plan.desired
     live_tables, desired_tables = plan.live_tables, plan.desired_tables
     desired_columns = plan.desired_columns
     before = live_tables[table_id]
@@ -214,34 +223,6 @@ def _append_column_order_rebuild(
             )
         )
 
-    for relationship in live.relationships:
-        if table_id not in {relationship.source_table_id, relationship.target_table_id}:
-            continue
-        source = live_tables[relationship.source_table_id]
-        pending.append(
-            PendingStep(
-                5,
-                "relationship",
-                f"relationships.{relationship.name}",
-                "drop_for_physical_reorder",
-                (
-                    f"ALTER TABLE {qualified(namespace, source.name)} DROP CONSTRAINT "
-                    f"{quote_identifier(relationship.name)};"
-                ),
-            )
-        )
-    for trigger in live.triggers:
-        if trigger.relation_name != before.name:
-            continue
-        pending.append(
-            PendingStep(
-                6,
-                "trigger",
-                f"triggers.{before.name}.{trigger.name}",
-                "drop_for_physical_reorder",
-                f"DROP TRIGGER {quote_identifier(trigger.name)} ON {qualified_table};",
-            )
-        )
     for index in before.indexes:
         pending.append(
             PendingStep(
@@ -299,6 +280,7 @@ def _append_column_order_rebuild(
                 f"tables.{after.name}.columns.{column.name}",
                 "restore_in_physical_order",
                 f"ALTER TABLE {qualified_table} ADD COLUMN {column_definition(column)};",
+                owner=column.id,
                 data_movement=contains_data,
                 order=ordinal,
             )
@@ -355,6 +337,7 @@ def _append_column_order_rebuild(
                 f"tables.{after.name}.constraints.{item.name}",
                 "restore_after_physical_reorder",
                 constraint_sql(namespace, after, item, desired_columns),
+                owner=item.id,
             )
         )
     for index in after.indexes:
@@ -365,32 +348,7 @@ def _append_column_order_rebuild(
                 f"tables.{after.name}.indexes.{index.name}",
                 "restore_after_physical_reorder",
                 create_index(namespace, after, index, desired_columns),
-            )
-        )
-    for relationship in desired.relationships:
-        if table_id not in {relationship.source_table_id, relationship.target_table_id}:
-            continue
-        pending.append(
-            PendingStep(
-                70,
-                "relationship",
-                f"relationships.{relationship.name}",
-                "restore_after_physical_reorder",
-                relationship_sql(
-                    namespace, relationship, desired_tables, desired_columns
-                ),
-            )
-        )
-    for trigger in desired.triggers:
-        if trigger.relation_name != after.name:
-            continue
-        pending.append(
-            PendingStep(
-                80,
-                "trigger",
-                f"triggers.{after.name}.{trigger.name}",
-                "restore_after_physical_reorder",
-                statement(trigger.definition),
+                owner=index.id,
             )
         )
 
@@ -428,6 +386,7 @@ def plan_physical_column_rebuilds(
                 )
             )
             continue
+        plan.rebuilt_ids.add(table_id)
         _append_column_order_rebuild(
             plan,
             table_id,
