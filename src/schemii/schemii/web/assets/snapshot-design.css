@@ -55,7 +55,7 @@
 }
 #snapshot-design-summary { flex: 1 1 150px; }
 #snapshot-design-status { padding: 10px 16px; background: var(--panel-2); overflow-wrap: anywhere; }
-#snapshot-design-status[data-warning="true"] { color: var(--warning); }
+#snapshot-design-status[data-warning="true"], #snapshot-design-help strong { color: var(--warning); }
 #snapshot-design-definition {
   display: flex;
   flex: 1 0 auto;
@@ -103,6 +103,7 @@
 #snapshot-design-changes {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   padding: 8px 16px;
   max-height: 25dvh;
@@ -110,6 +111,14 @@
   border-bottom: 1px solid var(--line);
 }
 #snapshot-design-changes button { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+#snapshot-design-changes details { color: var(--muted); font-size: var(--ui-type-helper); line-height: 1.5; }
+#snapshot-design-changes details[open] { flex-basis: 100%; }
+#snapshot-design-changes summary { color: var(--accent); cursor: pointer; padding: 7px 6px; }
+#snapshot-design-changes details[open] summary { margin-bottom: 5px; }
+@media (max-width: 680px) {
+  #snapshot-design-changes { padding: 4px 8px; }
+  #snapshot-design-changes :is(.ui-button, summary) { min-height: 44px; }
+}
 
 /* Reviewed changes sit over the current diagram. Keep the whole dialog
    scrollable when a touch keyboard reduces the viewport. */

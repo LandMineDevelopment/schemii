@@ -2,6 +2,7 @@ import { element, replace } from "#common/dom.js";
 import { createIconElement } from "#common/ui.js";
 import { workingReviewApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
+import { backup, focusDefinition, rebuildDetails, rebuildRequirement, reviewedTable } from "./snapshot-review.js";
 import { importEditor, importPreview } from "./working-import.js";
 
 const rebuild = "migration_apply";
@@ -9,7 +10,6 @@ const insert = "bulk_import";
 const uuid = id => typeof id === "string" && /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/.test(id);
 const reviewPrefix = "schemii.review.";
 const prefix = (actor, workspace) => `${reviewPrefix}${JSON.stringify([actor, workspace])}.`;
-const backup = "Ask an administrator for a fresh immutable backup of this exact working copy. Refresh and review again.";
 const rebuiltNotice = "The working table was rebuilt. This saved diagram still shows the previous schema.";
 const unknown = "Outcome unknown. Do not submit again. Check the outcome using this ID. If it stays uncertain, ask an administrator to preserve the original workspace and record recovery separately on a new copy.";
 const outcomes = new Map([
@@ -108,12 +108,12 @@ function button(text, onClick, style = "") {
 }
 
 function allowed(state, operation) {
-  const { live, view, design, designOpen, review, comparison } = state;
+  const { live, view, design, designOpen, comparison } = state;
   if (!state.actorId || state.conflict || live?.mode !== "read_write" || !view?.canDesign
       || (comparison !== null && comparison !== "current")) return false;
   if (operation === insert) return !designOpen && live.canImport;
-  return designOpen && live.canPlan && design?.saved && !design.drafts.size
-    && comparison === "current" && review?.length > 0;
+  return designOpen && live.canReview && live.canPlan && design?.saved && !design.drafts.size
+    && comparison === "current" && Boolean(reviewedTable(state));
 }
 
 function sameNames(names, expected) {
@@ -127,29 +127,13 @@ export function validWorkingPreview(plan, state, operation, batch) {
       || plan.destructive !== (operation === rebuild)) return false;
   if (operation === insert) return plan.table === batch.table && plan.rows === batch.rows.length
     && sameNames(plan.columns, batch.columns) && sameNames(plan.additions, []) && plan.requiredBytes === null;
-  const desired = state.design.document.objects[state.review[0]];
+  const desired = reviewedTable(state);
   const prior = state.view.catalog.objects.find(item => item.kind === "table" && item.name === plan.table);
-  return state.review.length === 1 && desired?.kind === "table" && desired.name === plan.table
+  return desired !== null && desired.name === plan.table
     && Number.isSafeInteger(plan.rows) && plan.rows >= 0 && Number.isSafeInteger(plan.requiredBytes) && plan.requiredBytes > 0
     && prior?.columns?.length > 0 && Array.isArray(plan.additions)
     && sameNames(plan.columns, prior.columns.map(c => c.name))
     && sameNames([...plan.columns, ...plan.additions], desired.columns.map(c => c.name));
-}
-
-function rebuildDetails(state, plan) {
-  const proposed = state.design.document.objects[state.review[0]];
-  const before = state.view.catalog.objects.find(item => item.kind === "table" && item.name === plan.table);
-  const names = columns => columns.map(name => JSON.stringify(name)).join(", ");
-  const tightened = before.columns.filter((column, i) => !column.not_null && proposed.columns[i].not_null);
-  return [
-    element("p", { text: `${plan.rows} existing ${plan.rows === 1 ? "row" : "rows"} · ${plan.requiredBytes.toLocaleString()} bytes required · Backup verified` }),
-    element("p", { text: `Copy by name · ${names(plan.columns)}` }),
-    plan.additions.length && element("p", { text: `Add with NULL · ${names(plan.additions)}` }),
-    tightened.length && element("p", { text: `Require a value · ${names(tightened.map(c => c.name))}` }),
-    element("details", {}, [element("summary", { text: "Current and proposed definitions" }),
-      element("h3", { text: "Current" }), element("pre", { text: before.sql }),
-      element("h3", { text: "Proposed" }), element("pre", { text: proposed.sql })]),
-  ].filter(Boolean);
 }
 
 // These structured refusals on the first apply precede writer reservation.
@@ -344,7 +328,7 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave, workin
         const response = await request(current.signal);
         if (current.isCurrent()) accept(response);
       } catch (error) {
-        if (current.isCurrent()) fail(error);
+        if (current.isCurrent()) await fail(error);
       } finally {
         current.finish();
       }
@@ -372,12 +356,31 @@ export function bindWorkingChanges(session, { openDialog, confirm, leave, workin
       }, refused);
     }
 
-    function refused(error) {
+    async function refused(error) {
       const denied = [401, 403, 404, 410].includes(error.status);
+      if (schema && denied) {
+        // Verification closes the preview and clears its comparison. Never
+        // point back into a diagram whose access or revision has changed.
+        await session.verify();
+        const state = session.state;
+        if (document.hidden || !get("dialog").open || state.busy) return;
+        if (!state.view || state.blocked) return get("reload").focus();
+        if (state.view.workspace !== workspace || state.conflict || state.comparison !== null
+            || !state.designOpen || state.design !== original.design) return;
+        const reason = state.actorId === actorId && state.live?.canPlan && rebuildRequirement(error);
+        session.invalidateRead(null, reason ? `Export only. ${reason} The working copy is unchanged.`
+          : "Review stopped. Check your access and the working copy before reviewing again.");
+        if (reason) focusDefinition(session, original.review[0]);
+        else get("design-status").focus();
+        return;
+      }
       if (denied) editor = null;
       cancel.textContent = "Close";
-      show("Review stopped", [denied ? "Access changed or this operation is unavailable for this schema. Reopen the diagram to check access."
-        : reviewFailure(error), " No changes were applied."], editor && button("Edit rows", edit));
+      const needsBackup = schema && error.status === 409 && error.code === "working_backup_required";
+      const message = denied ? "Access changed or this operation is unavailable for this schema. Reopen the diagram to check access."
+        : reviewFailure(error);
+      show(needsBackup ? "Matching backup required" : "Review stopped",
+        [message, " No changes were applied."], editor && button("Edit rows", edit));
     }
 
     function approve(result, batch) {
