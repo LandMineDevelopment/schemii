@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
 from typing import AbstractSet, Sequence
 
@@ -28,6 +27,7 @@ from .draft import (
     relationship_sql,
     statement,
 )
+from .expressions import uses_sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,13 +126,18 @@ def column_order_differences(
             reasons.append(
                 "Physical reordering of generated columns is not yet lossless."
             )
-        if any(
-            column.default_expression is not None
-            and re.search(r"\bnextval\s*\(", column.default_expression, re.IGNORECASE)
-            for column in after.columns
-        ):
+        try:
+            if any(
+                column.default_expression is not None
+                and uses_sequence(column.default_expression)
+                for column in after.columns
+            ):
+                reasons.append(
+                    "Serial-sequence defaults must be converted to identity columns before physical reordering."
+                )
+        except ValueError:
             reasons.append(
-                "Serial-sequence defaults must be converted to identity columns before physical reordering."
+                "Cannot verify sequence dependencies before physical reordering."
             )
         differences.append(
             ColumnOrderDifference(

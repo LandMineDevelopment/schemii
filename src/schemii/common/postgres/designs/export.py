@@ -2,14 +2,36 @@
 
 from __future__ import annotations
 
-from schemii.common.backends.design import SchemiiDesignContent
+from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
 
+from ..ddl.draft import column_definition
+from ..ddl.expressions import uses_sequence
 from ..gateway import quote_identifier
 from .validation import design_types_in_dependency_order
 
 
 def _statement(value: str) -> str:
     return value.strip().rstrip(";")
+
+
+def _require_standalone_default(path: str, default: str | None) -> None:
+    if default is None:
+        return
+    try:
+        sequence = uses_sequence(default)
+    except ValueError as error:
+        raise DesignValidationError(
+            f"Cannot export standalone SQL for {path}. The default could not be "
+            "parsed to verify its sequence prerequisites.",
+            details={"object": path, "operation": "sql_export"},
+        ) from error
+    if sequence:
+        raise DesignValidationError(
+            f"Cannot export standalone SQL for {path}. The nextval default needs "
+            "an external sequence whose definition and ownership are not in the design. "
+            "Export JSON to keep the original default.",
+            details={"object": path, "operation": "sql_export"},
+        )
 
 
 def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
@@ -48,6 +70,7 @@ def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
             lines.append("")
 
     for design_type in design_types_in_dependency_order(content):
+        _require_standalone_default(design_type.name, design_type.default_expression)
         lines.extend([_statement(design_type.definition) + ";", ""])
 
     table_by_id = {table.id: table for table in content.tables}
@@ -57,23 +80,10 @@ def creation_sql(content: SchemiiDesignContent, include_drops: bool) -> str:
     for table in content.tables:
         definitions: list[str] = []
         for column in table.columns:
-            parts = [quote_identifier(column.name), column.data_type.strip()]
-            if column.generated_expression is not None:
-                parts.append(
-                    f"GENERATED ALWAYS AS ({column.generated_expression.strip()}) STORED"
-                )
-            elif column.identity is not None:
-                identity = "ALWAYS" if column.identity == "always" else "BY DEFAULT"
-                parts.append(f"GENERATED {identity} AS IDENTITY")
-            elif column.default_expression is not None:
-                parts.append(f"DEFAULT {column.default_expression.strip()}")
-            if not column.nullable:
-                if column.not_null_constraint_name is not None:
-                    parts.append(
-                        f"CONSTRAINT {quote_identifier(column.not_null_constraint_name)}"
-                    )
-                parts.append("NOT NULL")
-            definitions.append("    " + " ".join(parts))
+            _require_standalone_default(
+                f"{table.name}.{column.name}", column.default_expression
+            )
+            definitions.append("    " + column_definition(column))
         for key in table.keys:
             columns = ", ".join(
                 quote_identifier(column_by_id[column_id].name)

@@ -8,8 +8,10 @@ rows instead of the reviewed schema contract.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
+
+from pglast import ast, parse_sql
+from pglast.parser import ParseError
 
 from schemii.common.backends.ddl import TypeChangeDecision
 
@@ -21,95 +23,111 @@ class _ParsedType:
     modifiers: tuple[int, ...] = ()
 
 
-_INTEGER_RANKS = {
-    "smallint": 0,
-    "int2": 0,
-    "integer": 1,
-    "int": 1,
-    "int4": 1,
-    "bigint": 2,
-    "int8": 2,
-}
-_FLOAT_RANKS = {"real": 0, "float4": 0, "double precision": 1, "float8": 1}
+_INTEGER_RANKS = {"int2": 0, "int4": 1, "int8": 2}
+_FLOAT_RANKS = {"float4": 0, "float8": 1}
 
 
-def _normalized(value: str) -> str:
-    return " ".join(value.strip().lower().split())
+def _declaration(source: str) -> ast.TypeName | None:
+    """Use column grammar, including typmods, dimensions and folded identifiers."""
+    try:
+        statements = parse_sql(f"CREATE TABLE t (c {source})")
+    except (ParseError, RecursionError):
+        return None
+    if len(statements) != 1 or len(statements[0].stmt.tableElts or ()) != 1:
+        return None
+    column = statements[0].stmt.tableElts[0]
+    if (
+        column.constraints
+        or column.collClause
+        or column.compression
+        or column.storage_name
+    ):
+        return None
+    return column.typeName
 
 
-def _parse(value: str) -> _ParsedType | None:
-    normalized = _normalized(value)
-    if normalized in _INTEGER_RANKS:
-        return _ParsedType("integer", str(_INTEGER_RANKS[normalized]))
-    if normalized in _FLOAT_RANKS:
-        return _ParsedType("float", str(_FLOAT_RANKS[normalized]))
-    if normalized in {"boolean", "bool"}:
-        return _ParsedType("boolean", "boolean")
+def scalar_name(kind: ast.TypeName) -> str | None:
+    names = tuple(part.sval for part in kind.names or ())
+    if (
+        not names
+        or names[:-1] not in ((), ("pg_catalog",))
+        or kind.arrayBounds
+        or kind.setof
+    ):
+        return None
+    return names[-1]
 
-    match = re.fullmatch(
-        r"(?:character\s+varying|varchar)\s*(?:\(\s*(\d+)\s*\))?",
-        normalized,
-    )
-    if match:
-        length = match.group(1)
-        return _ParsedType(
-            "string", "varchar", (() if length is None else (int(length),))
-        )
-    if normalized == "text":
-        return _ParsedType("string", "text")
 
-    match = re.fullmatch(
-        r"(?:numeric|decimal)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?",
-        normalized,
-    )
-    if match:
-        precision = match.group(1)
-        if precision is None:
-            return _ParsedType("numeric", "numeric")
-        return _ParsedType(
-            "numeric",
-            "numeric",
-            (int(precision), int(match.group(2) or 0)),
-        )
+def _builtin(kind: ast.TypeName | None, source: str) -> _ParsedType | None:
+    # A quoted, unqualified custom type can have the spelling of a catalog
+    # alias. Don't use that spelling to authorize a widening conversion.
+    if kind is None or (len(kind.names) == 1 and '"' in source):
+        return None
+    name = scalar_name(kind)
+    if not name:
+        return None
+    modifiers: list[int] = []
+    for arg in kind.typmods or ():
+        if (
+            not isinstance(arg, ast.A_Const)
+            or not isinstance(arg.val, ast.Integer)
+            or arg.val.ival is None
+        ):
+            return None
+        modifiers.append(arg.val.ival)
+    if not modifiers:
+        if name in _INTEGER_RANKS:
+            return _ParsedType("integer", str(_INTEGER_RANKS[name]))
+        if name in _FLOAT_RANKS:
+            return _ParsedType("float", str(_FLOAT_RANKS[name]))
+        if name == "bool":
+            return _ParsedType("boolean", name)
+        if name == "text":
+            return _ParsedType("string", name)
+    if (
+        name == "varchar"
+        and len(modifiers) <= 1
+        and (not modifiers or modifiers[0] > 0)
+    ):
+        return _ParsedType("string", name, tuple(modifiers))
+    if (
+        name == "numeric"
+        and len(modifiers) <= 2
+        and (not modifiers or modifiers[0] > 0)
+    ):
+        if len(modifiers) == 1:
+            modifiers.append(0)
+        return _ParsedType("numeric", name, tuple(modifiers))
+    if (
+        name in {"timestamp", "timestamptz", "time", "timetz"}
+        and len(modifiers) <= 1
+        and (not modifiers or 0 <= modifiers[0] <= 6)
+    ):
+        return _ParsedType(name.removesuffix("tz"), name, tuple(modifiers) or (6,))
+    return None
 
-    timestamp = re.fullmatch(
-        r"timestamp\s*(?:\(\s*(\d+)\s*\))?\s*(with(?:out)?\s+time\s+zone)?",
-        normalized,
-    )
-    if timestamp:
-        zone = timestamp.group(2) or "without time zone"
-        variant = "with time zone" if zone == "with time zone" else "without time zone"
-        return _ParsedType("timestamp", variant, (int(timestamp.group(1) or 6),))
-    timestamp_alias = re.fullmatch(r"timestamptz\s*(?:\(\s*(\d+)\s*\))?", normalized)
-    if timestamp_alias:
-        return _ParsedType(
-            "timestamp",
-            "with time zone",
-            (int(timestamp_alias.group(1) or 6),),
-        )
 
-    time = re.fullmatch(
-        r"time\s*(?:\(\s*(\d+)\s*\))?\s*(with(?:out)?\s+time\s+zone)?",
-        normalized,
-    )
-    if time:
-        zone = time.group(2) or "without time zone"
-        variant = "with time zone" if zone == "with time zone" else "without time zone"
-        return _ParsedType("time", variant, (int(time.group(1) or 6),))
-    time_alias = re.fullmatch(r"timetz\s*(?:\(\s*(\d+)\s*\))?", normalized)
-    if time_alias:
-        return _ParsedType("time", "with time zone", (int(time_alias.group(1) or 6),))
+def literal_type(declaration: str) -> str | None:
+    """Limit implicit literal coercion to positively identified scalar types."""
+    kind = _builtin(_declaration(declaration), declaration)
+    if kind is not None and kind.variant in {"text", "numeric"}:
+        return kind.variant
     return None
 
 
 def classify_type_change(before: str, after: str) -> TypeChangeDecision:
     """Classify whether a direct ``ALTER COLUMN TYPE`` is value-preserving."""
 
-    if _normalized(before) == _normalized(after):
+    if before == after:
         return TypeChangeDecision("equivalent", "The type declarations are identical")
 
-    old = _parse(before)
-    new = _parse(after)
+    source = _declaration(before)
+    target = _declaration(after)
+    if source is not None and source == target:
+        return TypeChangeDecision("equivalent", "The parsed type declarations match")
+
+    old = _builtin(source, before)
+    new = _builtin(target, after)
     if old is None or new is None:
         return TypeChangeDecision(
             "blocked",

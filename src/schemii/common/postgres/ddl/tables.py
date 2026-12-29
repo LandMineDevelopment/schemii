@@ -20,6 +20,31 @@ from .draft import (
     same_dependency_set,
     same_index,
 )
+from .expressions import same_default
+
+
+def named_not_null_changes(
+    before: DesignTable | None, after: DesignTable
+) -> list[MigrationWarning]:
+    """The catalog importer cannot attest to constraint names on reinspection."""
+    columns = by_id(before.columns) if before is not None else {}
+    blockers = []
+    for new in after.columns:
+        old = columns.get(new.id)
+        previous = old.not_null_constraint_name if old is not None else None
+        requested = new.not_null_constraint_name
+        if previous != requested:
+            blockers.append(
+                MigrationWarning(
+                    code="named_not_null_change_unsupported",
+                    message=(
+                        f"Cannot migrate {after.name}.{new.name}. PostgreSQL inspection "
+                        f"cannot verify the NOT NULL constraint name {requested or previous!r}."
+                    ),
+                    object_path=f"tables.{after.name}.columns.{new.name}",
+                )
+            )
+    return blockers
 
 
 def tables_requiring_empty_for_required_columns(
@@ -270,7 +295,7 @@ def _plan_table_column_changes(
                 )
             )
         if (
-            old.default_expression != new.default_expression
+            not same_default(old, new)
             or (conversion is not None and old.default_expression is not None)
         ) and new.generated_expression is None:
             if new.default_expression is None:
@@ -306,6 +331,15 @@ def _plan_table_constraint_changes(
     after: DesignTable,
     active_name: str,
 ) -> None:
+    check_types = {}
+    if before.checks and after.checks:
+        old_names = {column.id: column.name for column in before.columns}
+        check_types = {
+            column.name: column.data_type
+            for column in after.columns
+            if old_names.get(column.id) == column.name
+            and column.id not in plan.type_changes
+        }
     for category, before_items, after_items in (
         ("keys", before.keys, after.keys),
         ("checks", before.checks, after.checks),
@@ -319,11 +353,7 @@ def _plan_table_constraint_changes(
                 category == "checks"
                 and old is not None
                 and new is not None
-                and same_check(
-                    old,
-                    new,
-                    {column.name: column.data_type for column in after.columns},
-                )
+                and same_check(old, new, check_types)
             ):
                 continue
             if old is not None:

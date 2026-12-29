@@ -44,7 +44,11 @@ from .rebuilds import (
     physical_column_order_mismatches,
     plan_physical_column_rebuilds,
 )
-from .tables import plan_relationship_changes, plan_table_changes
+from .tables import (
+    named_not_null_changes,
+    plan_relationship_changes,
+    plan_table_changes,
+)
 
 
 _CREATE_ROUTINE = re.compile(r"^\s*CREATE\s+(FUNCTION|PROCEDURE)\b", re.IGNORECASE)
@@ -395,9 +399,12 @@ def compile_migration_steps(
     live_tables = by_id(live.tables)
     # Legacy saved designs can predate source validation. Never offer their
     # unresolved SQL, even if another change in the same plan is valid.
+    blockers: list[MigrationWarning] = []
     for table in desired.tables:
-        if table == live_tables.get(table.id):
+        before = live_tables.get(table.id)
+        if table == before:
             continue
+        blockers.extend(named_not_null_changes(before, table))
         try:
             validate_table_sources(table)
         except DesignValidationError as error:
@@ -408,6 +415,8 @@ def compile_migration_steps(
                     object_path=f"tables.{table.name}",
                 )
             ]
+    if blockers:
+        return [], blockers
     desired_tables, desired_columns = table_maps(desired)
     type_changes = column_type_changes(live_tables, desired_tables)
     conversions = column_type_conversions or {}
