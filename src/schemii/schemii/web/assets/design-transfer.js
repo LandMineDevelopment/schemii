@@ -313,9 +313,12 @@ export function bindDesignTransfer({
         copy.disabled = true;
         ack.addEventListener("change", () => { copy.disabled = !ack.checked; });
         const consent = element("label", { className: "migration-confirmation" }, [ack, element("span", {}, [
-          element("strong", { text: `Replace the saved design in “${workspace.name}”.` }),
+          element("strong", { text: `Update the saved design in “${workspace.name}”.` }),
           element("small", { text: `I reviewed the changes to revision ${saved.revision} at ${destination}, including any existing edits.` }),
         ])]);
+        ack.addEventListener("focus", () => {
+          if (ack.matches(":focus-visible")) consent.scrollIntoView({ block: "nearest" });
+        });
         screen("Review copy", [...sections, consent], change, copy);
         description.textContent = "Review the changes, then confirm at the bottom. Copying leaves the local design intact and runs no SQL.";
         const expire = () => reviewError(new Error("This review expired. Review both designs again."), retry);

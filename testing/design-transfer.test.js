@@ -162,8 +162,9 @@ test("the local revision stays open through selection, cancellation, and copy un
   await expect(copy).toBeEnabled();
   for (const view of views) {
     await page.setViewportSize(view);
-    await ack.scrollIntoViewIfNeeded();
-    await expect(ack).toBeInViewport({ ratio: 1 });
+    await button("Cancel").press("Shift+Tab");
+    await expect(ack).toBeFocused();
+    await expect(dialog.locator(".migration-confirmation")).toBeInViewport({ ratio: 1 });
     await capture("consent");
   }
   await page.keyboard.press("Escape");
