@@ -20,6 +20,7 @@ from .dashboard_models import DRILL_LIMIT, KPI_GUIDANCE
 from .dashboard_validation import tile_selections
 from .filter_coverage import filter_coverage, viewer_scopes
 from .models import ReportQuery
+from .pivot_plan import plan_pivot, render_pivot
 from .tile_measures import drill_components, measure_fields
 from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
 
@@ -106,6 +107,8 @@ def tile_report_query(dashboard, tile, selections=None):
 
 
 def plan_tile_output(planner, tile, explore, *, bounded):
+    if tile.kind == "pivot":
+        return plan_pivot(planner, tile, explore, bounded=bounded)
     plan = planner.plan(explore, bounded=bounded)
     if tile.kind == "kpi":
         # The compiler knows the aggregate grain before calculation and paging.
@@ -198,7 +201,8 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if reuse:
         request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind, bool(tile.comparison),
                        tuple(_key(field) for field in tile.detail_fields),
-                       time_analysis.model_dump_json() if time_analysis else None)
+                       time_analysis.model_dump_json() if time_analysis else None,
+                       tile.pivot.model_dump_json() if tile.pivot else None)
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
     original = plan_tile_output(planner, tile, query.explore, bounded=False)
@@ -216,13 +220,16 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
             original.metadata["drillComponents"] = [item.describe(i) for i, item in enumerate(components)]
         if time_kind is not None:
             compile_time_analysis(tile, original, time_kind)
-        # Composite outputs are numeric regardless of their individual inputs.
-        fields = query.explore.fields
-        if original.named_measure and not original.named_measure.calculations:
-            fields = [*fields, *measures]
         original.metadata["filterCoverage"] = document(
             filter_coverage(original, query.explore, planning.prompts, forced))
-        rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
+        if tile.kind == "pivot":
+            rendered = render_pivot(original)
+        else:
+            # Composite outputs are numeric regardless of their individual inputs.
+            fields = query.explore.fields
+            if original.named_measure and not original.named_measure.calculations:
+                fields = [*fields, *measures]
+            rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
         if reuse and len(planning.rendered) < len(dashboard.tiles):
             planning.rendered[request_key] = deepcopy(rendered)
         return model, rendered
