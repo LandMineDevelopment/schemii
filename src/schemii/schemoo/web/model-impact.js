@@ -6,9 +6,9 @@ const kinds = { repair: "Repair needed", rename: "Renamed", repin: "Reselect mea
 
 function findings(issues) {
   if (!issues.length) return "";
-  return element("ul", {}, issues.map(({ kind, path, message }) =>
+  return element("ul", {}, issues.map(({ code, kind, path, message }) =>
     element("li", { dataset: { kind } }, [
-      element("strong", { text: kinds[kind] }),
+      element("strong", { text: code === "model_revision" ? "Update dashboard" : kinds[kind] }),
       path && element("code", { text: path }),
       element("p", { text: message }),
     ])));
@@ -33,8 +33,11 @@ function dashboardSection(dashboard) {
 
 function impactDetails(result) {
   const { dashboardCoverage, previewCoverage } = result;
-  const dashboards = dashboardCoverage === "unavailable" ? [] : result.dashboards;
-  const previews = previewCoverage === "unavailable" ? [] : result.previews;
+  const affected = item => item.issues.length > 0;
+  const dashboards = dashboardCoverage === "unavailable" ? [] : result.dashboards
+    .map(item => ({ ...item, tiles: item.tiles.filter(affected) }))
+    .filter(item => affected(item) || item.tiles.length);
+  const previews = previewCoverage === "unavailable" ? [] : result.previews.filter(affected);
   const content = [], gaps = [];
   for (const [label, coverage] of [["dashboards", dashboardCoverage], ["saved previews", previewCoverage]]) {
     if (coverage === "complete") continue;

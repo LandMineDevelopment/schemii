@@ -5,8 +5,10 @@ import { desktop, editor, expect, phone } from "./model-editor-fixture.js";
 
 const dashboard = {
   id: "sales & support", name: "Team activity", revision: 8, modelRevision: 3,
-  issues: [{ code: "scope_missing", kind: "repair", path: "/selections/region", message: "Choose a replacement for Region." }],
-  tiles: [{
+  issues: [
+    { code: "model_revision", kind: "repin", path: "/modelRevision", message: "Update the dashboard to this model revision." },
+    { code: "scope_missing", kind: "repair", path: "/selections/region", message: "Choose a replacement for Region." }],
+  tiles: [{ id: "other", title: "Unaffected tile", issues: [] }, {
     id: "featured", title: "Most read notes", issues: [
       { code: "field_not_exposed", kind: "repair", path: "/dimensions/0", message: "notes.title is no longer exposed." },
       { code: "field_renamed", kind: "rename", path: "/detailFields/0", message: "Note ID is now Reference. The field still works." },
@@ -65,14 +67,15 @@ for (const viewport of [desktop, phone]) {
     const checks = [];
     api.impact = body => {
       checks.push(body);
-      return { json: { ...empty(body).json, dashboards: [dashboard], previews: [preview] } };
+      return { json: { ...empty(body).json, dashboards: [dashboard], previews: [preview, { id: "clean", name: "Unaffected preview", issues: [] }] } };
     };
     await save.click();
     await expect(cancel).toBeFocused();
     await expect($("#draft-status")).toHaveText("Checking model impact…");
     await expect(dialog).toContainText("1 dashboard · 2 tiles · 1 saved preview");
-    await expect(dialog.locator("strong")).toHaveText(["Repair needed", "Repair needed", "Renamed", "Review", "Reselect measure"]);
-    await expect(dialog.locator("code")).toHaveText(["/selections/region", "/dimensions/0", "/detailFields/0", "/reportFilters/0", "/explore/measure"]);
+    await expect(dialog.locator("strong")).toHaveText(["Update dashboard", "Repair needed", "Repair needed", "Renamed", "Review", "Reselect measure"]);
+    await expect(dialog.locator("code")).toHaveText(["/modelRevision", "/selections/region", "/dimensions/0", "/detailFields/0", "/reportFilters/0", "/explore/measure"]);
+    await expect(dialog).not.toContainText("Unaffected");
     await expect(dialog).toContainText("Monthly activity");
     await expect(dialog).toContainText("Note totals");
     const link = dialog.getByRole("link", { name: /Team activity/ });
@@ -111,7 +114,7 @@ for (const viewport of [desktop, phone]) {
     assert.equal(checks[1].definition.sourceContract.scope, "model");
 
     // A complete, clear result saves on the original click with no lingering confirmation.
-    api.impact = empty;
+    api.impact = body => ({ json: { ...empty(body).json, previews: [{ ...preview, issues: [] }] } });
     await title.check();
     await save.click();
     await expect($("#draft-status")).toContainText("Saved · revision 5");

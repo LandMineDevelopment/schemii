@@ -122,6 +122,24 @@ test("review gates the whole definition save, leaving independent layout and Exp
   assert.equal(session.pendingExplore() && session.pendingLayout() && session.definitionDirty(saved.name), true);
 });
 
+test("declining a legacy catalog refresh prevents layout and Explore writes", async t => {
+  const current = { ...created, catalogFingerprint: "old" };
+  const reviewDefinition = t.mock.fn(() => false);
+  const transport = t.mock.method(globalThis, "fetch", async path => {
+    assert.match(path, /\/catalog\?/);
+    return Response.json(inspected);
+  });
+  const session = await editor(current, { reviewDefinition });
+  Object.assign(session.draft.nodes[0], { x: 123, y: 45 });
+  session.draft.limit = 20;
+  session.track();
+  assert.equal(session.definitionDirty(current.name), false);
+  assert.equal(await session.save(current.name), null);
+  assert.equal(reviewDefinition.mock.callCount(), 1);
+  assert.equal(transport.mock.callCount(), 1); // Only the fresh catalog read.
+  assert.equal(session.pendingExplore() && session.pendingLayout(), true);
+});
+
 test("a superseded review cannot write into another source even if it later approves", async t => {
   const pending = Promise.withResolvers();
   let reviewing;

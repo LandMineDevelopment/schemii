@@ -72,8 +72,7 @@ export function validateModel(model, draft, signal) {
 // Capture all three revisions before the first write. A definition response
 // must never authorize overwriting another tab's layout or preview.
 export async function persistModel({ model, draft, catalog, name, changes, onSaved }) {
-  const legacyRefresh = model.definition.sourceContract?.scope !== "model" && model.catalogFingerprint !== catalog.fingerprint;
-  const definition = changes.definition || legacyRefresh ? draftDefinition(draft) : null;
+  const definition = changes.definition ? draftDefinition(draft) : null;
   const layout = changes.layout && draftLayout(draft);
   const explore = changes.explore && draftExplore(draft, model.explore);
   const expected = { revision: model.revision, layoutRevision: model.layoutRevision, exploreRevision: model.exploreRevision };

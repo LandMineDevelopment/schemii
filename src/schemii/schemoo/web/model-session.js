@@ -69,6 +69,8 @@ export function createModelSession({ reviewDefinition } = {}) {
       // Even a rename advances the model revision and can invalidate measure pins.
       // A dismissal cancels the entire save, including any layout or Explore edits.
       const changes = changedParts(model, draft, name, initialLayout);
+      // Refreshing a legacy source contract writes a new definition even for a layout edit.
+      changes.definition ||= model.definition.sourceContract?.scope !== "model" && model.catalogFingerprint !== catalog.fingerprint;
       if (reviewDefinition && changes.definition) {
         const proposed = structuredClone(draftDefinition(draft));
         const check = review = new AbortController();
