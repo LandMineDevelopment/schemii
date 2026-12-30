@@ -67,6 +67,7 @@ test('access, revision, selected tile and displayed snapshot are checked at ever
     ({ cache }) => { cache.rows.push(['South']); },
     ({ cache }) => { cache.columns[0].name = 'Renamed'; },
     ({ cache }) => { cache.snapshotAt = '2026-10-08T11:15:31Z'; },
+    ({ cache }) => { cache.refresh = 'failed'; },
     ({ cache }) => { cache.disposed = true; },
   ]) {
     const source = report();
@@ -79,7 +80,7 @@ test('access, revision, selected tile and displayed snapshot are checked at ever
     assert.equal(sample.current(), false);
   }
   for (const patch of [
-    { loading: true }, { complete: false }, { dashboardRevision: 4 }, { reason: 'unexpected' },
+    { loading: true }, { refresh: 'canceled' }, { complete: false }, { dashboardRevision: 4 }, { reason: 'unexpected' },
     { plan: { drill: true } }, { error: 'Interrupted' }, { rows: [] }, { tileId: 'elsewhere' },
     { snapshotAt: '2026-10-08T11:15:30' }, { snapshotAt: null },
   ]) {

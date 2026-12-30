@@ -10,7 +10,7 @@ const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:
 const reasons = new Set(['row_limit', 'byte_limit', 'dashboard_row_limit', 'dashboard_byte_limit', 'database_limit', 'browser_budget']);
 
 function available({ dashboard, model, body }, tile, cache) {
-  if (!cache?.complete || cache.disposed || cache.loading || cache.error || cache.failure || cache.plan?.drill
+  if (!cache?.complete || cache.refresh || cache.disposed || cache.loading || cache.error || cache.failure || cache.plan?.drill
     || !cache.rows.length || cache.tileId !== tile.id || cache.dashboardRevision !== dashboard.revision
     || body.expectedRevision !== dashboard.revision || model.id !== dashboard.modelId || model.revision !== dashboard.modelRevision
     || !positive(dashboard.revision) || !positive(model.revision) || !dashboard.id || !tile.id || !model.id
