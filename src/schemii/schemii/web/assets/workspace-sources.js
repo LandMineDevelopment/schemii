@@ -78,10 +78,6 @@ export function serverAddress({ host, port }) {
   return literal && (Number.isInteger(port) ? `${host}:${port}` : host);
 }
 
-function serverSource(profile) {
-  return [serverAddress(profile), publicText(profile.database)].filter(Boolean).join(" · ") || "Server";
-}
-
 export function publicText(value) {
   return typeof value === "string" && !/[\p{C}\\=]|:\S|\S@\S|^\/|\/\//u.test(value) ? value : "";
 }
@@ -99,14 +95,16 @@ export function sourceDescriptions(connections) {
   for (const profile of connections) {
     const name = publicText(profile.name) || "Saved connection";
     const engine = profile.backend;
-    const source = profile.mode === "server" ? serverSource(profile) : fileSource(profile);
+    const server = profile.mode === "server";
+    const address = server && serverAddress(profile);
+    const source = server ? [address, publicText(profile.database)].filter(Boolean).join(" · ") || "Server" : fileSource(profile);
     const key = [name, engine, source].join("\n").replace(/\s+/g, " ").toLowerCase();
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(profile.id);
     const reason = !profile.available ? "Unavailable" : !profile.canInspect ? "No schema access" : "";
     const action = reason || (profile.mode === "server" ? "Choose schema"
       : profile.mode === "read_only" ? "Open snapshot diagram" : "Open diagram");
-    labels.set(profile.id, { name, engine, source, reason, action });
+    labels.set(profile.id, { name, engine, source, address, reason, action });
   }
   // Only disambiguate otherwise identical rows. Never rely on a unique ID suffix.
   for (const ids of groups.values()) {

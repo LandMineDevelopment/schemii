@@ -455,10 +455,13 @@ test("Connections and New workspace offer the same labeled repositories and row 
     const { state, picker, working } = window;
     const login = { ...state.connections[0], ownership: "user", canTest: true, sslMode: "verify-full", credentialStored: true };
     const file = { name: login.name, revision: 1, canInspect: true, available: true, namespace: "main", actorId: "user" };
-    state.connections = [login,
+    state.connections = [login, { ...login, id: "west", host: "west.example" },
       { ...file, id: "snapshot", database: "file1", mode: "read_only", backend: "duckdb", generation: "2" },
       { ...file, id: "copy", database: "file2", mode: "read_write", backend: "sqlite", canBrowse: true },
     ];
+    for (const connectionId of ["db", "west"]) {
+      picker.remember({ id: connectionId, connectionId, name: "inventory.public", database: "inventory", namespace: "public", revision: 1 });
+    }
     picker.renderWorkspaceConnectionOptions({});
     const elements = workspaceElements();
     createConnectionManager({
@@ -474,17 +477,24 @@ test("Connections and New workspace offer the same labeled repositories and row 
       await page.locator("#connections-button").press("Enter");
     }
     const list = page.locator(manager ? "#connections-list" : "#workspace-sources");
-    await expect(list.locator(".workspace-engine")).toHaveText(["postgresql", "duckdb", "sqlite"]);
+    await expect(list.locator(".workspace-engine")).toHaveText(["postgresql", "postgresql", "duckdb", "sqlite"]);
     await expect(list.getByRole("button", { name: /^Browse rows in Warehouse, sqlite/ })).toHaveCount(1);
-    await expect(list.getByRole("button", { name: /^Test / })).toHaveCount(manager ? 1 : 0);
+    await expect(list.getByRole("button", { name: /^Test / })).toHaveCount(manager ? 2 : 0);
     for (const width of [390, 1440]) {
       await page.setViewportSize({ width, height: 844 });
-      await list.locator(".workspace-source").nth(1).press("Tab");
-      await expect(list.locator(".workspace-source").nth(2)).toBeFocused();
+      await list.locator(".workspace-source").nth(2).press("Tab");
+      await expect(list.locator(".workspace-source").nth(3)).toBeFocused();
       assert(await list.evaluate(node => node.scrollWidth <= node.clientWidth));
-      if (process.env.SCHEMII_SCREENSHOTS) await page.screenshot({
-        path: `${process.env.SCHEMII_SCREENSHOTS}/${manager ? "manager" : "workspaces"}-${width}.png`,
-      });
+      if (!process.env.SCHEMII_SCREENSHOTS) continue;
+      const capture = async name => {
+        const path = `${process.env.SCHEMII_SCREENSHOTS}/${name}-${width}.png`;
+        const first = await page.screenshot({ path, animations: "disabled", caret: "hide" });
+        assert(first.equals(await page.screenshot({ animations: "disabled", caret: "hide" })), name + " changed between captures");
+      };
+      await capture(manager ? "manager" : "workspaces");
+      if (manager) continue;
+      await page.locator("#workspace-filter").focus();
+      await capture("saved");
     }
   }
 });

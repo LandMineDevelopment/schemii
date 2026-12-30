@@ -52,9 +52,10 @@ export function createWorkspacePicker({
   function describe(workspace) {
     if (!workspace.connectionId) return "Local design";
     const label = labels.get(workspace.connectionId);
-    const source = label ? `${label.engine} · ${label.name}` : sources.loading ? "Checking connection…" : "Unavailable connection";
     const target = [publicText(workspace.database), publicText(workspace.namespace)].filter(Boolean).join(".");
-    return [source, target].filter(Boolean).join(" · ");
+    const source = label ? [label.engine, label.name, target ? label.address : label.source]
+      : [sources.loading ? "Checking connection…" : "Unavailable connection", publicText(workspace.connectionId)];
+    return [...source, target].filter(Boolean).join(" · ");
   }
 
   async function enter(workspace) {

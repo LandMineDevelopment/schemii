@@ -103,11 +103,14 @@ export function createWorkspaceLibrary({
     const query = filter.value.trim().toLowerCase();
     search.hidden = !lookup && !total && !query;
     let matches = 0;
-    for (const [workspace, { card, description, open }] of rows) {
+    for (const [workspace, { card, description, open, rename, remove }] of rows) {
       const source = lookup ? lookup.description : describe(workspace);
       if (description.textContent !== source) {
         description.textContent = source;
-        if (workspace.connectionId) open.setAttribute("aria-label", `${open.textContent} ${workspace.name}, ${source}`);
+        const name = workspace.connectionId ? `${workspace.name}, ${source}` : workspace.name;
+        open.setAttribute("aria-label", `${open.textContent} ${name}`);
+        rename.setAttribute("aria-label", `Rename ${name}`);
+        remove.setAttribute("aria-label", `Delete ${name}`);
       }
       card.hidden = lookup ? !lookup.matches(workspace) : Boolean(query && !card.querySelector("form") &&
         ![workspace.name, source].some(text => text.toLowerCase().includes(query)));
@@ -132,6 +135,10 @@ export function createWorkspaceLibrary({
     empty.append(panel);
   }
 
+  function actionTarget(workspace) {
+    return workspace.connectionId ? `“${workspace.name}” (${describe(workspace)})` : `“${workspace.name}”`;
+  }
+
   function workspaceRow(workspace) {
     const current = workspace.id === state.activeWorkspace?.id;
     const card = element("article", { className: workspace.connectionId ? "workspace-row connected" : "workspace-row" });
@@ -144,15 +151,14 @@ export function createWorkspaceLibrary({
       text: `${workspace.importSummary?.complete ? "Imported · " : ""}Workspace revision ${workspace.revision} · Workspace updated ${formatTimestamp(workspace.updatedAt)}`,
     }));
     const open = element("button", { className: "ui-button compact", type: "button", text: current ? "Reload" : "Open" });
-    rows.set(workspace, { card, description, open });
-    open.setAttribute("aria-label", `${open.textContent} ${workspace.name}`);
     open.addEventListener("click", () => enter(workspace));
-    const rename = createIconButton({ icon: "edit", label: `Rename ${workspace.name}`, tooltip: "Rename workspace", className: "compact" });
+    const rename = createIconButton({ icon: "edit", label: "Rename workspace", className: "compact" });
     rename.addEventListener("click", () => editName(card, workspace, rename));
-    const remove = createIconButton({ icon: "delete", label: `Delete ${workspace.name}`, tooltip: "Delete workspace", className: "compact danger" });
+    const remove = createIconButton({ icon: "delete", label: "Delete workspace", className: "compact danger" });
+    rows.set(workspace, { card, description, open, rename, remove });
     remove.addEventListener("click", () => askConfirmation({
       title: "Delete workspace",
-      message: `Delete “${workspace.name}” and its design, history, baseline and layout? This leaves the database unchanged.`,
+      message: `Delete ${actionTarget(workspace)} and its design, history, baseline and layout? This leaves the database unchanged.`,
       label: "Delete workspace",
       callback: async () => {
         try {
@@ -173,7 +179,7 @@ export function createWorkspaceLibrary({
   function editName(card, workspace, rename) {
     const previous = [...card.children];
     const id = `rename-${workspace.id}`;
-    const label = element("label", { text: `Rename “${workspace.name}”`, attrs: { for: id } });
+    const label = element("label", { text: `Rename ${actionTarget(workspace)}`, attrs: { for: id } });
     const input = element("input", { type: "text", attrs: { id, value: workspace.name, required: "", maxlength: 128 } });
     const save = createIconButton({ icon: "save", label: "Save workspace name" });
     save.type = "submit";

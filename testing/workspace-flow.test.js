@@ -78,16 +78,16 @@ function picker(t, api, navigationIssue = () => null) {
   get("workspace-filter").parent = get("search");
   const connection = { id: "db", revision: 1, name: "Mercury", canInspect: true, available: true,
     mode: "server", backend: "postgresql", database: "books", host: "books.example", port: 5432 };
-  const inspected = [];
+  const inspected = [], confirmations = [];
   const workspace = { id: "a", name: "Orders", revision: 1, connectionId: "db" };
   const state = { workspaces: [workspace], connections: [connection], activeWorkspace: workspace, design: { revision: 15 } };
   const controller = createWorkspacePicker({
-    state, api, openConnections() {}, openDialog: dialog => { dialog.open = true; }, loadConnections() {},
+    state, api, askConfirmation: request => confirmations.push(request), openConnections() {}, openDialog: dialog => { dialog.open = true; }, loadConnections() {},
     snapshots: { refresh() {}, inspect(item) { inspected.push(item); } }, working: { actions() {} }, navigationIssue, flushLayoutBeforeTransition: async () => true,
   });
   controller.openWorkspaces();
   controller.renderWorkspaceConnectionOptions({});
-  return { get, state, controller, inspected };
+  return { get, state, controller, inspected, confirmations };
 }
 
 for (const source of ["local", "server"]) {
@@ -219,6 +219,35 @@ test("an unmatched schema cannot submit the default or last explicit selection",
   get("workspace-form").dispatchEvent(new Event("submit"));
   await Promise.resolve();
   assert.deepEqual(opened, ["bookstore"]);
+});
+
+test("same-named saved schemas keep their server identity in search, actions and confirmation", t => {
+  const { get, state, controller, confirmations } = picker(t, {});
+  const list = get("workspaces-list").children[0];
+  const filter = get("workspace-filter");
+  for (const id of ["east", "west"]) {
+    state.connections.push({ ...state.connections[0], id, name: "Warehouse", host: id + ".example", database: "sales" });
+    controller.remember({ id, connectionId: id, name: "sales.public", database: "sales", namespace: "public", revision: 1 });
+  }
+  controller.renderWorkspaceConnectionOptions({});
+  for (const host of ["east.example:5432", "west.example:5432"]) {
+    filter.value = host;
+    filter.dispatchEvent(new Event("input"));
+    const matches = list.children.filter(row => !row.hidden);
+    assert.equal(matches.length, 1);
+    const row = matches[0];
+    const buttons = row.querySelector(".workspace-actions").children;
+    const source = "postgresql · Warehouse · " + host + " · sales.public";
+    assert.equal(row.querySelector(".workspace-summary").children[1].textContent, source);
+    for (const [index, action] of ["Open", "Rename", "Delete"].entries()) {
+      assert.equal(buttons[index].getAttribute("aria-label"), action + " sales.public, " + source);
+    }
+    buttons[2].click();
+    assert.ok(confirmations.pop().message.includes(source));
+    buttons[1].click();
+    assert.ok(row.querySelector("label").textContent.includes(source));
+    row.querySelector("form").children[3].click();
+  }
 });
 
 test("discovery keeps the rename draft and expanded retry details on the same nodes", async t => {
