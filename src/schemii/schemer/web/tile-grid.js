@@ -105,8 +105,9 @@ function renderTile(entry, cache, placeholder) {
   if (!retry.hidden) retry.textContent = entry.editable ? 'Retry tile' : 'Retry dashboard';
   hint.hidden = !canExpand(cache);
   card.tabIndex = hint.hidden ? -1 : 0;
-  hint.firstChild.textContent = cache?.previous ? 'View run' : 'Expand';
-  const action = cache?.previous ? 'View current run' : 'Expand tile';
+  const showRun = cache?.previous && !cache.retainedPreview;
+  hint.firstChild.textContent = showRun ? 'View run' : 'Expand';
+  const action = showRun ? 'View current run' : 'Expand tile';
   card.setAttribute('aria-label', hint.hidden ? entry.tile.title : `${entry.tile.title}. ${action}`);
 }
 

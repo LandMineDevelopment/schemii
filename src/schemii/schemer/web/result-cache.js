@@ -101,8 +101,9 @@ export class ResultCache {
   }
   subscribe(callback) { this.listeners.add(callback); return () => this.listeners.delete(callback); }
   notify() { if (this.disposed) return; this.onChange(); for (const listener of this.listeners) listener(); }
-  // Only the grid may show this preview. It is never a result of the new
-  // request and cannot supply that request's SQL, drill or cached export.
+  // A retained preview is inspectable but never supplies a replacement's
+  // SQL, drill or cached export.
+  get retainedPreview() { return this.error && this.previous; }
   replace(cache) {
     if (cache.previous) {
       this.previous = cache.previous;
@@ -203,8 +204,10 @@ export class ResultCache {
     if (this.loading && !this.disposed) {
       this.fail(Object.assign(new Error('Stopping…'), { stopState: 'requested' }));
       this.notify();
-      const state = await (groupStop || this.control.stop());
+      const outcome = await (groupStop || this.control.stop());
       if (!this.disposed) {
+        // Polling has ended. No more confirmations will arrive for this run.
+        const state = outcome === 'requested' ? 'unconfirmed' : outcome;
         this.fail(Object.assign(new Error(stopText(state)), { stopState: state }));
         this.notify();
       }

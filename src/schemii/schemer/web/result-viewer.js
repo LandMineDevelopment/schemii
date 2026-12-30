@@ -6,7 +6,7 @@ import { renderVisualization } from './visualizations.js';
 import { resultMeasureCount } from './dashboard-state.js';
 import { chooseComponent, componentSummary } from './drill-components.js';
 import { csvContent } from './report-state.js';
-import { refreshLabel, snapshotTime } from './snapshot-status.js';
+import { refreshLabel, snapshotTime, tileSnapshot } from './snapshot-status.js';
 function selectionLabel({ table, column, value }, time) {
   if (value === null) return `${column} is NULL`;
   if (time && table === time.table && column === time.column) {
@@ -256,12 +256,19 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   }
   function renderMain() {
     if (!dialog.open) return;
-    const result = cache.snapshot();
-    renderVisualization(chartBody, tile, result, { modelId, canExport, onGrid: gridInteractions,
-      onDrill: !canDrill || tile.kind === 'detail' ? null : startDrill });
+    // A replacement may also fail while its progress dialog is already open.
+    const preview = cache.retainedPreview;
+    const result = (preview || cache).snapshot();
+    renderVisualization(chartBody, tile, result, { modelId: preview ? null : modelId, canExport: canExport && !preview, onGrid: gridInteractions,
+      onDrill: preview || !canDrill || tile.kind === 'detail' ? null : startDrill });
     if (tile.kind !== 'kpi') updateStreamStatus(chartBody, result);
-    showStatus(chartStatus, tile, result);
-    if (tile.kind !== 'detail' && result.rows.length && !resultMeasureCount(tile, result)) {
+    if (preview) {
+      const info = tileSnapshot(tile, cache, result);
+      chartStatus.classList.add('attention');
+      chartStatus.textContent = [info.status, info.stamp].filter(Boolean).join(' · ');
+      tileSql?.remove();
+    } else showStatus(chartStatus, tile, result);
+    if (preview || (tile.kind !== 'detail' && result.rows.length && !resultMeasureCount(tile, result))) {
       closeDetails();
       pane('chart');
       clearFooter(chartFooter);
@@ -269,7 +276,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     } else footer(chartFooter, cache, result);
     stop.hidden = !result.loading;
     refresh.hidden = result.loading;
-    refresh.disabled = result.failure?.stopState === 'requested' || Date.now() < retryAt();
+    refresh.disabled = cache.failure?.stopState === 'requested' || Date.now() < retryAt();
   }
   function renderDetails() {
     if (!dialog.open || !detailCache) return;
@@ -301,7 +308,8 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
       detailFooter.hidden = true;
     } else footer(detailFooter, detailCache, data);
   }
-  if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan?.sql) openSql(cache.plan, `${tile.title} · executed SQL`); }));
+  const tileSql = canViewSql ? icon('sql', 'Show tile SQL', () => { if (cache.plan?.sql) openSql(cache.plan, `${tile.title} · executed SQL`); }) : null;
+  if (tileSql) chartActions.append(tileSql);
   const refresh = icon('refresh', refreshLabel, () => { dialog.close(); onRefresh(); });
   refresh.classList.add('report-retry');
   const stop = element('button', { type: 'button', className: 'ui-button compact', text: 'Stop dashboard',

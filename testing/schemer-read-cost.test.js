@@ -9,6 +9,25 @@ const tile = { id: 'orders', kind: 'detail' };
 const snapshot = cache => tileSnapshot(tile, cache, (cache?.previous || cache)?.snapshot());
 const rows = { type: 'rows', columns: [{ name: 'id' }], rows: [[42]] };
 
+test('only pending Stop suppresses retry when the final poll still says requested', async () => {
+  const previous = new ResultCache({});
+  previous.accept(rows);
+  previous.accept({ type: 'complete' });
+  const cache = new ResultCache({});
+  cache.replace(previous);
+  cache.loading = true;
+  let finish;
+  cache.control.stop = () => new Promise(resolve => { finish = resolve; });
+  const stopping = cache.close();
+  assert.equal(cache.failure.stopState, 'requested');
+  finish('requested');
+  await stopping;
+  assert.equal(cache.failure.stopState, 'unconfirmed');
+  assert.equal(cache.retainedPreview, previous);
+  assert.match(snapshot(cache).status, /Stop unconfirmed · stale preview/);
+  cache.dispose();
+});
+
 test('a batch counts once, separates planning from execution and retires tiles independently', async () => {
   const group = new DashboardResultGroup({ start() {} });
   const caches = ['a', 'b', 'c'].map(id => {
