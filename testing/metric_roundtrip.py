@@ -262,7 +262,7 @@ def preview(viewer, path, body):
         elif tile["tileId"] == "matrix":
             assert plan["pivot"]["grandTotal"] and plan["drillAvailable"]
             assert row[:2] == ["East", "2024-02-29"]
-            assert list(map(int, row[2:])) == [1, 1, 1, 10, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 3]
+            assert list(map(int, row[2:])) == [1, 1, 6, 10, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 4]
         elif tile["tileId"] == "trend":
             assert plan["timeDimensionIndex"] == 0 and plan["drillAvailable"]
             assert row[0] == "2024-02-01" and float(row[1]) == float(row[-1]) == 6
@@ -297,18 +297,20 @@ def pivot_contributors(viewer, path, body, csv_null):
     ]
     rows = download(viewer, path, body, labels)
     assert [row[:2] for row in rows] == [
-        ["East", "2024-02-29"], ["West", "2024-03-01"], ["Zero", "2024-02-29"]
+        ["East", "2024-02-29"], ["West", "2024-02-29"],
+        ["West", "2024-03-01"], ["Zero", "2024-02-29"]
     ]
-    for row, value, total in zip(rows, [1, 9, 0], [1, 9, 1], strict=True):
-        assert [Decimal(v.removeprefix("'")) for v in row[2:6]] == [value, value, total, 10]
-        assert list(map(int, row[6:])) == [3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 3]
+    expected = [[1, 1, 6, 10], [5, 9, 6, 10], [4, 9, 4, 10], [0, 0, 6, 10]]
+    for row, totals in zip(rows, expected, strict=True):
+        assert [Decimal(v.removeprefix("'")) for v in row[2:6]] == totals
+        assert list(map(int, row[6:])) == [3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 4]
     east = [["East", "1", "2"], ["East", "0", csv_null]]
-    west = [["West", "4", "40"], ["West", "4", "40"], ["West", "1", "10"]]
-    february = east + [["Zero", "0", "0"]]
+    february = east + [["West", "4", "40"], ["West", "1", "10"], ["Zero", "0", "0"]]
+    march = [["West", "4", "40"]]
     region, day = dict(REGION, value="East"), dict(DAY, value="2024-02-29")
     for scope, dimensions, facts in [
         ("cell", [region, day], east), ("row", [region], east),
-        ("column", [day], february), ("grand", [], february + west),
+        ("column", [day], february), ("grand", [], february + march),
     ]:
         point = dict(pivotScope=scope, dimensions=dimensions, measureIndex=0)
         drill = dict(body, selection=point)
