@@ -11,6 +11,9 @@ from schemii.schemoo.models import Contract
 MAX_ROWS = 100
 MAX_COLUMNS = 32
 MAX_CELLS = 1000
+PIVOT_MEASURE_GUIDANCE = (
+    "Choose a saved average, distinct count, additive sum or additive count."
+)
 
 
 class PivotOptions(Contract):

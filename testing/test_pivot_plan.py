@@ -132,6 +132,60 @@ class PivotPlanTest(PivotFixture):
         self.assertEqual(row[2:6], (9007199254740993,) * 4)
         validate_pivot_row(row)
 
+    def test_weighted_averages_and_overlapping_distinct_values_at_each_grain(self):
+        # Equal inputs repeat within East/A and overlap both axes. The last
+        # two facts fail the forced measure scope and report filter respectively.
+        self.db.execute("""
+            INSERT INTO orders VALUES (1,'East','complete'),(2,'West','complete'),
+                (3,NULL,'complete'),(4,'Other','void');
+            INSERT INTO lines VALUES (1,1,1,'A'),(2,1,1,'A'),(3,1,5,'A'),
+                (4,1,NULL,'A'),(5,1,5,'B'),(6,2,5,'A'),(7,2,7,'A'),(8,2,9,'B'),
+                (9,3,NULL,NULL),(10,4,100,'A'),(11,1,200,'A');
+        """)
+        tile = dict(
+            PIVOT,
+            reportFilters=[dict(conditions=[dict(LINE, operator="lt", value=11)])],
+        )
+        for operation, expected in (
+            (
+                "avg",
+                [
+                    ("East", "A", 7 / 3, 3, 19 / 5, 33 / 7),
+                    ("East", "B", 5, 3, 7, 33 / 7),
+                    ("West", "A", 6, 7, 19 / 5, 33 / 7),
+                    ("West", "B", 9, 7, 7, 33 / 7),
+                    (None, None, None, None, None, 33 / 7),
+                ],
+            ),
+            (
+                "count_distinct",
+                [
+                    ("East", "A", 2, 2, 3, 4),
+                    ("East", "B", 1, 2, 2, 4),
+                    ("West", "A", 2, 3, 3, 4),
+                    ("West", "B", 1, 3, 2, 4),
+                    (None, None, 0, 0, 0, 4),
+                ],
+            ),
+        ):
+            with self.subTest(operation=operation):
+                self.measure.update(aggregate=operation, additivity="non_additive")
+                self.publish("duckdb")
+                saved = self.dashboard(tile)
+                planning = DashboardPlanning(self.services, "author", saved)
+                full = self.plan(saved, planning=planning)
+                rows = self.execute(full)
+                self.assertEqual([row[:6] for row in rows], expected)
+                for row in rows:
+                    validate_pivot_row(row)
+                    self.assertEqual(row[9:15], tuple(int(v is None) for v in row[:6]))
+                pivot = saved.tiles[0]
+                explore = tile_report_query(saved, pivot).explore
+                preview = plan_tile_output(
+                    planning.planner, pivot, explore, bounded=True
+                )
+                self.assertEqual(self.execute(preview.render()), rows[:1])
+
     def test_count_ignores_null_inputs_and_optional_totals_keep_fixed_positions(self):
         self.measure["aggregate"] = "count"
         self.publish("duckdb")
