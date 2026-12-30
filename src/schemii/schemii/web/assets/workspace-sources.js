@@ -70,10 +70,13 @@ export function sourceCount(items) {
 }
 
 // A saved host is user input. Accept simple hostnames and IP literals, never parse a DSN for display.
-function serverSource({ host, port, database }) {
+export function serverAddress({ host, port }) {
   const literal = typeof host === "string" && (/^[\w.-]+$/.test(host) || /^\[?[0-9a-f:]*:[0-9a-f:]+\]?$/i.test(host));
-  const address = literal && (Number.isInteger(port) ? `${host}:${port}` : host);
-  return [address, publicText(database)].filter(Boolean).join(" · ") || "Server";
+  return literal && (Number.isInteger(port) ? `${host}:${port}` : host);
+}
+
+function serverSource(profile) {
+  return [serverAddress(profile), publicText(profile.database)].filter(Boolean).join(" · ") || "Server";
 }
 
 export function publicText(value) {

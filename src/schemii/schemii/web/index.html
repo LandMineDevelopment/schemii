@@ -22,6 +22,7 @@
     <link rel="stylesheet" href="assets/working-data.css" />
     <link rel="stylesheet" href="assets/snapshot-design.css" />
     <link rel="stylesheet" href="assets/design-migration.css" />
+    <link rel="stylesheet" href="assets/design-transfer.css" />
     <link rel="stylesheet" href="assets/console.css" />
     <link rel="stylesheet" href="/assets/common/transient-cue.css" />
     <link rel="stylesheet" href="assets/ai-assistant.css" />
@@ -81,10 +82,8 @@
             <button data-label="Relationship" id="create-relationship-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="relationship" title="Create relationship" aria-label="Create relationship" aria-pressed="false" disabled></button>
             <button data-label="Key" id="create-key-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="key" title="Create key" aria-label="Create primary or unique key" aria-pressed="false" disabled></button>
             <button data-label="Index" id="create-index-button" type="button" data-tool-layers="tables" data-tool-active data-ui-icon="index" title="Create index" aria-label="Create index" aria-pressed="false" disabled></button>
-
             <button id="browse-views-tool" type="button" data-tool-layers="views" data-ui-icon="views" title="Browse views" aria-label="Browse views"></button>
             <button data-label="New view" class="primary" id="create-view-tool" type="button" data-tool-layers="views" data-ui-icon="add" title="Create view" aria-label="Create view" disabled></button>
-
             <button data-label="New query" id="new-query-tool" type="button" data-tool-layers="sql" data-ui-icon="new-query" title="New query" aria-label="New query"></button>
             <button id="saved-queries-tool" data-label="History" aria-controls="sql-query-drawer" type="button" data-tool-layers="sql" data-ui-icon="history" title="Saved queries and history" aria-label="Open saved queries and history" aria-expanded="false"></button>
             <button id="save-query-tool" data-label="Save query" type="button" data-tool-layers="sql" data-ui-icon="save" title="Save current query" aria-label="Save current query"></button>
@@ -102,6 +101,7 @@
             <button data-label="Types" id="types-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="schemas" title="Enums and domains" aria-label="Enums and domains"></button>
             <button data-label="Objects" id="objects-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="objects" title="Browse database objects" aria-label="Browse database objects"></button>
             <span class="rail-divider" data-tool-layers="tables views sql" data-tool-active aria-hidden="true"></span>
+            <button data-label="Copy to target" id="design-transfer-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="migration" aria-label="Copy to target" aria-haspopup="dialog" hidden></button>
             <button data-label="Review migration" id="review-migration-button" type="button" data-tool-layers="tables views" data-tool-active data-ui-icon="migration" title="Review migration" aria-label="Review migration" disabled></button>
             <button data-label="Assistant" id="ai-assistant-button" type="button" data-tool-layers="tables views sql" data-tool-active data-ui-icon="assistant" title="AI schema assistant" aria-label="AI schema assistant" aria-expanded="false"></button>
           </aside>

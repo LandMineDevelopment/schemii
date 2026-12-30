@@ -1,6 +1,11 @@
 import { element } from "#common/dom.js";
 import { reviewSection } from "./migration-status.js";
 
+export function completeChanges(changes) {
+  return Array.isArray(changes) && changes.every(change =>
+    change?.objectPath && Object.hasOwn(change, "before") && Object.hasOwn(change, "after"));
+}
+
 // The server supplies an adoption only for a compatible metadata-only review.
 // External change summaries on their own also occur on ordinary SQL plans.
 export function reviewAdoption(plan, context) {
@@ -8,9 +13,7 @@ export function reviewAdoption(plan, context) {
   if (!adoption || plan.status !== "reviewable" || !plan.complete || plan.steps.length || plan.destructive
       || plan.conflicts.length || plan.blockingDifferences.length || plan.driftStatus !== "compatible") return null;
   const { designChanges, baselineChanges } = adoption;
-  const complete = changes => Array.isArray(changes) && changes.every(change =>
-    change?.objectPath && Object.hasOwn(change, "before") && Object.hasOwn(change, "after"));
-  if (!plan.reviewDigest || !plan.id || !complete(designChanges) || !complete(baselineChanges)
+  if (!plan.reviewDigest || !plan.id || !completeChanges(designChanges) || !completeChanges(baselineChanges)
       || !(designChanges.length || baselineChanges.length)) return null;
   assertAdoptionCurrent(plan, context);
   return adoption;
@@ -38,7 +41,7 @@ function value(label, data) {
   ]);
 }
 
-function changeSection(title, changes) {
+export function changeSection(title, changes) {
   const rows = changes.map(({ objectPath, before, after }) => element("article", { className: "migration-adoption" }, [
     element("h4", { text: objectPath }),
     element("dl", {}, [value("Before", before), value("After", after)]),
