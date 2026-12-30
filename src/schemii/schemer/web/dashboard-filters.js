@@ -87,7 +87,7 @@ export function createDashboardFilters({ signal, context, labels, loadDomainOpti
     $('filter-mode').textContent = !editablePrompts ? 'No adjustable filters.'
       : stale ? 'The dashboard needs a model update.'
       : editable ? 'Apply saves these choices for everyone.'
-      : 'Apply changes only your view.';
+      : 'Only you see these changes.';
     $('filter-guidance').textContent = draft.scopes.some(scope => scope.requirement === 'optional')
       ? 'Activate an optional filter to edit it. Turn it off again to use those values only on tiles that require it.'
       : '';

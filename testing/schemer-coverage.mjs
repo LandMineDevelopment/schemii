@@ -163,7 +163,7 @@ await offlineReport(response, async page => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
   await toggle.press('Enter');
-  await expect(filters).toContainText('Apply changes only your view');
+  await expect(filters).toContainText('Only you see these changes');
   await amount.fill('30');
   await active.press('Space');
   await apply.press('Enter');
