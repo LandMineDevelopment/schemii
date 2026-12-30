@@ -211,7 +211,7 @@ def execute_measure(
         # A consumer explicitly requested these filters, so never ignore them.
         if (
             key not in effective
-            or choice.values.keys() - plan.document["parameterValues"][key].keys()
+            or any((key, name) not in plan.scope_inputs for name in choice.values)
         ):
             raise ApiProblem(
                 422,

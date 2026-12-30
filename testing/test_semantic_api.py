@@ -176,7 +176,8 @@ class SemanticAPI(fixture.ModelFixture):
         action = select("model.executions")
         self.assertEqual((action.method, action.path, action.query), ("POST", self.execute, b""))
         self.assertEqual(
-            self.access.plan_operation.call_args.kwargs["traits"], {SessionTrait.RETAINED}
+            self.access.plan_operation.call_args.kwargs["traits"],
+            {SessionTrait.RETAINED},
         )
         for purpose in ("model.measures", "model.manifest"):
             for item, status in (("2", 409), ("0", 422), ("1&other=2", 422)):
@@ -214,20 +215,10 @@ class SemanticAPI(fixture.ModelFixture):
         self.assertEqual(by_id["rate"]["componentIds"], ["sold", "visits"])
         self.assertEqual(by_id["share"]["calculation"]["denominatorGrain"], "total")
         start = dict(id="start", type="integer", multiple=False, required=False)
+        options = [dict(id="first", inputs=[]), dict(id="since", inputs=[start])]
+        scope = dict(id="completed", kind="required", requirement="optional")
         self.assertEqual(
-            data["scopes"],
-            [
-                {
-                    "id": "completed",
-                    "kind": "required",
-                    "requirement": "optional",
-                    "rowBehavior": "require_matching",
-                    "alternatives": [
-                        {"id": "first", "inputs": []},
-                        {"id": "since", "inputs": [start]},
-                    ],
-                }
-            ],
+            data["scopes"], [dict(scope, rowBehavior="require_matching", alternatives=options)]
         )
         transfer = self.client.get(self.manifest)
         self.assertEqual(transfer.content, self.client.get(self.manifest).content)
@@ -237,27 +228,11 @@ class SemanticAPI(fixture.ModelFixture):
             dict(data, version=1, requiresRebinding=True, requiresRevalidation=True),
         )
         self.assertNotIn(self.model.id, transfer.text)
-        for private in (
-            "private",
-            "internal",
-            "Secret",
-            "Hidden",
-            "1234567",
-            "quantity",
-            "tag",
-            "lines",
-            "factKey",
-            "conditions",
-            "sourceContract",
-            "sql",
-            "connection",
-            self.connection,
-            "database",
-            "namespace",
-            "author",
-            "execution",
-            "rows",
-        ):
+        excluded = (
+            "private internal Secret Hidden 1234567 quantity tag lines factKey conditions "
+            "sourceContract sql connection database namespace author execution rows"
+        )
+        for private in [self.connection, *excluded.split()]:
             self.assertNotIn(private, response.text + transfer.text)
         self.assertEqual(self.statements, [])
         self.assertEqual(self.session.inspect_readable.call_count, 3)
@@ -402,6 +377,33 @@ class SemanticAPI(fixture.ModelFixture):
         choices.pop("region")
         _, page = self.start(dict(query, selections=choices))
         self.assertEqual(self.client.get(page).json()["rows"], [[17]])
+
+    def test_conditional_input_requires_its_own_emitted_predicate(self):
+        conditions = fixture.alternatives(
+            dict(table="sale", column="quantity", operator="gte", value=0),
+            dict(ORDER, parameterId="orderId"),
+            inputs=[dict(id="orderId", type="integer")],
+        )
+        self.rules["scopes"].append(
+            dict(
+                id="region",
+                kind="conditional",
+                requirement="optional",
+                rowBehavior="require_matching",
+                **conditions,
+            )
+        )
+        self.save(self.model, self.rules)
+        query = dict(
+            measure=dict(PIN, modelRevision=2),
+            selections={"region": {"values": {"orderId": 2}}},
+        )
+        response = self.client.post(self.execute, json=query)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["error"]["code"], "invalid_measure_scope")
+        self.assertEqual(self.statements, [])
+        _, page = self.start(dict(query, dimensions=[ORDER]))
+        self.assertEqual(self.client.get(page).json()["rows"], [[2, 5]])
 
     def test_actor_rights_and_current_readability(self):
         for actor, rights, status in (
