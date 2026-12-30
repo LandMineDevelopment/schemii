@@ -32,6 +32,13 @@ export function personalChoice(scope, selections, saved) {
   return effectiveChoice(scope, selections?.[scope.id]) !== effectiveChoice(scope, saved?.[scope.id]);
 }
 
+// Calendar eligibility depends on live column types outside the public scope.
+// A DATE becoming a timestamp can change what a fixed pair of dates means.
+function filterContract(model, scope) {
+  const windows = model.dateWindows?.filter(range => range.scopeId === scope?.id) || [];
+  return JSON.stringify([scope, windows]);
+}
+
 // Preserve personal viewer choices only while their filter contract is unchanged.
 export function refreshedSelections(previous, previousModel, next, nextModel, previousSaved) {
   const selections = structuredClone(next.selections || {});
@@ -43,7 +50,7 @@ export function refreshedSelections(previous, previousModel, next, nextModel, pr
     // Shared scopes include an opaque bindingKey for conditions and domains hidden from viewers.
     if (available && Object.hasOwn(previous.selections || {}, scope.id)
       && personalChoice(scope, previous.selections, previousSaved)
-      && JSON.stringify(previousScopes.get(scope.id)) === JSON.stringify(scope)) {
+      && filterContract(previousModel, previousScopes.get(scope.id)) === filterContract(nextModel, scope)) {
       selections[scope.id] = structuredClone(previous.selections[scope.id]);
     }
   }

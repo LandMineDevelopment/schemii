@@ -6,6 +6,12 @@
 #slicers .mf-heading { min-width: 0; }
 #slicers [aria-invalid="true"] { outline: 2px solid var(--danger); }
 #slicers .mf-help:not(.mf-scope-status) { margin: 0; }
+.calendar-presets { min-width: 0; }
+.calendar-presets summary { color: var(--accent-bright); cursor: pointer; padding-block: 6px; font-size: var(--ui-type-helper); }
+.calendar-presets summary:hover { text-decoration: underline; }
+.calendar-presets[open] summary { margin-bottom: 6px; }
+.calendar-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px 6px; }
+.calendar-shortcuts .ui-button { padding-inline: 9px; }
 #filter-coverage { padding-top: 12px; }
 #slicers:not(:empty) ~ #filter-coverage { border-top: 1px solid var(--line); margin-top: 14px; }
 #filter-guidance:not(:empty) { margin-top: 3px; }
@@ -29,4 +35,5 @@
   #tile-coverage dd { margin-top: 3px; }
   #slicers .mf-scope-toggle { min-height: 36px; }
   #slicers .mf-scope-toggle input { width: 18px; height: 18px; }
+  .calendar-presets summary { padding-block: 11px; }
 }

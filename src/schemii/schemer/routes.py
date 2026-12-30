@@ -15,6 +15,7 @@ from schemii.schemoo.domain import ParameterValuesRequest
 from schemii.schemoo.models import Contract, ScopeSelection
 from .access import owned_report_services, prepare_dashboard
 from .admission import run_native
+from .dashboard_dates import date_windows
 from .dashboard_routes import dashboard_errors
 from .dashboard_validation import maximum_tiles
 from .models import ReportQuery
@@ -258,6 +259,9 @@ def dashboard_context(dashboard_id: str, request: Request,
             else:
                 scopes = viewer_scopes(model, dashboard, catalog)
             source["definition"] = {"scopes": [viewer_control(model, scope) for scope in scopes]}
+        # Keep display hints outside the authored definition and the saved dashboard.
+        controls = source.get("definition", {}).get("scopes", [])
+        source["dateWindows"] = date_windows(model, controls, catalog)
         # Viewers use the projected tile fields and controls above. The live
         # author catalog can include unrelated readable tables and columns.
         context = {"model": source, "catalog": catalog.document if permissions["edit"] else {},
