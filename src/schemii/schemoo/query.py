@@ -20,6 +20,9 @@ class QueryPlan:
 
     statement: Statement
     document: dict
+    # Only bound inputs qualify. A conditional scope can emit a subset of
+    # its predicates while the preview retains every resolved form value.
+    scope_inputs: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass
@@ -32,6 +35,7 @@ class GeneratedQuery:
     # Never serialize the resolved source fields or dependency graph.
     scalar: bool = False
     named_measure: ResolvedMeasure | None = None
+    scope_inputs: frozenset[tuple[str, str]] = frozenset()
 
     def render(self) -> QueryPlan:
         try:
@@ -42,7 +46,7 @@ class GeneratedQuery:
             sql = self.dialect.display_sql(statement)
         except ValueError as error:
             raise ApiProblem(422, "invalid_model_query", str(error)) from error
-        return QueryPlan(statement, {**self.metadata, "sql": sql})
+        return QueryPlan(statement, {**self.metadata, "sql": sql}, self.scope_inputs)
 
 
 def validate_scalar(value: object) -> None:
@@ -109,7 +113,10 @@ def predicate(
     aliases: dict | None,
     parameters: list[object],
     dialect: AnalyticsDialect,
+    *,
+    scope_inputs: set[tuple[str, str]] | None = None,
 ):
+    before = len(parameters)
     table = aliases[item["table"]] if aliases else None
     column = exp.column(item["column"], table=table, quoted=True)
     result: exp.Expression
@@ -160,6 +167,13 @@ def predicate(
         result = operators[operator](this=column, expression=operand)
     else:
         raise ValueError("Unsupported filter operator.")
+    if (
+        scope_inputs is not None
+        and len(parameters) > before
+        and "_scope_id" in item
+        and item.get("parameterId")
+    ):
+        scope_inputs.add((item["_scope_id"], item["parameterId"]))
     return exp.or_(result, column.is_(exp.Null())) if allow_null else result
 
 

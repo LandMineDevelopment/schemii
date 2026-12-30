@@ -667,6 +667,7 @@ class _PreviewCompiler:
         self.plan = plan
         self.named_measure = named_measure
         self.effective_scopes: set[str] = set()
+        self.scope_inputs: set[tuple[str, str]] = set()
         self.parameters = [] if parameters is None else parameters
         self.validated = plan.validated
         self.model = self.validated.prepared.model
@@ -682,12 +683,11 @@ class _PreviewCompiler:
             self.outer_graph[previous].append((node, key))
 
     def compile_predicate(self, item: dict, aliases: dict | None):
-        # Validated prefilters on pruned branches never reach SQL generation.
-        if "_scope_id" in item:
-            self.effective_scopes.add(item["_scope_id"])
         if item.get("operator") == "range_contains_date":
             self.model.validate(item)
-        return predicate(item, aliases, self.parameters, self.model.dialect)
+        if "_scope_id" in item:
+            self.effective_scopes.add(item["_scope_id"])
+        return predicate(item, aliases, self.parameters, self.model.dialect, scope_inputs=self.scope_inputs)
 
     def compile_output_predicates(self, output: dict, names: dict):
         conditions = output.get("conditions", [])
@@ -926,8 +926,7 @@ class _PreviewCompiler:
             grain = f"Detail rows from {self.model.nodes[self.validated.root]['label']}"
         used_nodes = self.plan.participating | self.plan.outer
         used_relationships = [
-            self.plan.parents[node][1]
-            for node in self.plan.parents
+            link[1] for node, link in self.plan.parents.items()
             if node != self.validated.root and node in used_nodes
         ]
         required_nodes = [node for node in self.plan.parents if node in self.plan.participating]
@@ -951,4 +950,5 @@ class _PreviewCompiler:
             "warnings": warnings,
             "repetitionDiagnostics": output.repetition_diagnostics,
             "grain": grain,
-        }, scalar=output.aggregated and not output.grouping and len(fields) == 1, named_measure=self.named_measure)
+        }, scalar=output.aggregated and not output.grouping and len(fields) == 1,
+            named_measure=self.named_measure, scope_inputs=frozenset(self.scope_inputs))

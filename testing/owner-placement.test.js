@@ -133,6 +133,44 @@ test('reserve one whole stream before sending data and never resend after owner 
   assert.equal(count,1);
 });
 
+test('measure reads reserve only the model and revision before owner dispatch', async () => {
+  await requestJson('/api/v1/auth/me', {
+    fetcher: async () => Response.json({}, { headers: { 'X-Schemii-Placement': '1' } }),
+  });
+  const base = '/api/v1/schemoo/models/m/';
+  const reservation = 'c'.repeat(32);
+  const execution = { measure: { id:'sold', modelRevision:7 } };
+  for (const [suffix, purpose, item, body] of [
+    ['measures', 'model.measures'],
+    ['measures?expected_revision=7', 'model.measures', '7'],
+    ['measures/manifest?expected_revision=7', 'model.manifest', '7'],
+    ['executions', 'model.executions', undefined, execution],
+  ]) {
+    const path = base + suffix, method = body ? 'POST' : 'GET';
+    for (const placed of [true, false]) {
+      const calls = [];
+      await requestJson(path, { method, body, fetcher: async (url, options) => {
+        calls.push([url, options.method, options.body && JSON.parse(options.body)]);
+        if (url.endsWith('/placements')) {
+          return placed ? Response.json({ reservation }) : new Response(null, { status:204 });
+        }
+        assert.equal(options.headers['Query-Page'], undefined);
+        return Response.json({});
+      } });
+      assert.deepEqual(calls, [
+        ['/api/v1/common/placements', 'POST', { purpose, resource:'m', ...(item ? { item } : {}) }],
+        placed ? [`/api/v1/common/operations/${reservation}/dispatch`, 'POST', body] : [path, method, body],
+      ]);
+    }
+  }
+  const attempts = [];
+  await assert.rejects(requestJson(base + 'measures/manifest', { fetcher: async (url, options) => {
+    attempts.push([url, JSON.parse(options.body)]);
+    return Response.json({ error: { code:'invalid_revision' } }, { status:422 });
+  } }), error => error.code === 'invalid_revision');
+  assert.deepEqual(attempts, [['/api/v1/common/placements', { purpose:'model.manifest', resource:'m' }]]);
+});
+
 test('a retained tile can still request a fresh export after a title-only save', async t => {
   const { DashboardStreams } = await import('../src/schemii/schemer/web/dashboard-streams.js');
   const tile = { id:'orders.by-day é%', title:'Orders', limit:20 };

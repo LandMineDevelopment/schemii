@@ -7,7 +7,7 @@ from schemii.common.api.errors import ApiProblem
 from .calculations import MeasureGraph, ResolvedMeasure
 
 
-def _require_saved_inputs(rules: dict, selected: ResolvedMeasure) -> None:
+def require_saved_inputs(rules: dict, selected: ResolvedMeasure) -> None:
     fact = selected.fact
     alias = fact["input"]["table"]
     contract = rules.get("sourceContract") or {}
@@ -53,7 +53,7 @@ def resolve_measure(catalog, rules: dict, revision: int | None, query: dict) -> 
             "measure_unavailable",
             "This measure is unavailable. Choose a visible measure.",
         ) from error
-    _require_saved_inputs(rules, selected)
+    require_saved_inputs(rules, selected)
     fact = selected.fact
     source = fact["input"]
     if query["root"] and query["root"] != source["table"]:
@@ -95,14 +95,10 @@ def lower_measure(query: dict, selected: ResolvedMeasure) -> None:
     query["fields"].append({**source, "aggregate": fact["aggregate"]})
 
 
-def measure_metadata(
-    selected: ResolvedMeasure, selected_scopes, effective_scopes: set[str], index: int
-) -> dict:
-    """Report actual participation without copying predicates, keys or input values."""
+def measure_description(selected: ResolvedMeasure) -> dict:
+    """Public semantics shared by discovery and Explore, without source bindings."""
     measure, fact = selected.definition, selected.fact
-    metadata = {
-        key: measure[key] for key in ("id", "modelRevision", "label", "units", "displayFormat")
-    }
+    metadata = {key: measure[key] for key in ("id", "label", "units", "displayFormat")}
     if selected.calculations:
         metadata["calculation"] = {
             key: measure[key]
@@ -120,13 +116,23 @@ def measure_metadata(
     return {
         **metadata,
         "dimensions": selected.dimensions,
-        "outputIndex": index,
         "grain": {"table": fact["input"]["table"], "keyCount": len(fact["factKey"])},
+    }
+
+
+def measure_metadata(
+    selected: ResolvedMeasure, selected_scopes, effective_scopes: set[str], index: int
+) -> dict:
+    """Report actual participation without copying predicates, keys or input values."""
+    return {
+        **measure_description(selected),
+        "modelRevision": selected.definition["modelRevision"],
+        "outputIndex": index,
         "effectiveScopes": [
             {
                 "id": scope.scope["id"],
                 "alternativeId": scope.alternative["id"],
-                "requiredByMeasure": scope.scope["id"] in fact["requiredScopeIds"],
+                "requiredByMeasure": scope.scope["id"] in selected.fact["requiredScopeIds"],
             }
             for scope in selected_scopes
             if scope.scope["id"] in effective_scopes

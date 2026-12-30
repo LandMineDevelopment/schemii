@@ -89,6 +89,11 @@ function selector(path, method, body) {
   if (read && key === 'schemoo/catalog') {
     return intent('model.catalog', searchParams.get('connection_id'), searchParams.get('namespace'));
   }
+  const measures = read && /^schemoo\/models\/([^/]+)\/measures(\/manifest)?$/.exec(key);
+  if (measures) {
+    const revision = searchParams.getAll('expected_revision').at(-1);
+    return intent(measures[2] ? 'model.manifest' : 'model.measures', measures[1], revision);
+  }
   const diagram = /^schemii\/snapshot-workspaces\/([^/]+)\/comparison$/.exec(key);
   if (read && diagram) return intent('diagram.compare', diagram[1]);
   const report = /^schemer\/dashboards\/([^/]+)\/(?:tiles\/([^/]+)\/)?(context|plan|parameter-values|executions(?:\/stream)?|export)$/.exec(key);

@@ -18,6 +18,8 @@ from .models import (
     ModelDuplicate, ModelPatch, ModelSummary, ModelUpdate, PreviewCreate, PreviewUpdate,
     SavedPreview, SchemooModel,
 )
+from .semantic import discover, execute_measure
+from .semantic_models import MeasureCatalog, MeasureExecution, MeasureQuery, SemanticManifest
 from .service import (
     AssistantModelAccess, assistant_access, document, domain_query, domain_values_plan, execute_query,
     load_model, model_access, model_catalog, model_write_access, patch_model_definition, plan_explore,
@@ -153,6 +155,28 @@ def create_model_from_source(services, owner, body: CreateRequest):
 def get_model(model_id: str, request: Request, principal: Principal = Depends(get_current_principal)):
     with api_errors():
         return load_model(_services(request), principal.user_id, model_id)
+
+
+@router.get("/models/{model_id}/measures")
+def list_measures(model_id: str, request: Request, expected_revision: int | None = Query(None, ge=1),
+                  principal: Principal = Depends(get_current_principal)) -> MeasureCatalog:
+    """Discover visible named measures and calculations on one owned model."""
+    with api_errors():
+        owner = principal.user_id
+        return discover(_services(request), owner, model_id, expected_revision,
+                        worker_session_check(request, owner))
+
+
+@router.get("/models/{model_id}/measures/manifest")
+def measure_manifest(model_id: str, request: Request, expected_revision: int = Query(ge=1),
+                     principal: Principal = Depends(get_current_principal)) -> SemanticManifest:
+    """Transfer public semantics without a live model handle or source credentials."""
+    with api_errors():
+        owner = principal.user_id
+        definitions = discover(_services(request), owner, model_id, expected_revision,
+                               worker_session_check(request, owner))
+        return SemanticManifest(model_revision=definitions.model_revision, measures=definitions.measures,
+                                scopes=definitions.scopes)
 
 
 @router.post("/models/{model_id}/duplicate", response_model=SchemooModel, status_code=201)
@@ -293,10 +317,14 @@ def _execution_source(services, request, owner, model_id, body):
 
 
 @router.post("/models/{model_id}/executions", status_code=201)
-def execute_model(model_id: str, body: ExecutionRequest, request: Request, background_tasks: BackgroundTasks,
-                  principal: Principal = Depends(get_current_principal)) -> dict:
+def execute_model(model_id: str, body: ExecutionRequest | MeasureQuery, request: Request, background_tasks: BackgroundTasks,
+                  principal: Principal = Depends(get_current_principal)) -> MeasureExecution | dict:
+    """Reserve an Explore preview or a pinned consumer query on the same Stop-enabled route."""
     with api_errors():
         services = _services(request)
+        if isinstance(body, MeasureQuery):
+            return execute_measure(services, principal.user_id, model_id, body, background_tasks,
+                                   worker_session_check(request, principal.user_id))
         model, binding, check = _execution_source(services, request, principal.user_id, model_id, body)
         plan = plan_explore(services, principal.user_id, model, body.explore, expected=binding)
         return execute_query(services, principal.user_id, model, body.console_id, plan, background_tasks,
