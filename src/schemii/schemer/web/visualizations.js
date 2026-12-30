@@ -1,8 +1,8 @@
 import { element } from '#common/dom.js';
-import { createResultGrid } from './scroll-results.js';
+import { createResultGrid, updateStreamStatus } from './scroll-results.js';
 import { dimensionLabel, lineSeries, linePath, lineTicks, measureTicks } from './chart-dimensions.js';
 import { barColor, barGroups, dimensionName } from './bar-series.js';
-import { chartPreview } from './chart-preview.js';
+import { chartNotice, chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
 import { completeDrillRoles, isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
@@ -110,69 +110,92 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   if (host.dataset.timeMetric !== metric) host.dataset.timeMetric = metric;
   const selectedSeries = timeSeries(tile, metric, count);
   const series = tile.kind === 'donut' ? selectedSeries.slice(0, 1) : selectedSeries;
-  const result = chartPreview({ ...tile, measures: series }, fullResult);
+  const chart = ['bar', 'line', 'donut'].includes(tile.kind);
+  const grid = tile.kind === 'detail' || tile.kind === 'aggregate' || (chart && !compact && host.dataset.chartView === 'rows');
+  const result = grid ? fullResult : chartPreview({ ...tile, measures: series }, fullResult);
   const previous = rendered.get(host.firstElementChild);
   const group = host.dataset.barGroupIndex;
-  const grid = tile.kind === 'detail' || tile.kind === 'aggregate';
   const sameRows = previous?.result.rows === fullResult.rows;
   const reuse = sameRows && previous.tile === tile && previous.modelId === modelId
     && previous.compact === compact && previous.onDrill === onDrill && previous.metric === metric
-    && previous.group === group && (grid || previous.shown === result.rows.length);
-  const view = reuse ? previous : { tile, modelId, onDrill, compact, metric, group, count, shown: result.rows.length };
+    && previous.group === group && previous.grid === grid && (grid || previous.shown === result.rows.length);
+  const view = reuse ? previous : { tile, modelId, onDrill, compact, metric, group, count, chart, grid, shown: result.rows.length };
   view.result = fullResult;
   view.settings = settings;
   if (reuse) {
     if (grid) host.querySelector('.data-grid-viewport').updateResult(result);
   } else {
     const top = sameRows ? host.scrollTop : 0, left = sameRows ? host.scrollLeft : 0;
+    const keepToggle = sameRows && !grid && host.querySelector('.chart-view-tools button:focus');
     host.replaceChildren();
     const repetition = repetitionNotice(result.plan, { modelId });
     if (repetition) host.append(repetition);
     drawPlot(host, tile, result, view, options, series);
+    if (keepToggle) host.querySelector('.chart-view-tools button')?.focus({ preventScroll: true });
     if (top) host.scrollTop = top;
     if (left) host.scrollLeft = left;
   }
-  if (!grid && tile.kind !== 'kpi') updateNotices(host, tile, result, settings);
+  if (chart) updateNotices(host, grid ? 'rows' : tile.kind, result, settings);
   rendered.set(host.firstElementChild, view);
-  return !reuse;
 }
 
-function updateNotices(host, tile, result, { canExport, canExportCached }) {
-  const partial = result.loading || result.limitReached || result.error || result.visualTruncated;
+function updateNotices(host, kind, result, { canExport }) {
+  const text = chartNotice(kind, result, canExport);
   const donut = host.querySelector('.donut-total');
-  if (donut) donut.textContent = partial ? 'Preview' : donut.dataset.total;
+  if (donut) donut.textContent = text ? 'Preview' : donut.dataset.total;
   let notice = host.querySelector('.chart-partial-notice');
-  if (!partial) { notice?.remove(); return; }
+  if (!text) { notice?.remove(); return; }
   if (!notice) {
     notice = element('p', { className: 'chart-partial-notice' });
+    const tools = host.querySelector('.chart-view-tools');
     const warning = host.querySelector('.aggregation-warning');
-    if (warning) warning.after(notice);
+    if (tools) tools.append(notice);
+    else if (warning) warning.after(notice);
     else host.prepend(notice);
   }
-  const guidance = canExportCached ? ' Export cached rows as CSV to see all cached groups.'
-    : canExport ? ' Download full results to see a fresh snapshot.' : '';
-  const limit = result.visualTruncated ? `Chart shows the first ${result.rows.length} of ${result.cachedRows} cached groups.${guidance} ` : '';
-  const text = limit + (tile.kind === 'donut' ? 'Partial result · percentages reflect displayed groups only.' : 'Partial result · showing received groups.');
   if (notice.textContent !== text) notice.textContent = text;
 }
 
 function drawPlot(host, tile, result, view, options, series) {
   const { compact, onDrill, metric } = view;
   const redraw = focusLabel => {
-    const status = host.querySelector(':scope > .stream-progress');
     renderVisualization(host, tile, view.result, view.settings);
-    if (status) host.append(status);
+    updateStreamStatus(host, view.result, compact);
     if (focusLabel) [...host.querySelectorAll('select')].find(node => node.getAttribute('aria-label') === focusLabel)?.focus();
   };
   const drill = (row, index) => onDrill && index !== null ? () => onDrill(markSelection(tile, row, index)) : null;
-  if (tile.kind === 'detail' || tile.kind === 'aggregate') {
+  if (view.chart && !compact) {
+    const toggle = element('button', { type: 'button', className: 'ui-button', text: view.grid ? 'Back to chart' : 'View cached rows' });
+    const tools = element('div', { className: 'chart-view-tools' }, [toggle]);
+    if (view.grid) {
+      host.tabIndex = -1;
+      tools.append(element('p', { className: 'hint', text: 'Use arrows to move. Ctrl+End jumps to the last cached row. Escape returns to the chart.' }));
+    }
+    toggle.onclick = () => {
+      host.dataset.chartView = view.grid ? 'chart' : 'rows';
+      host.scrollTop = host.scrollLeft = 0;
+      redraw();
+      host.querySelector(view.grid ? '.chart-view-tools button' : 'td[tabindex="0"]').focus();
+    };
+    host.append(tools);
+  }
+  if (view.grid) {
     const grid = createResultGrid(result, (tr, rowIndex) => {
-      if (onDrill && tile.kind === 'aggregate') [...tr.querySelectorAll('td')].forEach((td, columnIndex) => {
-        if (columnIndex >= tile.dimensions.length && columnIndex < tile.dimensions.length + view.count) actionable(td, `View records for ${td.textContent}`, drill(result.rows[rowIndex], columnIndex - tile.dimensions.length));
+      if (!onDrill) return;
+      const cells = [...tr.querySelectorAll('td')], offset = tile.dimensions.length;
+      const group = cells.slice(0, offset).map((cell, index) => `${result.columns[index].name} ${cell.textContent}`);
+      cells.slice(offset, offset + view.count).forEach((td, index) => {
+        const measure = `${result.columns[offset + index].name} ${td.textContent}`;
+        actionable(td, `View records for ${[...group, measure].join(' · ')}`, drill(result.rows[rowIndex], index));
       });
     });
+    if (view.chart) grid.onkeydown = event => {
+      if (event.key === 'Escape') { event.preventDefault(); host.querySelector('.chart-view-tools button').click(); }
+    };
     if (tile.timeAnalysis && onDrill) host.append(element('p', { className: 'hint', text: 'Select a period’s base measure to see its contributing records. Comparison and running-total columns combine periods and do not drill through.' }));
-    host.append(grid); return;
+    host.append(grid);
+    view.settings.onGrid?.(grid, result);
+    return;
   }
   const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
@@ -344,7 +367,8 @@ function drawPlot(host, tile, result, view, options, series) {
         const title = svg('title'); title.textContent = `${dimensionLabel(tile, row)}: ${format(row[column])}`; mark.append(title); actionable(mark, title.textContent, drill(row, measureIndex)); chart.append(mark);
       }
       offset += fraction;
-      const entry = element('div', { className: 'donut-entry', text: `${dimensionLabel(tile, row)} · ${format(row[column])} · ${(fraction * 100).toFixed(1)}%` });
+      const percent = fraction > 0 && fraction < .001 ? '<0.1%' : `${(fraction * 100).toFixed(1)}%`;
+      const entry = element('div', { className: 'donut-entry', text: `${dimensionLabel(tile, row)} · ${format(row[column])} · ${percent}` });
       entry.style.setProperty('--series-color', barColor(index)); chartMark(entry, entry.textContent, drill(row, measureIndex)); entries.append(entry);
     });
     const text = svg('text', { x: 150, y: 156, 'text-anchor': 'middle', class: 'donut-total' }); text.dataset.total = format(total); chart.append(text);

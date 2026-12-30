@@ -3,6 +3,41 @@ import test from 'node:test';
 import { linePath, lineSeries, lineTicks, measureTicks } from '../src/schemii/schemer/web/chart-dimensions.js';
 import { completeDrillRoles, needsTileRepair, tileErrors, resultMeasureCount, visibleMeasures, drillSourceCount } from '../src/schemii/schemer/web/dashboard-state.js';
 import { timeSeries } from '../src/schemii/schemer/web/time-analysis.js';
+import { chartNotice, chartPreview } from '../src/schemii/schemer/web/chart-preview.js';
+
+test('the 2,000-mark prefix counts displayed series and keeps complete groups in query order', () => {
+  const result = { rows: Array.from({ length: 2000 }, (_, i) => [i, i]), complete: true };
+  const tile = { kind: 'line', dimensions: [{}], measures: [{}], timeAnalysis: { comparison: 'previous_period' } };
+  const preview = metric => chartPreview({ ...tile, measures: timeSeries(tile, metric) }, result);
+  assert.equal(preview('change'), result);
+  assert.equal(chartNotice('line', result, true), '');
+  result.rows.push([null, 999999]);
+  for (const [metric, size] of [['values', 1000], ['percent', 2000]]) {
+    const visible = preview(metric);
+    assert.equal(visible.rows.length, size);
+    assert.equal(visible.rows.at(-1), result.rows[size - 1]);
+    assert.equal(visible.cachedRows, 2001);
+    assert.equal(visible.visualTruncated, true);
+    assert.match(chartNotice('line', visible, true), /mark limit.*fresh query/);
+    assert.doesNotMatch(chartNotice('line', visible, false), /Server|incomplete|Download|CSV/);
+  }
+  assert.deepEqual(result.rows.at(-1), [null, 999999]);
+});
+
+test('partial groups describe query order and the donut denominator independently of the chart cap', () => {
+  const notice = state => chartNotice('donut', { rows: [[1, 3], [2, 7]], columns: [{ name: 'private.source' }], ...state }, false);
+  for (const [state, expected] of [
+    [{ loading: true }, /Loading/], [{ error: 'private.error' }, /interrupted/],
+    [{ limitReached: true, reason: 'byte_limit' }, /Server preview/],
+    [{ limitReached: true, reason: 'database_limit' }, /Database limit/],
+    [{ limitReached: true, reason: 'browser_budget' }, /Browser cache limit/],
+  ]) {
+    const text = notice(state);
+    assert.match(text, expected);
+    assert.match(text, /first 2 groups.*left to right.*ascending.*nulls last.*displayed groups/);
+    assert.doesNotMatch(text, /mark limit|private|top|Download|CSV/i);
+  }
+});
 
 test('editing another tile preserves current visible calculation pins', () => {
   const tile = { kind: 'bar', dimensions: [{ table: 'orders', column: 'region' }], measures: [],
