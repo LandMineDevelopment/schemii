@@ -229,6 +229,8 @@ def preview(viewer, path, body):
         )
         plan = tile["plan"]
         assert "sql" not in plan and "measure" not in plan
+        # The forced eligibility rule is not an offered dashboard control.
+        assert plan["filterCoverage"] == {"policyApplied": True, "prompts": []}
         (row,) = page["rows"]
         if tile["tileId"] == "kpi":
             assert plan["scalar"] and len(row) == 1
