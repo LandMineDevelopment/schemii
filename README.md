@@ -138,6 +138,21 @@ Preview row and byte limits bound each query; a shared browser budget also bound
 cached tiles and drill selections. Capped and interrupted results remain readable
 and are explicitly marked incomplete.
 
+To compare groups in Schemer, select **Pivot table** under **View & fields**.
+Choose one saved sum, count, average or distinct count. Assign a different
+dimension to each axis and optionally add a detail field to either or both.
+For example, group rows by region and city, and columns by channel and device.
+Two-level axes start with subtotals enabled. Each total uses all filtered facts
+in its group, even when a preview ends early. A distinct count can therefore
+show fewer values than the contributing records.
+
+Filter to at most 100 row groups, 32 column groups and 1,000 intersections
+before subtotals. Expand the table and use the arrow keys to move between
+cells. With drill access, press Enter on a value or total to inspect its
+records. With export access, **Download selected records** exports that same
+group. A partial preview marks unloaded cells with an ellipsis. An em dash
+in a complete matrix means the intersection had no records.
+
 To group a Schemer chart or aggregation report by time, open **View & fields**
 in the tile editor. Add a date or timestamp under **Dimensions** and choose
 **Day**, **Week**, **Month** or **Year**. Only one dimension can use calendar

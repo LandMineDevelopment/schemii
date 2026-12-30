@@ -8,8 +8,9 @@ import { aggregateChoices, fieldLabel } from '#model/model-columns.js';
 import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
 import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, dimensionLimit, isKpiMeasure, savedMeasure, pivotMeasure } from './dashboard-state.js';
-import { pivotFields } from './pivot-editor.js';
-import { distinctDrillHint, pivotSettings } from './pivot.js';
+import { pivotFields, pivotForFields } from './pivot-editor.js';
+import { pivotSettings } from './pivot-matrix.js';
+import { distinctDrillHint } from './pivot.js';
 import { measurePicker } from './tile-measures.js';
 import { fieldProblems } from './repair-state.js';
 import { comparisonEditor } from './kpi-comparison.js';
@@ -23,8 +24,8 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   current.selections ||= {};
   current.detailFields ||= [];
   current.measures ||= [];
-  const totals = pivotSettings(current.pivot) || pivotSettings();
-  if (current.kind === 'pivot') current.pivot = totals;
+  let totals = pivotSettings(current.pivot) || pivotSettings();
+  if (current.kind === 'pivot') current.pivot = pivotForFields(totals, current.dimensions.length);
   const original = JSON.stringify(current);
   const modelDraft = { ...structuredClone(model.definition), fields: [], selections: current.selections, reportFilters: current.reportFilters };
   const dialog = element('dialog', { className: 'ui-dialog tile-editor', attrs: { 'aria-label': 'Configure analytics tile' } });
@@ -46,7 +47,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     if (value === 'pivot') {
       if (current.measures.length) losses.push('inline measures');
       if (current.timeAnalysis) losses.push('time analysis');
-      if (current.dimensions.length > 2) losses.push('dimensions after the first two');
+      if (current.dimensions.length > 4) losses.push('dimensions after the first four');
     }
     if (value === 'kpi') {
       if (current.timeAnalysis) losses.push('dimensions, calendar grouping and period calculations');
@@ -73,11 +74,14 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     }
     current.kind = value;
     if (value === 'pivot') {
-      current.pivot = totals;
-      current.dimensions = current.dimensions.slice(0, 2);
+      current.dimensions = current.dimensions.slice(0, 4);
+      current.pivot = pivotForFields(totals, current.dimensions.length);
       current.measures = [];
       delete current.timeAnalysis;
-    } else delete current.pivot;
+    } else if (current.pivot) {
+      totals = current.pivot;
+      delete current.pivot;
+    }
     if (value === 'detail') { current.dimensions = []; current.measures = []; current.timeAnalysis = null; }
     if (value === 'kpi') { current.dimensions = []; current.measures = current.measures.slice(0, 1); }
     clearMissingTimeDimension();
@@ -212,7 +216,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     if (tab === 'fields') {
       if (current.kind === 'detail') body.append(element('p', { className: 'hint', text: 'Return raw joined rows using these columns. No grouping or aggregation is applied.' }), fieldList('Detail columns', 'detailFields'));
       else {
-        if (pivot) body.append(element('p', { className: 'hint', text: 'Compare a saved sum, count, average or distinct count across two different fields.' }));
+        if (pivot) body.append(element('p', { className: 'hint', text: 'Compare a saved sum, count, average or distinct count across one or two fields per axis.' }));
         else if (!stale) body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis. Additional dimensions define separate lines for each measure. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars. Additional dimensions define the series.' }));
         const picker = measurePicker(current, model, catalog, selected, () => {
           render();

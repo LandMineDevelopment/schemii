@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { expect as playwrightExpect } from '@playwright/test';
 import { offlineReport, savedModelImpact } from './schemer-fixture.mjs';
+import { labels, levelsProjection, options, projections } from './schemer-pivot-fixtures.mjs';
 
 const expect = playwrightExpect.configure({ timeout: 1500 });
 const api = '/api/v1/schemer/dashboards';
@@ -25,31 +26,16 @@ const catalog = { connectionId: 'shop', connectionRevision: 1, tables: [{ name: 
 const permissions = { edit: true, drill: true, export: true };
 const dashboard = { id: 'a', name: 'Sales overview', ownerId: 'author', modelId: 'm', modelRevision: 1, revision: 1,
   optionalFilters: [], selections: {}, tiles: [] };
-const labels = ['row', 'column', 'value', 'rowTotal', 'columnTotal', 'grandTotal', 'rowCount', 'columnCount',
-  'cellPresent', 'rowIsNull', 'columnIsNull', 'valueIsNull', 'rowTotalIsNull', 'columnTotalIsNull',
-  'grandTotalIsNull', 'oversized', 'occupiedCount'];
-const sales = [
-  ['North', 'Online', 1250, 1970, 2100], ['North', 'Retail', 720, 1970, 1170], ['North', 'Partner', 0, 1970, 450],
-  ['South', 'Retail', 450, 900, 1170], ['South', 'Partner', 450, 900, 450], ['South', null, null, 900, null],
-  [null, 'Online', 850, 850, 2100],
-];
-// Filtered facts per cell: North/Online (10 A, 10 A, 10 B), North/Retail (50 A),
-// South/Online (30 B), South/Retail (94 C). The server supplies each grain.
-const projections = {
-  sum: { cells: sales, grand: 3720 },
-  avg: { cells: [
-    ['North', 'Online', 10, 20, 15], ['North', 'Retail', 50, 20, 72],
-    ['South', 'Online', 30, 62, 15], ['South', 'Retail', 94, 62, 72],
-  ], grand: 34 },
-  count_distinct: { cells: [
-    ['North', 'Online', 2, 2, 2], ['North', 'Retail', 1, 2, 2],
-    ['South', 'Online', 1, 2, 2], ['South', 'Retail', 1, 2, 2],
-  ], grand: 3 },
-};
 const totals = { rowTotals: true, columnTotals: true, grandTotal: true };
 const queries = [], plans = [], downloads = [];
 let mode = 'complete';
 function projection(tile) {
+  if (tile.pivot.rowLevels) {
+    const result = levelsProjection(tile.pivot, mode);
+    result.plan.filterCoverage = { prompts: [], policyApplied: false };
+    if (permissions.edit) result.plan.measure = { ...tile.measure, outputIndex: 2, aggregate: 'sum' };
+    return result;
+  }
   const { rowTotals, columnTotals, grandTotal } = tile.pivot;
   const { label, aggregate } = model.definition.measures.find(item => item.id === tile.measure.id);
   const { cells, grand } = projections[aggregate];
@@ -128,6 +114,7 @@ await offlineReport(routeReport, async page => {
   const capture = async name => {
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      if (name === 'levels-editor') await editor.locator('.pivot-totals').scrollIntoViewIfNeeded();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth
         && [...document.querySelectorAll('dialog[open], .tile-editor-body, .viewer-footer, .expanded-pane-header')]
           .every(node => node.scrollWidth <= node.clientWidth + 1)), name + ' ' + width);
@@ -369,4 +356,143 @@ await offlineReport(routeReport, async page => {
   }));
   await capture('wide');
   console.log('All 32 columns with pinned headers and two-axis scrolling passed');
+
+  mode = 'complete';
+  permissions.edit = permissions.export = permissions.drill = true;
+  measure.dimensions = [...dimensions, field('city'), field('device')];
+  catalog.tables[0].columns.push({ name: 'city', family: 'text' }, { name: 'device', family: 'text' });
+  await page.reload();
+  await press('Edit Sales by channel');
+  await choose('Row detail', 'city');
+  const checked = name => editor.getByRole('checkbox', { name, exact: true });
+  await checked('Row totals').uncheck();
+  await press('Apply & run');
+  await expect(card.locator('[data-scope=rowSubtotal]')).toHaveText('10');
+  await expect(card.locator('[data-scope=rowSubtotalTotal], [data-scope=columnSubtotal]')).toHaveCount(0);
+  await expect(card.locator('[data-scope=grand]')).toHaveText('10');
+  assert.deepEqual(dashboard.tiles[0].pivot, { ...options, rowTotals: false, columnLevels: 1, columnSubtotals: false });
+  await press('Edit Sales by channel');
+  await checked('Row totals').check();
+  await checked('Row subtotals').uncheck();
+  await press('Swap rows and columns');
+  await expect(combo('Column detail')).toHaveValue(/city/);
+  await expect(checked('Column subtotals')).not.toBeChecked();
+  await expect(checked('Row subtotals')).toHaveCount(0);
+  await press('Swap rows and columns');
+  await press('Remove row detail');
+  await expect(checked('Row subtotals')).toHaveCount(0);
+  await choose('Row detail', 'city');
+  await press('Move row detail first');
+  await expect(combo('Rows')).toHaveValue(/city/);
+  await press('Move row detail first');
+  await combo('Column detail').click();
+  await expect(page.getByRole('option', { name: /city|channel|region|amount/ })).toHaveCount(0);
+  await choose('Column detail', 'device');
+  await checked('Column subtotals').uncheck();
+  await capture('levels-editor');
+  await press('Apply & run');
+  await expect(card.locator('[data-scope=rowSubtotal]')).toHaveCount(6);
+  await expect(card.locator('[data-scope=groupSubtotal]')).toHaveCount(0);
+  assert.deepEqual(dashboard.tiles[0].dimensions, ['region', 'city', 'channel', 'device'].map(field));
+  assert.deepEqual(dashboard.tiles[0].pivot, { ...options, columnSubtotals: false });
+
+  model.revision++;
+  measure.dimensions[2] = field('town');
+  catalog.tables[0].columns.push({ name: 'town', family: 'text' });
+  await page.reload();
+  await page.locator('#update-dashboard-model').press('Enter');
+  await press('Repair tiles');
+  await expect(combo('Row detail')).toBeDisabled();
+  await choose('Saved measure', 'Net sales');
+  await expect(editor).toContainText(/Replace unavailable field.*city/);
+  await expect(checked('Column subtotals')).not.toBeChecked();
+  await choose('Row detail', 'town');
+  await checked('Column subtotals').check();
+  await press('Stage changes');
+  await page.locator('.dashboard-repair').getByRole('button', { name: 'Update to v3' }).press('Enter');
+  await expect(card.locator('[data-scope=groupSubtotal]')).toHaveCount(4);
+  assert.deepEqual(dashboard.tiles[0].dimensions, ['region', 'town', 'channel', 'device'].map(field));
+  assert.deepEqual(dashboard.tiles[0].pivot, options);
+  console.log('Nested editor, independent subtotals, reordering, swap, replacement and model repair passed');
+
+  await card.press('Enter');
+  await expect(grid.locator('thead tr')).toHaveCount(3);
+  await expect(grid.locator('th[scope=rowgroup]').first()).toHaveAttribute('rowspan', '3');
+  await expect(grid.locator('th[scope=colgroup]').first()).toHaveAttribute('colspan', '3');
+  assert.ok(await grid.evaluate(table => [...table.querySelectorAll('td[headers]')].every(cell =>
+    cell.headers.split(' ').every(id => table.querySelector('th#' + id)))));
+  await expect(at('r0-c0')).toHaveAccessibleName('Region North City NULL Channel Online Device NULL 10');
+  await expect(at('rg0s-cg0s')).toHaveAccessibleName('Region North Subtotal Channel Online Subtotal 19');
+  await expect(at('rg1s-cg0s')).toHaveText('NULL');
+  await expect(at('rg0s-cg1s')).toHaveAccessibleName('No records');
+  await at('r0-c0').press('ArrowDown');
+  await expect(at('r2-c0')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(at('rg0s-c0')).toBeFocused();
+  await capture('levels');
+  const csv = await cached();
+  assert.ok(csv.includes('"rowChild","columnChild","rowSubtotal","columnSubtotal","groupSubtotal"'));
+  assert.ok(csv.includes('"rowSubtotalTotalIsNull","columnSubtotalTotalIsNull"'));
+  const north = { ...region, value: 'North' }, town = { ...region, column: 'town' }, device = { ...region, column: 'device' };
+  for (const [target, scope, chips, ...dimensions] of [
+    ['r0-c0', 'cell', 'Cell', north, town, channel, device],
+    ['r0-right', 'row', 'Row total', north, town], ['bottom-c0', 'column', 'Column total', channel, device],
+    ['rg0s-c0', 'rowSubtotal', 'Row subtotal', north, channel, device],
+    ['r0-cg0s', 'columnSubtotal', 'Column subtotal', north, town, channel],
+    ['rg0s-cg0s', 'groupSubtotal', 'Group subtotal', north, channel],
+    ['rg0s-right', 'rowSubtotalTotal', 'Row group total', north],
+    ['bottom-cg0s', 'columnSubtotalTotal', 'Column group total', channel],
+  ]) {
+    const body = selection(scope, ...dimensions);
+    await at(target).press('Enter');
+    await expect(dialog.locator('.drill-body table')).toContainText('18');
+    await expect(dialog.locator('#drill-scope')).toContainText(chips);
+    assert.deepEqual(await dialog.locator('#drill-scope span').allTextContents(), dimensions.map(d =>
+      ({ region: 'Region', town: 'City', channel: 'Channel', device: 'Device' })[d.column]
+        + (d.value === null ? ' is NULL' : ' = ' + JSON.stringify(d.value))));
+    assert.deepEqual(queries.at(-1), body);
+    await press('Show detail SQL');
+    await expect(page.locator('.sql-dialog')).toContainText('SELECT id');
+    assert.deepEqual(plans.at(-1), body);
+    await press('Close SQL');
+    await checkDownload('Download selected records', body);
+    await press('Close details');
+    await expect(at(target)).toBeFocused();
+  }
+  console.log('Nested NULL children, grouped drill chips, SQL, cached CSV and scoped fresh exports passed');
+  permissions.edit = false;
+  mode = 'partial';
+  await page.reload();
+  await expect(card).toContainText('Partial preview');
+  await card.press('Enter');
+  await expect(at('r2-c2')).toHaveAccessibleName('Not loaded');
+  await expect(at('rg0s-c2')).toHaveText('5');
+  await expect(at('rg0s-cg0s')).toHaveText('19');
+  await capture('levels-partial');
+  await at('rg0s-cg0s').press('Enter');
+  await expect(dialog.locator('.drill-body table')).toContainText('18');
+  await capture('levels-detail');
+  await checkDownload('Download selected records', selection('groupSubtotal', north, channel));
+  await press('Close expanded tile');
+  mode = 'wide';
+  await press('Refresh dashboard');
+  await expect(card).toContainText('30 rows × 32 columns');
+  await card.press('Enter');
+  await at('r0-c0').press('Control+End');
+  await expect(at('bottom-right')).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowLeft');
+  await expect(at('rg5s-cg7s')).toBeFocused();
+  await capture('levels-wide');
+  assert.ok(await grid.evaluate(table => {
+    const bounds = table.parentElement.getBoundingClientRect(), head = table.tHead.getBoundingClientRect();
+    const parent = table.querySelector('tbody:last-of-type th[scope=rowgroup]').getBoundingClientRect();
+    const inner = table.querySelector('tbody:last-of-type .pivot-inner').getBoundingClientRect();
+    const cell = document.activeElement.getBoundingClientRect();
+    return Math.abs(head.top - bounds.top) <= 2 && Math.abs(parent.left - bounds.left) <= 2
+      && Math.abs(inner.left - parent.right) <= 2 && cell.left >= inner.right - 1 && cell.top >= head.bottom - 1;
+  }));
+  await page.keyboard.press('Control+Home');
+  await expect(at('r0-c0')).toBeFocused();
+  console.log('Partial group totals, shared-view export, pinned multilevel headers and keyboard scrolling passed');
 });

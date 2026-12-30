@@ -1,7 +1,7 @@
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { sourceChanged } from './dashboard-refresh.js';
 import { needsTileRepair, TILE_TYPES } from './dashboard-state.js';
-import { pivotSettings } from './pivot.js';
+import { pivotSettings } from './pivot-matrix.js';
 
 export const omissions = 'Private IDs, names, notes, units, connections, credentials, grants, SQL, samples, results, execution IDs, filter values, defaults, selections and KPI reference values.';
 export const instructions = 'Map each local reference to the destination model, fields, filters and measures. Restore values and labels, review rules and totals, reauthorize access and save a new dashboard.';

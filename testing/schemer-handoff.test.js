@@ -124,3 +124,18 @@ test('Refuse stale, unavailable or ambiguous bindings and unrecognized output va
     assert.throws(() => dashboardHandoff(context), String(change));
   }
 });
+
+test('nested pivot handoff preserves only the ordered bindings and independent totals', () => {
+  const context = fixture(), measure = context.model.definition.measures[0], tile = context.dashboard.tiles[6];
+  const [region, date] = measure.dimensions;
+  const city = { ...region, column: 'private-city' }, channel = { ...region, column: 'private-channel' };
+  measure.dimensions = [region, date, city, channel];
+  tile.dimensions = [date, channel, region, city];
+  tile.pivot = { ...tile.pivot, rowLevels: 2, columnLevels: 2, rowSubtotals: false };
+  const file = dashboardHandoff(context);
+  assert.deepEqual(file.tiles[6].pivot, { ...tile.pivot, columnSubtotals: true });
+  assert.deepEqual(file.tiles[6].dimensions, [1, 3, 0, 2].map(i => file.measures[0].dimensions[i]));
+  assert.doesNotMatch(JSON.stringify(file), /private-/);
+  tile.pivot.columnLevels = 1;
+  assert.throws(() => dashboardHandoff(context));
+});
