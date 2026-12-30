@@ -120,7 +120,14 @@ async function exercise(page, product, width) {
     const directory = process.env.SCHEMII_SCREENSHOTS;
     if (!directory) return;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    await page.screenshot({ path: `${directory}/${product}-${width}-${name}.png`, animations: "disabled" });
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const path = `${directory}/${product}-${width}-${name}`;
+    const first = await page.screenshot({ path: `${path}.png`, animations: "disabled" });
+    const second = await page.screenshot({ path: `${path}-second.png`, animations: "disabled" });
+    assert.ok(first.equals(second), `Unstable ${name} at ${width}px in ${product}`);
   };
   async function openPermissions(pointer = false) {
     if (pointer) await permissions.click();
