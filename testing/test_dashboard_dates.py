@@ -51,6 +51,7 @@ class CalendarWindowTest(unittest.TestCase):
     def test_context_projects_only_authorized_ids_outside_the_definition(self):
         def context(edit, include):
             services = Mock()
+            services.admin_config.console.maximum_statements_per_run = 7
             with (
                 patch.object(routes, "prepare_dashboard", return_value=(self.dashboard, services, {"edit": edit})),
                 patch.object(service, "load_model_with_profile", return_value=(self.model, Mock(id=self.model.connection_id))),
@@ -65,6 +66,7 @@ class CalendarWindowTest(unittest.TestCase):
             for include in (True, False):
                 result = context(edit, include)
                 self.assertEqual(result["model"]["dateWindows"], self.expected)
+                self.assertEqual(result.get("maximumTiles"), 7 if edit else None)
                 self.assertNotIn("dateWindows", result["model"]["definition"])
                 if not edit:
                     self.assertEqual(result["model"]["definition"], {"scopes": self.public})
