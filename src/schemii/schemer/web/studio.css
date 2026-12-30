@@ -254,6 +254,11 @@ dialog::backdrop { background: rgb(1 7 14 / 72%); }
 .ui-dialog__actions .error-message { flex: 1; font-size: 12px; }
 .dashboard-dialog { width: min(500px, calc(100vw - 24px)); overflow: auto; }
 .dialog-form { padding: 20px; display: grid; gap: 18px; }
+.dashboard-handoff .ui-dialog__head p { margin-top: 4px; }
+.dashboard-handoff section p { margin-top: 4px; color: var(--muted); line-height: 1.55; }
+.dashboard-handoff [role=status]:empty { display: none; }
+.dashboard-handoff [role=status] { color: var(--accent-bright); }
+.dashboard-handoff .ui-dialog__actions button { min-height: 40px; }
 .stack { display: grid; gap: 6px; font-size: 12px; min-width: 0; color: var(--muted); }
 input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; padding: 7px 10px; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
 :where(input:not([type=checkbox]), select, textarea):focus-visible { outline: 2px solid var(--faint); outline-offset: -1px; box-shadow: none; }

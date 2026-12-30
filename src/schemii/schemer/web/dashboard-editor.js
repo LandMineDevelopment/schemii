@@ -3,9 +3,12 @@ import { lostAccess } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
 import { currentAccount } from '#common/accounts-session.js';
-import { createIconButton } from '#common/ui.js';
+import { createIconButton, downloadContent } from '#common/ui.js';
 import { confirmAction } from '#common/confirmation.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
+import { sameDocument } from '#model/model-state.js';
+import { dashboardHandoff, instructions, omissions } from './dashboard-handoff.js';
+import { sourceChanged } from './dashboard-refresh.js';
 import { newTile, dashboardUpdate, modelRevisionPatch, needsTileRepair } from './dashboard-state.js';
 import { openDashboardRepair, reviewingDashboard } from './dashboard-repair.js';
 import { openTileEditor } from './tile-editor.js';
@@ -298,6 +301,68 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     dialog.onclose = () => dialog.remove(); document.body.append(dialog); dialog.showModal();
   }
 
+  function handoffDashboard() {
+    const { dashboard, model } = report;
+    if (!dashboard || report.editable !== true || report.saving || needsUpdate()) return;
+    const dialog = element('dialog', { className: 'ui-dialog dashboard-dialog dashboard-handoff',
+      attrs: { 'aria-labelledby': 'handoff-title' } });
+    const close = () => dialog.close();
+    const cancel = element('button', { type: 'button', className: 'ui-button', text: 'Cancel' });
+    const download = element('button', { type: 'button', className: 'ui-button primary', text: 'Download JSON' });
+    const status = element('p', { attrs: { role: 'status' } });
+    const block = (title, text) => element('section', {}, [element('h3', { text: title }), element('p', { text })]);
+    const count = dashboard.tiles.length;
+    dialog.append(
+      element('header', { className: 'ui-dialog__head' }, [
+        element('div', {}, [
+          element('h2', { text: 'Dashboard handoff', attrs: { id: 'handoff-title' } }),
+          element('p', { className: 'hint', text: `Saved revision ${dashboard.revision} · Model v${model.revision} · ${count} ${count === 1 ? 'tile' : 'tiles'}` }),
+        ]), closeButton('Close dashboard handoff', close),
+      ]),
+      element('div', { className: 'dialog-form' }, [
+        block('Configuration only', 'Tile order, charts, field references, measures and filter structure. Downloading runs no queries and saves no changes.'),
+        block('Left out', omissions),
+        block('Before use', instructions),
+        status,
+      ]),
+      element('footer', { className: 'ui-dialog__actions' }, [cancel, download]),
+    );
+    const controller = new AbortController();
+    const current = () => dialog.open && !document.hidden && !signal.aborted && !report.saving
+      && report.editable === true && report.dashboard === dashboard && report.model === model;
+    dialog.onclose = () => { controller.abort(); dialog.remove(); };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && download.disabled) close();
+    }, { signal: controller.signal });
+    cancel.onclick = close;
+    download.onclick = async () => {
+      if (download.disabled || !current()) return;
+      download.disabled = true;
+      status.textContent = 'Checking the saved revision and your access…';
+      try {
+        const context = await report.readContext(dashboard.id, controller.signal);
+        if (!current()) return close();
+        // The context endpoint checks owner edit rights again on delivery.
+        // A CSV grant alone must never allow the configuration download.
+        report.verifyContext(context);
+        if (model.connectionOwnerId !== context.model.connectionOwnerId || !sameDocument(model.definition, context.model.definition)
+          || !sameDocument(report.catalog.relationships, context.catalog.relationships)) throw sourceChanged();
+        const file = dashboardHandoff(context);
+        downloadContent(JSON.stringify(file, null, 2), 'dashboard-configuration.json', 'application/json');
+        close();
+      } catch (error) {
+        if (!current()) return close();
+        if (lostAccess(error)) return revoke(error);
+        status.textContent = error.busy ? 'Reports are busy. Try again shortly.'
+          : 'Could not prepare the configuration. Try again or refresh and review the saved dashboard.';
+        download.disabled = false;
+        download.focus();
+      }
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
   async function deleteDashboard() {
     const item = report.dashboard;
     await confirmAction({ title: 'Delete dashboard?', message: `Delete “${item.name}” and its tiles?`, details: 'The Schemoo model is kept.', confirmLabel: 'Delete dashboard', onConfirm: async () => {
@@ -313,6 +378,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   }
   $('rename-dashboard').addEventListener('click', () => dashboardDialog('rename'), { signal });
   $('duplicate-dashboard').addEventListener('click', () => dashboardDialog('duplicate'), { signal });
+  $('handoff-dashboard').addEventListener('click', handoffDashboard, { signal });
   $('delete-dashboard').addEventListener('click', deleteDashboard, { signal });
   $('add-tile').addEventListener('click', () => { if (report.dashboard && hasRoom()) editTile(newTile()); }, { signal });
   $('manage-dashboard-filters').addEventListener('click', manageDashboardFilters, { signal });
