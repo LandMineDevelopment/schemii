@@ -22,6 +22,7 @@ from schemii.schemer.tile_queries import (
 from testing.test_calculated_measures import calculation
 from testing.test_dashboard_measures import (
     DashboardFixture,
+    INLINE,
     INPUT,
     KPI,
     POINT,
@@ -123,6 +124,33 @@ class DashboardCalculationTest(DashboardFixture):
         self.assertAlmostEqual(rows["East"], (1 / 2) / (10 / 92))
         self.assertAlmostEqual(rows["West"], (9 / 90) / (10 / 92))
         self.assertIsNone(rows["Zero"])
+
+    def test_viewer_kpi_presentation_uses_only_the_selected_output(self):
+        self.rules["calculations"][0]["units"] = "orders per visit"
+        self.publish()
+        reference = dict(kind="baseline", value="0.20", favorable="higher")
+        for tile, units, style, selection in (
+            (KPI, "pieces", "number", POINT),
+            (dict(RATE, comparison=reference), "orders per visit", "percent",
+             dict(POINT, componentIndex=0)),
+        ):
+            saved = self.save_tiles(dict(tile, detailFields=[INPUT]))
+            plan = self.plan(saved).document
+            expected = dict(units=units, displayFormat=style)
+            self.assertEqual({k: plan["measure"][k] for k in expected}, expected)
+            for drill in (False, True):
+                shared = streaming.viewer_plan(plan, can_drill=drill)
+                self.assertEqual(shared["kpiPresentation"], expected)
+                for hidden in (
+                    "measure", "modelRevision", "componentIds", "effectiveScopes",
+                    "visits_private", "quantity", "tenant", "sql", saved.model_id,
+                ):
+                    self.assertNotIn(hidden, str(shared))
+            detail = self.plan(saved, selection=selection)
+            self.assertNotIn("kpiPresentation", streaming.viewer_plan(detail.document))
+        for tile in (INLINE, GROUPED):
+            plan = self.plan(self.save_tiles(tile))
+            self.assertNotIn("kpiPresentation", streaming.viewer_plan(plan.document))
 
     def test_nested_roles_preserve_leaf_nulls_equal_facts_and_filtered_totals(self):
         db = self.facts()

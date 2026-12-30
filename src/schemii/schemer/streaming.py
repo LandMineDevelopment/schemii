@@ -44,13 +44,18 @@ def viewer_plan(plan, *, can_drill=False):
         "outputLabels", "rowLimit", "grain", "scalar", "drillAvailable", "drill",
         "timeAnalysis", "timeDimensionIndex", "computedOutputs", "filterCoverage"
     ) if key in plan}
-    if plan.get("measure", {}).get("calculation"):
-        if plan["measure"]["outputIndex"]:
+    measure = plan.get("measure", {})
+    if plan.get("scalar") is True and measure.get("outputIndex") == 0:
+        # Schemer marks only proven KPIs as scalar. Keep the saved pin,
+        # inputs and calculation graph out of the viewer response.
+        result["kpiPresentation"] = {key: measure[key] for key in ("units", "displayFormat")}
+    if measure:
+        if measure["outputIndex"] and not plan.get("timeAnalysis"):
             # The compiler's grouping description contains internal model aliases.
             result["grain"] = "Grouped by the displayed dimensions"
         if not can_drill:
             result["drillAvailable"] = False
-        elif "drillComponents" in plan:
+        elif measure.get("calculation") and "drillComponents" in plan:
             result["drillComponents"] = [
                 {key: item[key] for key in ("componentIndex", "label", "role", "grain")}
                 for item in plan["drillComponents"]

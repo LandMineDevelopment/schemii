@@ -184,6 +184,11 @@ class DashboardMeasuresTest(DashboardFixture):
             planning=planning,
         )[1]
         self.assertEqual(total.document["measure"]["outputIndex"], 1)
+        projected = streaming.viewer_plan(total.document)
+        self.assertFalse(projected["drillAvailable"])
+        self.assertEqual(projected["grain"], "Grouped by the displayed dimensions")
+        self.assertNotIn("measure", projected)
+        self.assertTrue(streaming.viewer_plan(total.document, can_drill=True)["drillAvailable"])
         self.assertEqual(total.document["parameterValues"], {"completed": {"start": 4}})
         self.assertNotIn("tag", total.document["outerNodes"])
         point = dict(POINT, dimensions=[dict(REGION, value=None)])

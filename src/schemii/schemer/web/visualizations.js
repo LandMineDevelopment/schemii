@@ -6,7 +6,7 @@ import { chartNotice, chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
 import { completeDrillRoles, isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
-import { compareKpi, comparisonSummary } from './kpi-comparison.js';
+import { compareKpi, comparisonSummary, savedKpiValue } from './kpi-comparison.js';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
 const numeric = value => value !== null && value !== '' && Number.isFinite(Number(value));
@@ -73,7 +73,7 @@ function kpiMessage(tile, result, count) {
   if (result.loading || result.hasMore) return 'Waiting for the complete KPI…';
   if (!result.complete) return 'The KPI is incomplete. Refresh to try again.';
   if (result.plan?.scalar !== true || !isKpiMeasure(tile, count)) return kpiGuidance;
-  if (tile.comparison && Boolean(tile.measure) !== Boolean(result.plan.measure)) {
+  if (Boolean(tile.measure) !== Boolean(result.plan.measure)) {
     return 'The result does not match this KPI. Refresh the dashboard.';
   }
   if (!result.rows.length) return '';
@@ -200,13 +200,22 @@ function drawPlot(host, tile, result, view, options, series) {
   const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
     const raw = result.rows[0][0], name = result.columns[0].name;
-    const comparison = tile.comparison && compareKpi(raw, tile.comparison);
-    // Text extrema and exact decimal strings must retain their original digits.
+    const saved = result.plan.measure ?? result.plan.kpiPresentation;
+    const presentation = !tile.measures?.length && saved?.displayFormat ? saved : null;
+    const comparison = tile.comparison && compareKpi(raw, tile.comparison, presentation);
     const text = tile.comparison ? comparison?.actual ?? (raw === null ? 'NULL' : 'Unavailable')
+      : presentation ? savedKpiValue(raw, presentation)
       : typeof raw === 'number' ? format(raw) : label(raw);
-    const value = element('div', { className: 'kpi-value' }, [element('strong', { text }), element('span', { text: name })]);
-    chartMark(value, tile.comparison ? `View contributing records for ${name}, ${text}` : 'View contributing records', drill(result.rows[0], 0));
-    host.append(tile.comparison ? comparisonSummary(value, tile.comparison, comparison) : value);
+    const units = presentation?.units?.trim();
+    const caption = units && !(presentation.displayFormat === 'percent' && units === '%') ? name + ' · ' + units : name;
+    const value = element('div', { className: 'kpi-value' }, [element('strong', { text }), element('span', { text: caption })]);
+    if (presentation) {
+      value.classList.add('saved-kpi');
+      value.style.setProperty('--kpi-length', Math.max(1, text.length));
+    }
+    const action = tile.comparison || presentation ? `View contributing records for ${caption}, ${text}` : 'View contributing records';
+    chartMark(value, action, drill(result.rows[0], 0));
+    host.append(tile.comparison ? comparisonSummary(value, tile.comparison, comparison, presentation) : value);
     return;
   }
   if (tile.timeAnalysis && options.length > 1) {

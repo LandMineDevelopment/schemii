@@ -200,6 +200,9 @@ svg .drill-mark:is(:hover,:focus-visible,[aria-pressed=true]) { filter: brightne
 .donut-total { fill: var(--text); font: 600 24px var(--font-sans); }
 .kpi-value { display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; gap: 6px; text-align: center; overflow-wrap: anywhere; }
 .kpi-value strong { font-size: clamp(36px, 4vw, 64px); color: var(--accent-bright); font-variant-numeric: tabular-nums; font-weight: 580; letter-spacing: -.04em; }
+/* Fit exact decimals to the card at about 0.6em per digit. Very long values can still wrap. */
+.kpi-value.saved-kpi { container-type: inline-size; }
+.saved-kpi strong { font-size: clamp(18px, 160cqi / var(--kpi-length), clamp(36px, 4vw, 64px)); line-height: 1.15; }
 .kpi-value span { color: var(--muted); }
 .kpi-summary { width: min(100%, 36rem); margin: auto; text-align: center; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .kpi-summary .kpi-value { padding-block: 4px 14px; }
