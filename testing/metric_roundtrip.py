@@ -67,6 +67,7 @@ def model_request(catalog):
         denominatorId="visits",
         denominatorGrain="group",
         filterScope="filtered",
+        units="units per visit",
         displayFormat="percent",
     )
     relative = dict(
@@ -234,8 +235,12 @@ def preview(viewer, path, body):
         (row,) = page["rows"]
         if tile["tileId"] == "kpi":
             assert plan["scalar"] and len(row) == 1
+            assert plan["kpiPresentation"] == {
+                "units": "units per visit", "displayFormat": "percent"
+            }
             ratio(row[0], WEIGHTED)
         else:
+            assert "kpiPresentation" not in plan
             assert plan["rowLimit"] == 1 and row[:-1] == ["East"]
             ratio(row[-1], 1 / 2 if tile["tileId"] == "grouped" else (1 / 2) / WEIGHTED)
     return start["tiles"][-1]["plan"]["drillComponents"]
