@@ -10,6 +10,7 @@ import { installProductNavigation } from "#common/product-navigation.js";
 import { createModelAssistant } from "#common/model-assistant.js";
 import { initializeExposureFromPreview } from "./model-state.js";
 import { createModelSession } from "./model-session.js";
+import { reviewModelImpact } from "./model-impact.js";
 import { createModelGraph } from "./model-graph.js";
 import { previewOutputs } from "./preview-state.js";
 import { createPreviewValidation } from "./preview-validation.js";
@@ -17,7 +18,14 @@ import { createPreviewValidation } from "./preview-validation.js";
 const $ = id => document.getElementById(id);
 const lifetime = new AbortController();
 const { signal } = lifetime;
-const session = createModelSession();
+const session = createModelSession({
+  async reviewDefinition(model, definition, reviewSignal) {
+    $("draft-status").textContent = "Checking model impact…";
+    const approved = await reviewModelImpact(model, definition, reviewSignal);
+    if (approved && !reviewSignal.aborted) syncDraft();
+    return approved;
+  },
+});
 let busy = false, saving = false, needsSave = false;
 const name = () => $("model-name").value.trim();
 const dirty = () => session.dirty(name()) || !!document.querySelector(".measure-editor[open][data-modified]");
@@ -105,6 +113,7 @@ const assistant = createModelAssistant({
       return "Your first model is open. Continue building it in this conversation.";
     }
     if (id !== model?.id) return;
+    session.cancelReview();
     if (operations?.length && operations.every(item => ["create_preview", "update_preview", "delete_preview"].includes(item.operation))) {
       if (previewLibrary.isPending()) return "Saved previews changed. Refresh the preview list after your current operation finishes.";
       await previewLibrary.load(id, false);
@@ -201,11 +210,20 @@ async function loadConfirmedModel(id, options = {}) {
 async function saveModel() {
   if (!session.model || blocked() || previewLibrary.isPending()) return;
   if (!$("model-name").value.trim()) { showError("Give the model a name before saving."); $("model-name").focus(); return; }
-  saving=true; $("workbench").inert=true; $("model-name").disabled=true; syncDraft(); showError();
+  saving=true; $("workbench").inert=true; $("model-name").disabled=true; syncDraft();
   validation.cancel();
+  let cancelled = false;
   try {
     const renewed = await session.save(name());
     if (signal.aborted) return;
+    if (renewed === null) {
+      cancelled = true;
+      if (session.model && !session.opening && !session.conflicted) {
+        void validation.schedule(session.model, session.draft, true, session.definitionDirty(name()));
+      }
+      return;
+    }
+    showError();
     if (renewed) {
       graph.savedDraft(session.draft);
       session.captureLayout();
@@ -229,11 +247,13 @@ async function saveModel() {
       $("workbench").inert = false;
       $("model-name").disabled = false;
       syncDraft();
+      if (cancelled) $("save-model").focus({ preventScroll: true });
     }
   }
 }
 
 $("model-name").oninput = () => {
+  session.cancelReview();
   setModelName($("model-name").value);
   if (needsSave !== session.definitionDirty(name())) {
     if (session.draft?.measure) return changed({ nameOnly: true, immediate: true });
@@ -280,7 +300,9 @@ window.addEventListener("beforeunload", event => {
   if (dirty()) { event.preventDefault(); event.returnValue = ""; }
 });
 let paused;
+window.addEventListener("schemii:sessionchange", session.cancelReview, { signal });
 window.addEventListener("pagehide", event => {
+  session.cancelReview();
   if (event.persisted) {
     paused = validation.pending && session.draft;
     validation.cancel();

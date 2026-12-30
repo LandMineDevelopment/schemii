@@ -1,4 +1,5 @@
 @import url("/assets/common/query-plan.css");
+@import url("./model-impact.css");
 
 :root {
   --model-bg: rgb(var(--purple-rgb), .14);

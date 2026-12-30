@@ -1,0 +1,30 @@
+.model-impact[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: min(620px, calc(100vw - 24px));
+}
+.model-impact .ui-dialog__head small { color: var(--purple); }
+.model-impact .ui-dialog__actions { flex-wrap: wrap; }
+.model-impact .ui-dialog__actions .ui-button { min-height: 40px; white-space: normal; }
+.model-impact .ui-dialog__actions button:first-child { margin-right: auto; }
+.impact-details { padding: 16px 18px; line-height: 1.5; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.impact-details:empty { display: none; }
+.impact-details:focus-visible { outline-offset: -2px; }
+.impact-details p { margin: 0; }
+.impact-details p + .warning { margin-top: 12px; }
+.impact-details section { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+.impact-details h3 { margin: 0; font-size: 15px; }
+.impact-details a { color: var(--blue); text-underline-offset: 3px; }
+.impact-details h4 { margin: 16px 0 0; font-size: var(--ui-type-body); }
+.impact-details ul { list-style: none; padding: 0; margin: 0; }
+.impact-details li { margin-top: 10px; padding-left: 12px; border-left: 2px solid var(--kind); --kind: var(--warning); }
+.impact-details li[data-kind="repair"] { --kind: var(--danger); }
+.impact-details li[data-kind="rename"] { --kind: var(--green); }
+.impact-details li[data-kind="repin"] { --kind: var(--purple); }
+.impact-details strong { margin-right: 10px; font-size: var(--ui-type-label); color: var(--kind); }
+.impact-details code { font: 12px var(--font-mono); color: var(--muted); }
+@media (max-width: 480px) {
+  .impact-details { padding: 14px; }
+  .model-impact .ui-dialog__actions { padding-inline: 10px; }
+  .model-impact .ui-dialog__actions .ui-button { padding-inline: 9px; }
+}

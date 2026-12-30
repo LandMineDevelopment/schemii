@@ -23,23 +23,34 @@ export async function editor(t, { tables = [table("notes", ["id", "title"])], re
     actions: ["inspect_readable", "model_read", "explain"],
   };
   const calls = [], errors = [];
-  const api = { catalog, connection, models: [], calls, providers: [], validate: () => ({
-    json: { usedRelationships: [], grain: "Detail rows", sql: "SELECT id FROM notes", warnings: [] },
-  }) };
+  const api = { catalog, connection, models: [], calls, providers: [],
+    capabilities: ["schemoo:access", "schemer:access", "schemer:author"],
+    impact: ({ expectedRevision }) => ({ json: {
+      modelId: "current", modelRevision: expectedRevision, targetRevision: expectedRevision + 1,
+      dashboardCoverage: "complete", previewCoverage: "complete", dashboards: [], previews: [],
+    } }),
+    validate: () => ({
+      json: { usedRelationships: [], grain: "Detail rows", sql: "SELECT id FROM notes", warnings: [] },
+    }),
+  };
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => expect(errors).toEqual([]));
   const sources = {
     "/assets/common/": "src/schemii/common/web/assets/", "/schemoo-assets/": "src/schemii/schemoo/web/",
     "/assets/": "src/schemii/schemii/web/assets/",
   };
-  await page.route("**/*", route => {
+  await page.route("**/*", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
     if (path === "/schemoo") return route.fulfill({ path: "src/schemii/schemoo/web/index.html" });
     for (const [prefix, root] of Object.entries(sources)) {
       if (path.startsWith(prefix)) return route.fulfill({ path: root + path.slice(prefix.length) });
     }
     const send = json => route.fulfill({ json });
-    if (path.endsWith("/auth/me")) return send({ user: { username: "tester" }, capabilities: ["schemoo:access"] });
+    if (path.endsWith("/auth/me")) return send({ user: { username: "tester" }, capabilities: api.capabilities });
+    if (request.method() === "POST" && path === "/api/v1/schemer/dashboards/models/current/impact") {
+      calls.push("POST /models/current/impact");
+      return route.fulfill(await api.impact(request.postDataJSON()));
+    }
     if (path.endsWith("/connections/discovery")) return send({ connections: [connection] });
     if (path.endsWith("/connections")) return send({ connections: [profile] });
     if (path.endsWith("/ai/status")) return send({ providers: api.providers });
