@@ -1,9 +1,29 @@
+export const labels = ['row', 'column', 'value', 'rowTotal', 'columnTotal', 'grandTotal', 'rowCount', 'columnCount',
+  'cellPresent', 'rowIsNull', 'columnIsNull', 'valueIsNull', 'rowTotalIsNull', 'columnTotalIsNull',
+  'grandTotalIsNull', 'oversized', 'occupiedCount'];
+const sales = [
+  ['North', 'Online', 1250, 1970, 2100], ['North', 'Retail', 720, 1970, 1170], ['North', 'Partner', 0, 1970, 450],
+  ['South', 'Retail', 450, 900, 1170], ['South', 'Partner', 450, 900, 450], ['South', null, null, 900, null],
+  [null, 'Online', 850, 850, 2100],
+];
+// Filtered facts per cell: North/Online (10 A, 10 A, 10 B), North/Retail (50 A),
+// South/Online (30 B), South/Retail (94 C). The server supplies each grain.
+export const projections = {
+  sum: { cells: sales, grand: 3720 },
+  avg: { cells: [
+    ['North', 'Online', 10, 20, 15], ['North', 'Retail', 50, 20, 72],
+    ['South', 'Online', 30, 62, 15], ['South', 'Retail', 94, 62, 72],
+  ], grand: 34 },
+  count_distinct: { cells: [
+    ['North', 'Online', 2, 2, 2], ['North', 'Retail', 1, 2, 2],
+    ['South', 'Online', 1, 2, 2], ['South', 'Retail', 1, 2, 2],
+  ], grand: 3 },
+};
+
 // Shared offline frames for the Node projection and mounted dashboard checks.
 // Parents interleave and share child names. Each tuple has its own totals.
 const fields = ['rowChild', 'columnChild', 'rowSubtotal', 'columnSubtotal', 'groupSubtotal', 'rowSubtotalTotal', 'columnSubtotalTotal'];
-const outputLabels = ['row', 'column', 'value', 'rowTotal', 'columnTotal', 'grandTotal', 'rowCount', 'columnCount',
-  'cellPresent', 'rowIsNull', 'columnIsNull', 'valueIsNull', 'rowTotalIsNull', 'columnTotalIsNull',
-  'grandTotalIsNull', 'oversized', 'occupiedCount', ...fields, ...fields.map(field => field + 'IsNull')];
+const outputLabels = [...labels, ...fields, ...fields.map(field => field + 'IsNull')];
 const columns = outputLabels.map(name => ({ name }));
 export const options = { rowTotals: true, columnTotals: true, grandTotal: true, rowLevels: 2, columnLevels: 2,
   rowSubtotals: true, columnSubtotals: true };

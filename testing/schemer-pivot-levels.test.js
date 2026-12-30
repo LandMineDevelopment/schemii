@@ -4,7 +4,7 @@ import { needsTileRepair, resultMeasureCount, tileErrors } from '../src/schemii/
 import { sameQuery } from '../src/schemii/schemer/web/dashboard-refresh.js';
 import { pivotMatrix, pivotSelection, pivotSettings } from '../src/schemii/schemer/web/pivot.js';
 import { pivotForFields } from '../src/schemii/schemer/web/pivot-editor.js';
-import { levelsProjection, options } from './schemer-pivot-levels.mjs';
+import { levelsProjection, options } from './schemer-pivot-fixtures.mjs';
 
 const field = column => ({ table: 'sales', column, aggregate: 'none' });
 const dimensions = ['region', 'city', 'channel', 'device'].map(field);
@@ -111,5 +111,21 @@ test('each subtotal drill carries exactly the ordered dimensions at that grain',
     assert.deepEqual(pivotSelection(tile, pivotScope, values.slice(0, 2), values.slice(2)), {
       pivotScope, measureIndex: 0, dimensions: indices.map(i => ({ table: 'sales', column: dimensions[i].column, value: values[i] })),
     });
+  }
+});
+
+test('nested author previews use the returned aggregate even when only one leaf is cached', () => {
+  for (const aggregate of ['avg', 'count_distinct']) {
+    const measure = { ...saved, aggregate, additivity: 'non_additive' };
+    assert.deepEqual(tileErrors(tile, { ...model, definition: { measures: [measure] } }), []);
+    const result = levelsProjection(options, 'partial');
+    result.plan.measure = { ...tile.measure, aggregate, outputIndex: 2 };
+    result.rows = result.rows.slice(0, 1);
+    const matrix = pivotMatrix(tile, result);
+    assert.equal(matrix.partial, true);
+    assert.equal(matrix.grandTotal, 39);
+    assert.equal(matrix.rowGroups.get('North').cells.get(matrix.columnGroups.get('Online').key), 19);
+    result.plan.measure.additivity = 'additive';
+    assert.equal(pivotMatrix(tile, result), null);
   }
 });
