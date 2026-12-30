@@ -75,11 +75,33 @@ const magnitude = value => value < 0n ? -value : value;
 const integer = new Intl.NumberFormat();
 const separator = integer.formatToParts(1.5).find(part => part.type === 'decimal').value;
 function display(units, scale, signed = false) {
+  if (scale < 0) {
+    units *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
   const sign = units < 0n ? '-' : signed && units > 0n ? '+' : '';
   const digits = String(magnitude(units)).padStart(scale + 1, '0');
   const whole = scale ? digits.slice(0, -scale) : digits;
   const fraction = scale ? digits.slice(-scale).replace(/0+$/, '') : '';
   return sign + integer.format(BigInt(whole)) + (fraction ? separator + fraction : '');
+}
+
+// Percent is a presentation of a ratio. Keep the original scale for the
+// relative calculation and apply the factor of 100 only to displayed amounts.
+function amount(units, scale, presentation, difference = false) {
+  if (presentation?.displayFormat !== 'percent') return display(units, scale, difference);
+  const points = units * 100n;
+  const text = display(points, scale, difference);
+  if (!difference) return text + '%';
+  return text + (magnitude(points) === 10n ** BigInt(scale) ? ' percentage point' : ' percentage points');
+}
+
+export function savedKpiValue(value, presentation) {
+  if (value === null) return 'NULL';
+  // An automatic MIN/MAX can be text, including codes such as 00123 or 1e4.
+  if (presentation.displayFormat === 'auto' && typeof value === 'string') return value;
+  const part = decimal(value);
+  return part ? amount(part.units, part.scale, presentation) : 'Unavailable';
 }
 
 function percentage(delta, base) {
@@ -91,7 +113,7 @@ function percentage(delta, base) {
   return display(delta < 0n ? -rounded : rounded, 2, true) + '%';
 }
 
-export function compareKpi(value, reference) {
+export function compareKpi(value, reference, presentation) {
   if (comparisonError(reference)) return null;
   const actual = decimal(value), base = decimal(reference.value);
   if (!actual) return null;
@@ -100,13 +122,13 @@ export function compareKpi(value, reference) {
   const current = align(actual), target = align(base), delta = current - target;
   const favorable = reference.favorable === 'higher' ? delta > 0n : delta < 0n;
   return {
-    actual: display(current, scale), reference: display(target, scale),
-    difference: display(delta, scale, true), percent: percentage(delta, target),
+    actual: amount(current, scale, presentation), reference: amount(target, scale, presentation),
+    difference: amount(delta, scale, presentation, true), percent: percentage(delta, target),
     outcome: !delta ? 'equal' : favorable ? 'favorable' : 'unfavorable',
   };
 }
 
-export function comparisonSummary(mark, reference, result) {
+export function comparisonSummary(mark, reference, result, presentation) {
   const name = kinds.get(reference.kind);
   const summary = element('div', { className: 'kpi-summary' }, [mark]);
   const details = element('div', { className: 'kpi-comparison' });
@@ -115,16 +137,23 @@ export function comparisonSummary(mark, reference, result) {
     details.append('Invalid comparison. Ask the dashboard owner to review this KPI.');
     return summary;
   }
+  const unit = presentation?.displayFormat !== 'percent' && presentation?.units?.trim();
+  const labeled = text => element('b', { text: unit ? text + ' ' + unit : text });
+  const referenceText = result?.reference ?? (presentation ? savedKpiValue(reference.value, presentation) : reference.value);
   const referenceRow = element('div', { className: 'kpi-reference' }, [
-    name + ' ', element('b', { text: result?.reference ?? reference.value }),
+    name + ' ', labeled(referenceText),
   ]);
   details.append(referenceRow);
   const status = element('div', { className: 'kpi-outcome' });
   if (result) {
     const { outcome, difference, percent } = result;
-    details.append(element('div', { className: 'kpi-difference' }, [
-      'Difference ', element('b', { text: difference }), percent === null ? ' · No percentage at zero' : ' (' + percent + ')',
-    ]));
+    const change = element('div', { className: 'kpi-difference' }, ['Difference ', labeled(difference)]);
+    details.append(change);
+    if (presentation) {
+      details.append(element('div', { className: 'kpi-relative' }, [
+        'Relative change ', percent === null ? 'unavailable for a zero ' + reference.kind : element('b', { text: percent }),
+      ]));
+    } else change.append(percent === null ? ' · No percentage at zero' : ' (' + percent + ')');
     const text = outcome === 'equal' ? 'At ' + reference.kind : outcome === 'favorable' ? 'Favorable' : 'Unfavorable';
     status.append(element('b', { text, dataset: { outcome } }), ' · ');
   } else status.append('Variance unavailable · ');

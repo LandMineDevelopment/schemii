@@ -1,11 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compareKpi, comparisonError } from '../src/schemii/schemer/web/kpi-comparison.js';
+import { compareKpi, comparisonError, savedKpiValue } from '../src/schemii/schemer/web/kpi-comparison.js';
 import { tileErrors } from '../src/schemii/schemer/web/dashboard-state.js';
 import { sameQuery } from '../src/schemii/schemer/web/dashboard-refresh.js';
 
 const target = { kind: 'target', value: '0.30', favorable: 'higher' };
 const baseline = { kind: 'baseline', value: '-20', favorable: 'lower' };
+const percent = { displayFormat: 'percent', units: '%' };
+const rate = { kind: 'baseline', value: '0.20', favorable: 'higher' };
+
+test('saved percentage comparisons distinguish percentage points from relative change', () => {
+  assert.deepEqual(compareKpi('0.25', rate, percent), {
+    actual: '25%', reference: '20%', difference: '+5 percentage points', percent: '+25%', outcome: 'favorable',
+  });
+  assert.equal(rate.value, '0.20');
+  assert.equal(compareKpi(0.19, rate, percent).difference, '-1 percentage point');
+  assert.deepEqual(compareKpi('-2.5e-1', { ...baseline, value: '-.2' }, percent), {
+    actual: '-25%', reference: '-20%', difference: '-5 percentage points', percent: '-25%', outcome: 'favorable',
+  });
+  assert.deepEqual(compareKpi(0, { ...rate, value: '0' }, percent), {
+    actual: '0%', reference: '0%', difference: '0 percentage points', percent: null, outcome: 'equal',
+  });
+  const close = compareKpi('0.20000000000000000001', rate, percent);
+  assert.equal(close.actual, '20.000000000000000001%');
+  assert.equal(close.difference, '+0.000000000000000001 percentage points');
+  assert.equal(close.percent, '<0.01% higher');
+});
+
+test('standalone saved KPIs preserve exact numbers and literal text extrema', () => {
+  const number = { displayFormat: 'number', units: 'pieces' };
+  const auto = { displayFormat: 'auto', units: 'code' };
+  for (const value of ['00123', '1e4', '2025-01-02']) assert.equal(savedKpiValue(value, auto), value);
+  assert.equal(savedKpiValue('1e2', number), '100');
+  assert.equal(savedKpiValue('9007199254740993.0002', number), '9,007,199,254,740,993.0002');
+  assert.equal(savedKpiValue(1e-7, percent), '0.00001%');
+  assert.equal(savedKpiValue(0, percent), '0%');
+  assert.equal(savedKpiValue(null, percent), 'NULL');
+  for (const value of [false, '25%', '1e9999', 2 ** 53]) {
+    assert.equal(savedKpiValue(value, percent), 'Unavailable');
+    assert.equal(compareKpi(value, rate, percent), null);
+  }
+});
 
 test('compare the one raw value exactly, including decimal strings beyond safe integer precision', () => {
   assert.deepEqual(compareKpi(0.4, target), {
