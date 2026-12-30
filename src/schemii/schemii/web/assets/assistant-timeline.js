@@ -205,6 +205,19 @@ export function createAssistantTimeline({
     return item.turnId || fallback;
   }
 
+  function showWorkspacePrompt(open) {
+    const browse = element("button", {
+      type: "button", className: "ui-button primary", text: "Browse workspaces", attrs: { "aria-haspopup": "dialog" },
+    });
+    browse.onclick = open;
+    transcript.replaceChildren(element("section", { className: "ai-empty-state" }, [
+      createIconElement("workspaces"), element("h3", { text: "Choose a workspace" }),
+      element("p", { text: "Open a saved design or start a new one to ask about its tables and relationships." }),
+      browse,
+    ]));
+    browse.focus();
+  }
+
   function renderTimeline(messages, proposals, operations, turnId = proposals.at(-1)?.turnId) {
     timelineTurnId = turnId;
     timelineMessages = messages;
@@ -458,7 +471,7 @@ export function createAssistantTimeline({
 
   return {
     activeApproval, approvalState, needsProgress, retireStaleApprovals,
-    beginActivity, acceptTurn, clearActivity, stopClock, reset, renderPage, renderTimeline,
+    beginActivity, acceptTurn, clearActivity, stopClock, reset, renderPage, renderTimeline, showWorkspacePrompt,
     get proposals() { return timelineProposals; },
     get operations() { return timelineOperations; },
     get turnId() { return activityRun?.turnId; },

@@ -1,17 +1,35 @@
 import { createIconButton } from "#common/ui.js";
 
 export function bindWorkingAssistant({
-  attachment, notice, input, panel, open, available, workspaceId, setNotice, signal,
+  attachment, notice, input, panel, open, available, workspaceId, setNotice, updateSend, signal,
 }) {
   let generation = 0;
   const scope = "Use a personal OpenAI or Codex model. Only the attached copy is in scope. A rebuild requires your approval.";
-  let source;
+  let source, needsChoice = false;
   function clear() {
     generation++;
     if (source && notice.textContent === scope) setNotice("");
     source = undefined;
+    needsChoice = false;
     attachment.hidden = true;
     attachment.replaceChildren();
+  }
+
+  // A lost acknowledgement cannot tell us whether this one-use attachment
+  // was consumed. Never reuse it or silently send the draft without it.
+  function requireChoice() {
+    clear();
+    needsChoice = true;
+    const message = document.createElement("span");
+    message.textContent = "Working copy detached. Reattach it from the diagram or use the workspace alone.";
+    const detach = document.createElement("button");
+    detach.type = "button";
+    detach.className = "ui-button";
+    detach.textContent = "Use workspace";
+    detach.onclick = () => { clear(); updateSend(); input.focus(); };
+    attachment.replaceChildren(message, detach);
+    attachment.hidden = false;
+    updateSend();
   }
 
   function canAttach() {
@@ -31,12 +49,14 @@ export function bindWorkingAssistant({
       if (notice.hidden) setNotice("Finish the current request, then attach the working copy again.");
       return;
     }
-    clear();
-    const current = generation;
+    if (!needsChoice) clear();
+    const current = ++generation;
     const opened = await open();
     if (generation !== current || workspace !== workspaceId()) return;
     if (!opened || !available() || !panel.classList.contains("open")) return;
     source = next;
+    needsChoice = false;
+    updateSend?.();
     const copy = document.createElement("span");
     copy.textContent = `${label} · Next message only`;
     const remove = createIconButton({ icon: "close", label: "Remove working copy", className: "compact" });
@@ -49,7 +69,7 @@ export function bindWorkingAssistant({
   window.addEventListener("schemii:sessionchange", clear, { signal });
   window.addEventListener("schemii:logout", clear, { signal });
   signal.addEventListener("abort", clear, { once: true });
-  return { ask, canAttach, clear, get source() { return source; } };
+  return { ask, canAttach, clear, requireChoice, get needsChoice() { return needsChoice; }, get source() { return source; } };
 }
 
 export function workingReview(details, add, wrapper) {

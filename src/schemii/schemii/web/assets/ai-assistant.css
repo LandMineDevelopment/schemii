@@ -1,6 +1,10 @@
 @import url("/assets/common/ai-permissions.css");
 @import url("/assets/common/ai-chat.css");
 
+.ai-assistant.needs-workspace :is(.ai-assistant__context, .ai-assistant__composer, .ai-assistant__head button:not(#ai-assistant-close)) { display: none; }
+.ai-assistant.needs-workspace .ai-assistant__head { grid-template-columns: minmax(0, 1fr) auto; }
+.ai-assistant.needs-workspace .ai-status-pill { color: var(--muted); }
+
 .ai-assistant__body > .ai-assistant__activity { margin-top: 15px; }
 .ai-proposal p.ai-warning, .ai-operation p:is(.ai-warning, .ai-freshness), .ai-proposal-review .ai-warning { color: var(--warning); line-height: 1.5; }
 .ai-operation__result:empty { display: none; }

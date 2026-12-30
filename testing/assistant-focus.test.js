@@ -385,3 +385,88 @@ test("working approval recovery survives an interrupted submission and remount w
   assert.ok(state.stored.includes(pending.attempt));
   assert.deepEqual(errors, []);
 });
+
+async function attachedDraft(t, lost = "") {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: phone });
+  page.setDefaultTimeout(1800);
+  await loadPage(page, "schemii");
+  const connectionId = "work_" + "a".repeat(32);
+  await page.evaluate(async ({ connectionId, lost }) => {
+    (await import("/assets/common/ui.js")).initializeUi();
+    const { mountAssistant } = await import("/assets/ai-assistant.js");
+    let chat, sent;
+    window.writes = [];
+    window.fetch = async (path, { method, body }) => {
+      if (method === "POST") writes.push([path, JSON.parse(body)]);
+      if (path.endsWith("/design")) return Response.json({ workspaceId: "test", revision: 12 });
+      if (path.includes("/status?")) return Response.json({ providers: [{ id: "openai", name: "Personal",
+        available: true, models: [{ id: "test", name: "Analyst", status: "active" }] }] });
+      if (path.includes("/chats?")) return Response.json({ chats: chat ? [chat] : [] });
+      if (path.endsWith("/chats")) {
+        chat = { ...JSON.parse(body), id: "first", workspaceId: "test", revision: 2, status: "idle" };
+        if (lost === "create") { lost = ""; throw new TypeError("Connection lost"); }
+        return Response.json(chat);
+      }
+      if (path.endsWith("/messages")) {
+        sent = JSON.parse(body).text;
+        if (lost === "message") { lost = ""; throw new TypeError("Connection lost"); }
+        return Response.json({ id: "turn" });
+      }
+      if (path.includes("/activity?")) return Response.json({ chat, status: "idle", turnId: sent ? "turn" : null,
+        nextSequence: 1, proposals: [], operations: [], events: [],
+        messages: sent ? [{ id: "message", role: "user", turnId: "turn", sequence: 1, text: sent }] : [] });
+      return Response.json({});
+    };
+    const owner = mountAssistant();
+    window.attach = () => owner.working.ask({ connectionId, name: "Books" });
+    await attach();
+  }, { connectionId, lost });
+  const attachment = page.locator("#ai-assistant-attachment");
+  await expect(attachment).toContainText("Books");
+  assert.deepEqual(await page.evaluate(() => writes), []);
+  const input = page.locator("#ai-assistant-input"), send = page.getByRole("button", { name: "Send message" });
+  await input.fill("Review this copy");
+  await send.click();
+  return { page, send, input, connectionId, attachment };
+}
+
+test("a first prompt keeps its working copy through chat creation", async t => {
+  const { page, attachment, connectionId } = await attachedDraft(t);
+  await expect(attachment).toBeHidden();
+  const writes = await page.evaluate(() => window.writes);
+  assert.deepEqual(writes.map(([path]) => path), ["/api/v1/schemii/workspaces/test/ai/chats", "/api/v1/schemii/ai/chats/first/messages"]);
+  assert.deepEqual(writes[1][1].workingSource, { connectionId });
+});
+
+for (const lost of ["create", "message"]) test(`lost ${lost} response cannot silently reuse or drop a working copy`, async t => {
+  const { page, send, input, connectionId, attachment } = await attachedDraft(t, lost);
+  const retry = page.locator("#ai-assistant-notice").getByRole("button", { name: "Retry" });
+  await retry.click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("Review this copy");
+  await expect(send).toBeDisabled();
+  await expect(attachment).toContainText("Working copy detached");
+  await page.locator("#ai-assistant-close").click();
+  await page.locator("#ai-assistant-button").click();
+  await expect(input).toBeFocused();
+  await expect(send).toBeDisabled();
+  assert.equal(await page.evaluate(() => writes.length), lost === "create" ? 1 : 2);
+  if (process.env.SCHEMII_SCREENSHOTS) await page.screenshot({
+    path: `${process.env.SCHEMII_SCREENSHOTS}/detached-${lost}.png`, animations: "disabled",
+  });
+  if (lost === "create") {
+    await page.evaluate(() => window.attach());
+    await expect(attachment).toContainText("Books");
+  } else {
+    await expect(page.locator(".ai-message__content")).toHaveText("Review this copy");
+    await attachment.getByRole("button", { name: "Use workspace" }).click();
+    await input.fill("Describe this workspace");
+  }
+  await send.click();
+  await expect.poll(() => page.evaluate(() => writes.length)).toBe(lost === "create" ? 2 : 3);
+  const last = await page.evaluate(() => writes.at(-1));
+  assert.equal(last[0], "/api/v1/schemii/ai/chats/first/messages");
+  assert.deepEqual(last[1].workingSource, lost === "create" ? { connectionId } : undefined);
+});

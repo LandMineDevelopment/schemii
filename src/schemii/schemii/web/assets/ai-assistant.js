@@ -5,16 +5,37 @@ import { createIconElement } from "#common/ui.js";
 import { element } from "#common/dom.js";
 import { requestJson } from "#common/http.js";
 import { assistantEmpty, modelIssue, setAssistantStatus, modelValue, availableModels, populateModelOptions, aiStatusPath } from "#common/ai-presentation.js";
-import { nearBottom } from "#common/ai-timeline.js";
+import { bindAssistantDraft } from "./assistant-draft.js";
 import { permissionMode, permissionSummary } from "#common/ai-permissions.js";
-import { bindAssistantProviders, defaultCapabilities } from "./assistant-providers.js";
+import { bindAssistantProviders } from "./assistant-providers.js";
 import { bindAssistantHistory, listConversations } from "./assistant-history.js";
 import { bindAssistantProgress } from "./assistant-progress.js";
 import { createAssistantTimeline } from "./assistant-timeline.js";
 import { bindAssistantConsole } from "./assistant-console.js";
 import { bindAssistantDecisions } from "./assistant-decisions.js";
 
-export function mountAssistant({ onDesignSaved } = {}) {
+// Retire the entire reader, draft and request lifetime when the active
+// workspace changes, including when navigating away and back to the same ID.
+export function mountAssistant({ initialWorkspace = new URL(location.href).searchParams.get("workspace"), ...options } = {}) {
+  let workspace = initialWorkspace;
+  let current = bindAssistant(workspace, options);
+  return {
+    destroy: () => current.destroy(),
+    setWorkspace(id) {
+      if (workspace === id) return;
+      current.destroy();
+      workspace = id;
+      current = bindAssistant(id, options);
+    },
+    working: {
+      ask: (...args) => current.working.ask(...args),
+      canAttach: () => current.working.canAttach(),
+    },
+  };
+}
+
+function bindAssistant(workspace, { onDesignSaved, openWorkspaces }) {
+  const workspaceId = () => new URL(location.href).searchParams.get("workspace") === workspace ? workspace : null;
   const elements = {
     button: document.querySelector("#ai-assistant-button"),
     panel: document.querySelector("#ai-assistant"),
@@ -67,8 +88,6 @@ export function mountAssistant({ onDesignSaved } = {}) {
   let models = [];
   let loading = false;
   let loadFailed = false;
-  let sending = false;
-  let draftRevision = 0;
   let changingModel = false;
 
   const bindings = new AbortController();
@@ -82,6 +101,7 @@ export function mountAssistant({ onDesignSaved } = {}) {
   const consoleActions = bindAssistantConsole({
     messages: elements.messages, notice: elements.notice, getChat, timeline, workspaceId, setNotice, showError, signal,
   });
+  consoleActions.setWorkspace(workspace);
   const decisions = bindAssistantDecisions({
     messages: elements.messages, status: elements.status, getChat, getDesign: () => design,
     getSettings: () => settings, timeline, unavailable: () => loadFailed, setNotice,
@@ -102,7 +122,14 @@ export function mountAssistant({ onDesignSaved } = {}) {
       }
     },
     async onSave({ model, capabilities, reasoningEffort }) {
-      if (!chat) await createConversation({ model, capabilities, reasoningEffort });
+      if (draft.busy) throw new Error("Wait for the current message before saving settings.");
+      if (!chat) {
+        settings = await draft.saveDefaults(model, capabilities, reasoningEffort);
+        updateContextControls();
+        timeline.renderTimeline([], [], []);
+        setNotice("Assistant defaults saved.");
+        return;
+      }
       const modelChanged = model.providerId !== chat.providerId || model.id !== chat.modelId;
       await savePreferences(model, reasoningEffort, capabilities);
       updateContextControls();
@@ -146,18 +173,31 @@ export function mountAssistant({ onDesignSaved } = {}) {
     async onDelete(next) {
       resetConversation();
       chat = next;
-      if (!chat && !modelIssue(runtime, models, defaultModel())) await createConversation();
+      if (!chat) settings = draft.restore(settings, models);
+      updateContextControls();
       if (chat) await progress.check();
       else timeline.renderTimeline([], [], []);
-      updateContextControls();
     },
   });
   const attachment = bindWorkingAssistant({
     attachment: elements.attachment, input: elements.input, notice: elements.notice, panel: elements.panel,
-    open: openAssistant, available: () => !loading && !sending && !changingModel, workspaceId, setNotice, signal,
+    open: openAssistant, available: () => !loading && !draft.busy && !changingModel, workspaceId, setNotice, updateSend, signal,
+  });
+  const draft = bindAssistantDraft({
+    elements, request, signal, attachment, timeline, progress, updateContextControls, updateSend,
+    context: () => ({ workspace: workspaceId(), chat, settings, runtime, model: selectedModel() }),
+    onDesign(updated) { design = updated; },
+    onCreated(next, explicit) {
+      if (explicit) resetConversation();
+      else draft.resetSelection();
+      chat = next;
+      observedDesignOperations.set(next.id, new Set());
+      if (explicit) timeline.renderTimeline([], [], []);
+    },
+    setNotice, showError, showRefreshFailure,
   });
   const assistant = bindAssistantPanel(elements.panel, elements.button, elements.close, () => {
-    attachment.clear();
+    if (!attachment.needsChoice) attachment.clear();
     progress.pause();
     providers.close();
     chatHistory.close();
@@ -168,10 +208,6 @@ export function mountAssistant({ onDesignSaved } = {}) {
     const value = await requestJson(path, { ...options, signal });
     signal.throwIfAborted();
     return value;
-  }
-
-  function workspaceId() {
-    return new URL(location.href).searchParams.get("workspace");
   }
 
   function setNotice(message, tone = "info") {
@@ -186,14 +222,14 @@ export function mountAssistant({ onDesignSaved } = {}) {
   }
 
   function updateSend() {
-    elements.send.disabled = loading || loadFailed || sending || changingModel || !chat || Boolean(modelProblem())
-      || ["working", "waiting_approval"].includes(chat.status) || !elements.input.value.trim();
+    elements.send.disabled = loading || loadFailed || draft.busy || changingModel || !workspace || attachment.needsChoice || Boolean(modelProblem())
+      || ["working", "waiting_approval"].includes(chat?.status) || !elements.input.value.trim();
   }
 
   function updateStatus() {
     const active = chat?.status === "working" ? "Working"
       : { executing: "Running action", pending: "Awaiting approval", resolved: "Paused" }[timeline.approvalState()];
-    const label = loading ? "Loading" : loadFailed ? "Unavailable" : sending ? "Working"
+    const label = loading ? "Loading" : loadFailed ? "Unavailable" : draft.busy ? "Working"
       : active || modelProblem()?.status || (chat?.status === "failed" ? "Needs attention" : "Ready");
     setAssistantStatus(elements.status, label);
     updateSend();
@@ -211,13 +247,13 @@ export function mountAssistant({ onDesignSaved } = {}) {
     elements.permissionsCopy.textContent = permissionSummary(chat?.capabilities || settings?.defaultCapabilities, settings?.permissionActions || []);
     // A catalog refresh may make the first model available after opening
     // without a chat. Require a selection before creating that conversation.
-    if (!chat && models.length) elements.model.selectedIndex = -1;
-    const busy = loading || sending || changingModel || loadFailed;
+    if (!chat && !model) elements.model.selectedIndex = -1;
+    const busy = loading || draft.busy || changingModel || loadFailed;
     const working = timeline.needsProgress() || busy;
     const problem = modelProblem();
     elements.model.disabled = working;
     populateScopedReasoningOptions(elements.reasoning, runtime, selectedModel(), chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", working);
-    elements.newButton.disabled = !models.length || working || runtime?.healthy === false || runtime?.enabled === false;
+    elements.newButton.disabled = Boolean(problem) || working;
     elements.settingsButton.disabled = busy;
     elements.permissions.disabled = busy;
     elements.historyButton.disabled = busy;
@@ -237,46 +273,36 @@ export function mountAssistant({ onDesignSaved } = {}) {
       title: "Ask about the current workspace",
       description: "Start with the saved design or prepare a change for review.",
       prompts: ["Explain this schema", "Trace table relationships", "Review the migration plan"],
-      onPrompt: prompt => { elements.input.value = prompt; draftRevision++; updateSend(); elements.input.focus(); },
+      onPrompt: draft.fill,
       issue: modelProblem(),
       onSettings: providers.openSettings, onRetry: openAssistant,
     });
   }
 
   function resetConversation() {
+    draft.resetSelection();
     decisions.reset();
     consoleActions.reset();
     progress.reset();
     if (attachment.source) attachment.clear();
   }
 
-  function defaultModel() {
-    return models.find(item => item.providerId === settings?.defaultProviderId && item.id === settings?.defaultModelId) || models[0] || null;
-  }
-
-  async function createConversation({ model = defaultModel(), capabilities = defaultCapabilities(settings), reasoningEffort = chat?.reasoningEffort || settings?.defaultReasoningEffort || "default", title = "New conversation" } = {}) {
-    if (!model) throw new Error("No AI model is configured for this deployment.");
-    chat = await request(`/api/v1/schemii/workspaces/${workspaceId()}/ai/chats`, { method: "POST", body: { providerId: model.providerId, modelId: model.id, title, capabilities, reasoningEffort: reasoningForSelection(runtime, model, reasoningEffort) } });
-    resetConversation();
-    updateContextControls(); timeline.renderTimeline([], [], []); return chat;
-  }
-
   async function loadAssistant() {
-    const workspace = workspaceId(); if (!workspace) throw new Error("Open a workspace first.");
+    if (!workspaceId()) throw new Error("Wait for the workspace to finish opening.");
     let list;
     [design, settings, runtime, list] = await Promise.all([
       request(`/api/v1/schemii/workspaces/${workspace}/design`), request("/api/v1/schemii/ai/settings"), request(aiStatusPath("schemii", workspace)),
       listConversations(workspace, signal),
     ]);
     signal.throwIfAborted();
+    if (!workspaceId() || (design.workspaceId && design.workspaceId !== workspace)) throw new Error("The workspace changed. Reopen the assistant.");
     models = availableModels(runtime);
     const next = list.find(item => item.id === chat?.id) || list[0] || null;
     if (next?.id !== chat?.id) resetConversation();
     chat = next;
-    if (signal.aborted || workspaceId() !== workspace) return;
-    if (!chat && !modelIssue(runtime, models, defaultModel())) await createConversation();
-    else if (!chat) timeline.renderTimeline([], [], []);
+    if (!chat) settings = draft.restore(settings, models);
     updateContextControls();
+    if (!chat) timeline.renderTimeline([], [], []);
   }
 
   function showRefreshFailure(message, onRetry = openAssistant) {
@@ -321,8 +347,15 @@ export function mountAssistant({ onDesignSaved } = {}) {
 
   async function openAssistant() {
     if (signal.aborted) return;
+    elements.panel.classList.toggle("needs-workspace", !workspace);
     assistant.open();
-    if (loading || sending || changingModel) return;
+    if (!workspace) {
+      setAssistantStatus(elements.status, "No workspace open");
+      setNotice("");
+      timeline.showWorkspacePrompt(() => { assistant.close(); openWorkspaces(); });
+      return;
+    }
+    if (loading || draft.busy || changingModel) return;
     elements.messages.querySelector(".ai-empty-state")?.remove();
     loading = true; loadFailed = false;
     updateContextControls(); setNotice("Loading the current workspace context…");
@@ -354,10 +387,6 @@ export function mountAssistant({ onDesignSaved } = {}) {
   }
 
   elements.button.addEventListener("click", openAssistant, { signal });
-  elements.input.addEventListener("input", () => { draftRevision++; updateSend(); }, { signal });
-  elements.newButton?.addEventListener("click", async () => {
-    try { await createConversation({ model: selectedModel() || defaultModel(), capabilities: chat?.capabilities || defaultCapabilities(settings) }); setNotice("Started a new conversation. Your previous conversation remains in history."); await progress.refresh(); if (!signal.aborted) elements.input.focus(); } catch (error) { showError(error); }
-  }, { signal });
 
   async function savePreferences(model, reasoningEffort, capabilities) {
     const result = await request(`/api/v1/schemii/ai/chats/${chat.id}/preferences`, {
@@ -372,14 +401,20 @@ export function mountAssistant({ onDesignSaved } = {}) {
   }
 
   async function changePreference(model, reasoningEffort, message) {
-    if (!model || changingModel) return;
+    if (!model || loading || loadFailed || changingModel || draft.busy) return;
+    if (!chat) {
+      settings = draft.choose(model, reasoningEffort);
+      updateContextControls();
+      timeline.renderTimeline([], [], []);
+      elements.input.focus();
+      return;
+    }
     changingModel = true;
     const controls = [elements.model, elements.reasoning, elements.send, elements.settingsButton,
       elements.permissions, elements.newButton, elements.historyButton];
     controls.forEach(control => { control.disabled = true; });
     try {
-      if (!chat) await createConversation({ model, reasoningEffort });
-      else await savePreferences(model, reasoningEffort, chat.capabilities);
+      await savePreferences(model, reasoningEffort, chat.capabilities);
       setNotice(message);
       await progress.refresh();
       if (!signal.aborted) elements.input.focus();
@@ -395,44 +430,6 @@ export function mountAssistant({ onDesignSaved } = {}) {
   }, { signal });
   elements.reasoning?.addEventListener("change", () => {
     void changePreference(selectedModel(), elements.reasoning.value, "Reasoning level saved for your next message.");
-  }, { signal });
-
-  elements.input?.addEventListener("keydown", event => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); elements.form.requestSubmit(); }
-  }, { signal });
-
-  elements.form?.addEventListener("submit", async event => {
-    event.preventDefault(); const text = elements.input.value.trim(); if (!text || !chat || elements.send.disabled) return;
-    const provider = runtime?.providers?.find(item => item.id === chat.providerId);
-    const workingSource = attachment.source;
-    if (workingSource && !["openai", "openai-codex"].includes(chat.providerId)) return setNotice("Select a personal OpenAI or Codex model for this working copy.", "error");
-    const requiresAcknowledgment = chat.providerId === "opencode";
-    if (requiresAcknowledgment && !window.confirm(`${provider?.privacy || provider?.privacyNotice || "OpenCode Zen free models may use prompts and responses for training. Do not send sensitive, private, or confidential data."}\n\nSend this message and the conversation context to this provider?`)) return;
-    const draft = elements.input.value, revision = draftRevision;
-    const follow = nearBottom(elements.body);
-    let sent = false;
-    sending = true; elements.input.value = ""; updateContextControls(); timeline.beginActivity(); setNotice("");
-    if (follow) elements.body.scrollTop = elements.body.scrollHeight;
-    try {
-      if (chat.workspaceId !== workspaceId()) throw new Error("Reopen the assistant in the current workspace.");
-      design = await request(`/api/v1/schemii/workspaces/${chat.workspaceId}/design`);
-      if (chat.workspaceId !== workspaceId() || workingSource !== attachment.source) {
-        throw new Error("The assistant context changed. Review the message before sending.");
-      }
-      const turn = await request(`/api/v1/schemii/ai/chats/${chat.id}/messages`, { method: "POST", body: { text, expectedChatRevision: chat.revision, expectedDesignRevision: design.revision, workingSource, ...(requiresAcknowledgment ? { acknowledgeProviderDataPolicy: true } : {}) } });
-      sent = true;
-      timeline.acceptTurn(turn.id);
-      attachment.clear(); await progress.refresh();
-    } catch (error) {
-      if (signal.aborted) return;
-      if (sent) {
-        showRefreshFailure("Message sent. Refresh to check the current turn.");
-      } else {
-        if (revision === draftRevision && !elements.input.value) elements.input.value = draft;
-        timeline.clearActivity(); showError(error);
-      }
-    }
-    finally { sending = false; updateContextControls(); }
   }, { signal });
 
   elements.body?.addEventListener("click", async event => {
@@ -475,13 +472,14 @@ export function mountAssistant({ onDesignSaved } = {}) {
     if (elements.panel.open) assistant.close();
     bindings.abort();
     timeline.reset();
+    elements.input.value = "";
     icon.remove();
     elements.notice.replaceChildren();
     elements.notice.hidden = true;
   }
 
   return {
-    destroy, setWorkspace: consoleActions.setWorkspace,
+    destroy,
     working: { ask: attachment.ask, canAttach: attachment.canAttach },
   };
 }
