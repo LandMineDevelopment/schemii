@@ -34,7 +34,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     checkLeave, beginSave, modelNeedsUpdate, loadDomainOptions, stopRuns, runAll,
     readContext: (id, signal) => reportRead(contextUrl(id), { signal }),
     readImpact: (source, signal) => reportRead(`${API}/models/${encodeURIComponent(source.id)}/impact`,
-      { method: 'POST', signal, body: { expectedRevision: source.revision } }),
+      { method: 'POST', signal, body: { expectedRevision: source.revision, dashboardId: dashboard.id } }),
     verifyContext: context => verifyReportContext(currentView(), context),
     acceptSave, renderTiles, adoptModel,
   });
@@ -233,8 +233,14 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   async function domainOptions(context, signal) {
     const origin = model, report = dashboard;
     const authoring = !!context.draft, domain = context.domain || context.input?.domain;
+    const useModel = permissions.edit && access().modelAuthor;
+    if (!useModel && authoring) throw new Error('Browsing model values requires Schemoo access.');
+    if (permissions.edit && !useModel && context.scope?.requirement === 'optional' && !report.optionalFilters?.includes(context.scope.id)) {
+      throw new Error('Save the dashboard update before browsing values for this new filter.');
+    }
     const binding = authoring ? { definition: origin.definition, domain } : { scopeId: context.scope.id, alternativeId: context.alternative.id, parameterId: context.input.id };
-    const response = await reportRead(permissions.edit && access().modelAuthor ? `/api/v1/schemoo/models/${origin.id}/${authoring ? 'domain-values' : 'parameter-values'}` : `${API}/${dashboard.id}/parameter-values`, { method: 'POST', signal, body: { expectedRevision: origin.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll('-', '')}` } });
+    const url = useModel ? `/api/v1/schemoo/models/${origin.id}/${authoring ? 'domain-values' : 'parameter-values'}` : `${API}/${report.id}/parameter-values`;
+    const response = await reportRead(url, { method: 'POST', signal, body: { expectedRevision: origin.revision, ...binding, search: context.search, consoleId: `con_${crypto.randomUUID().replaceAll('-', '')}` } });
     const result = Array.isArray(response.rows) ? response : await readExecution(response, { signal });
     if (signal.aborted || dashboard !== report || model !== origin) return [];
     const hasLabel = domain?.hasLabel ?? (domain?.labelColumn && domain.labelColumn !== domain.column);

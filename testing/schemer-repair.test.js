@@ -153,7 +153,7 @@ test('review, cancel and atomically replace fields, pins and filter overrides', 
     await press(review, 'Update to v4');
     await expect(review).toHaveCount(0);
     await expect(page.locator('#model-update')).toBeHidden();
-    assert.deepEqual(reads, Array(2).fill(['POST', { expectedRevision: 4 }]));
+    assert.deepEqual(reads, Array(2).fill(['POST', { expectedRevision: 4, dashboardId: dashboard.id }]));
     assert.equal(puts.length, 2);
     const saved = puts[1];
     assert.equal(saved.expectedRevision, 7);
@@ -177,8 +177,10 @@ test('review, cancel and atomically replace fields, pins and filter overrides', 
 
 test('insufficient impact, competing writes and permission changes cannot advance the displayed revision', async () => {
   const dashboard = { ...original, tiles: [], optionalFilters: [], selections: {} };
-  const source = { ...model, definition: { ...model.definition, scopes: [] } };
-  let coverage = 'unavailable', stale = false, edit = true, writes = 0;
+  const extra = scope('extra', 'Priority orders', 'required', 'optional');
+  extra.alternatives[0].inputs[0].domain = field('amount');
+  const source = { ...model, definition: { ...model.definition, scopes: [extra] } };
+  let coverage = 'unavailable', stale = false, edit = true, writes = 0, lookups = 0;
   await offlineReport((route, path) => {
     const ok = json => route.fulfill({ json });
     if (path === '/api/v1/auth/me') return ok({ user: { username: 'author' }, capabilities: ['schemer:access', 'schemer:author'] });
@@ -186,8 +188,13 @@ test('insufficient impact, competing writes and permission changes cannot advanc
     if (path === api + '/a/context') return ok({ dashboard, model: source, catalog, permissions: { edit, drill: false, export: false } });
     if (path.endsWith('/impact')) {
       const response = savedModelImpact(dashboard, source);
+      if (route.request().postDataJSON().dashboardId !== dashboard.id) response.dashboards = [];
       if (stale) response.targetRevision++;
       return ok({ ...response, dashboardCoverage: coverage });
+    }
+    if (path.endsWith('/parameter-values')) {
+      lookups++;
+      return route.fulfill({ status: 403, json: { error: { code: 'report_parameter_forbidden' } } });
     }
     if (path === api + '/a') {
       writes++;
@@ -213,6 +220,16 @@ test('insufficient impact, competing writes and permission changes cannot advanc
     await update.press('Enter');
     await expect(review).toContainText('Only part');
     await expect(review.getByRole('link')).toHaveCount(0);
+    await review.getByText('Dashboard filters', { exact: true }).click();
+    await review.getByLabel('Offer Priority orders').check();
+    await review.getByLabel('Activate Priority orders').check();
+    const input = review.getByRole('combobox', { name: 'Priority orders: Minimum' });
+    await input.press('ArrowDown');
+    await expect(page.getByText('Save the dashboard update before browsing', { exact: false })).toBeVisible();
+    assert.equal(lookups, 0);
+    if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/deferred-filter.png' });
+    await input.press('Escape');
+    await expect(review.getByLabel('Offer Priority orders')).toBeChecked();
     await save.press('Enter');
     await expect(alert).toContainText('Reload before saving');
     await expect(page.locator('#model-update-message')).toContainText('v2');

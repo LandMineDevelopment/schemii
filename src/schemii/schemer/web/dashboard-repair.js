@@ -185,7 +185,7 @@ export async function openDashboardRepair({ dashboard, model, catalog, selection
     draft = dashboardRepair(dashboard, model, catalog, selections, impact);
     content.replaceChildren(progress, element('p', { className: 'hint', text: 'Changes save together when you update the dashboard.' }));
     if (impact.dashboardCoverage === 'partial') content.append(element('p', { className: 'hint',
-      text: 'Only part of the dashboard library was checked. Review this dashboard before saving.' }));
+      text: 'Only part of this dashboard could be checked. Review its tiles and filters before saving.' }));
     if (draft.messages.length) content.append(list(draft.messages));
     if (draft.losses.length) content.append(confirmLosses(draft.losses, dashboard.name));
     if (model.definition.scopes.some(scope => scope.kind === 'required' || scope.requirement === 'optional')) {
