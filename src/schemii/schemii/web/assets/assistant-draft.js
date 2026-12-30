@@ -38,9 +38,10 @@ export function bindAssistantDraft({
     return next;
   }
 
-  function failed(error, write) {
+  function failed(error, write, workingSource) {
     // Losing a POST response is not evidence that the server rejected it.
     if (write && (!error.status || error.status >= 500 || error.code === "invalid_response" || error.code === "route_conflict")) {
+      if (workingSource) attachment.requireChoice();
       showRefreshFailure(`Couldn’t confirm ${write}. Retry only reloads history. Check it before sending again.`);
     } else showError(error);
   }
@@ -124,7 +125,7 @@ export function bindAssistantDraft({
       else {
         if (revision === submitted && !input.value) input.value = draft;
         timeline.clearActivity();
-        failed(error, write);
+        failed(error, write, workingSource);
       }
     } finally { setBusy(false); }
   }, { signal });

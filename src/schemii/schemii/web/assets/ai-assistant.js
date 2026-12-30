@@ -181,7 +181,7 @@ function bindAssistant(workspace, { onDesignSaved, openWorkspaces }) {
   });
   const attachment = bindWorkingAssistant({
     attachment: elements.attachment, input: elements.input, notice: elements.notice, panel: elements.panel,
-    open: openAssistant, available: () => !loading && !draft.busy && !changingModel, workspaceId, setNotice, signal,
+    open: openAssistant, available: () => !loading && !draft.busy && !changingModel, workspaceId, setNotice, updateSend, signal,
   });
   const draft = bindAssistantDraft({
     elements, request, signal, attachment, timeline, progress, updateContextControls, updateSend,
@@ -197,7 +197,7 @@ function bindAssistant(workspace, { onDesignSaved, openWorkspaces }) {
     setNotice, showError, showRefreshFailure,
   });
   const assistant = bindAssistantPanel(elements.panel, elements.button, elements.close, () => {
-    attachment.clear();
+    if (!attachment.needsChoice) attachment.clear();
     progress.pause();
     providers.close();
     chatHistory.close();
@@ -222,7 +222,7 @@ function bindAssistant(workspace, { onDesignSaved, openWorkspaces }) {
   }
 
   function updateSend() {
-    elements.send.disabled = loading || loadFailed || draft.busy || changingModel || !workspace || Boolean(modelProblem())
+    elements.send.disabled = loading || loadFailed || draft.busy || changingModel || !workspace || attachment.needsChoice || Boolean(modelProblem())
       || ["working", "waiting_approval"].includes(chat?.status) || !elements.input.value.trim();
   }
 
