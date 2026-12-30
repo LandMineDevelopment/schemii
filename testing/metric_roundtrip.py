@@ -10,7 +10,7 @@ from secrets import token_urlsafe
 from fastapi.testclient import TestClient
 
 import adapter_fixtures as inputs
-from model_relationships import explore_rows
+from model_relationships import execution_rows, explore_rows
 from schemii.common.backends.placement import Locality
 from working_claims import application, claim_settings, stage
 
@@ -154,6 +154,25 @@ def groups(rows, *, divisor=1, empty=None):
 def explore(api, author, model, pin, engine):
     path = MODELS + "/" + model["id"]
     query = dict(expectedRevision=model["revision"])
+    # The public API accepts the measure scope, without the additional report filter.
+    catalog = api(
+        author,
+        "GET",
+        path + "/measures",
+        params={"expected_revision": model["revision"]},
+    )
+    assert catalog["modelRevision"] == pin["modelRevision"]
+    assert pin["id"] in {item["id"] for item in catalog["measures"]}
+    run = api(author, "POST", path + "/executions", dict(measure=pin), 201)
+    assert run["measure"] == pin and run["completeness"] == "single_aggregate"
+    prefix = "/api/v1/common/query-executions/"
+    assert run["executionUrl"].startswith(prefix)
+    direct = execution_rows(api, author, run["executionUrl"].removeprefix(prefix))
+    _, unfiltered = explore_rows(
+        api, author, path, dict(query, explore=dict(measure=pin))
+    )
+    assert direct == unfiltered
+    ratio(direct[0][0], 210 / 94)
     selection = dict(measure=pin, reportFilters=FILTERS)
     plan, rows = explore_rows(api, author, path, dict(query, explore=selection))
     ((value,),) = rows

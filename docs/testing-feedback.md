@@ -33,7 +33,8 @@ relevant check and record its result and elapsed time.
   Use `./start.sh --prepare-adapters` to warm missing or stale images.
 - For saved calculations and contributing records, run
   `./start.sh --test-adapters --metrics` separately with the prepared images.
-  The same filtered facts on every registered provider must give 10/92 in
+  Discovery and direct execution must match Explore at 210/94 under the
+  required measure scope. Adding the report filter must give 10/92 in
   Explore and the shared KPI, 1/2 in the one-row regional preview, and
   1/2, 9/90 and a blank zero-divisor result in the complete CSV. The
   comparison tile divides each regional rate by the filtered rate. Its

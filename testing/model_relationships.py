@@ -212,7 +212,11 @@ def check_rows(api, user, path, query, expected, assistant_source=None):
 
 def explore_rows(api, user, path, query, assistant_source=None):
     run = api(user, "POST", path + "/executions", dict(**query, consoleId="con_" + token_hex(16)), 201)
-    execution = "/common/query-executions/" + run["execution"]["id"]
+    return run["plan"], execution_rows(api, user, run["execution"]["id"], assistant_source)
+
+
+def execution_rows(api, user, execution_id, assistant_source=None):
+    execution = "/common/query-executions/" + execution_id
     receipt = api(user, "GET", execution)
     assert receipt["status"] == "succeeded", receipt["errorCode"]
     result, = receipt["results"]
@@ -225,7 +229,6 @@ def explore_rows(api, user, path, query, assistant_source=None):
             services = user.app.state.services
             actor = api(user, "GET", "/auth/me")["user"]["id"]
             binding = check_target(services.connections.for_product("schemoo"), actor, assistant_source)
-            execution_id = run["execution"]["id"]
             sources = services.console.schemoo_sources
             assert Op.MODEL_READ in sources(actor, execution_id, binding)[1]
             changed = replace(binding, grant_revision=binding.grant_revision + 1)
@@ -234,7 +237,7 @@ def explore_rows(api, user, path, query, assistant_source=None):
             assert refused.exception.code == "console_execution_not_found"
     finally:
         api(user, "DELETE", page, status=204)
-    return run["plan"], data["rows"]
+    return data["rows"]
 
 
 def check_saved_measure(api, user, catalog):
