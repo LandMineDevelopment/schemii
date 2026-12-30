@@ -180,6 +180,8 @@ class PivotDrillTest(PivotFixture):
         self.assertTrue(plan["drillAvailable"])
         self.assertEqual(plan["filterCoverage"], dict(policyApplied=True, prompts=[]))
         self.assertEqual(plan["pivot"]["measureLabel"], "Units sold")
+        self.assertEqual(plan["grain"], "One occupied cell per row and column pair")
+        self.assertFalse(streaming.viewer_plan(self.plan(saved).document)["drillAvailable"])
         self.assertEqual(plan["outputLabels"], list(PIVOT_COLUMNS))
         self.assertNotIn("measure", plan)
         for secret in ("quantity", "tenant", "completed", "sourceContract", "sql"):

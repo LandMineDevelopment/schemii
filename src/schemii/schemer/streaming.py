@@ -43,7 +43,7 @@ def viewer_plan(plan, *, can_drill=False):
     """Return result metadata only. Compiler warnings can quote the author's schema."""
     result = {key: plan[key] for key in (
         "outputLabels", "rowLimit", "grain", "scalar", "drillAvailable", "drill",
-        "timeAnalysis", "timeDimensionIndex", "computedOutputs", "filterCoverage"
+        "timeAnalysis", "timeDimensionIndex", "computedOutputs", "filterCoverage", "pivot", "pivotScope"
     ) if key in plan}
     measure = plan.get("measure", {})
     if plan.get("scalar") is True and measure.get("outputIndex") == 0:
@@ -51,7 +51,7 @@ def viewer_plan(plan, *, can_drill=False):
         # inputs and calculation graph out of the viewer response.
         result["kpiPresentation"] = {key: measure[key] for key in ("units", "displayFormat")}
     if measure:
-        if measure["outputIndex"] and not plan.get("timeAnalysis"):
+        if measure["outputIndex"] and not plan.get("timeAnalysis") and "pivot" not in plan:
             # The compiler's grouping description contains internal model aliases.
             result["grain"] = "Grouped by the displayed dimensions"
         if not can_drill:
@@ -61,12 +61,6 @@ def viewer_plan(plan, *, can_drill=False):
                 {key: item[key] for key in ("componentIndex", "label", "role", "grain")}
                 for item in plan["drillComponents"]
             ]
-    if "pivot" in plan:
-        result["pivot"] = plan["pivot"]
-        if not can_drill:
-            result["drillAvailable"] = False
-    if "pivotScope" in plan:
-        result["pivotScope"] = plan["pivotScope"]
     # Retain the affected measures for the repetition inspector, without join paths.
     result["repetitionDiagnostics"] = [
         {"code": "measure_repetition", "outputIndex": item["outputIndex"],

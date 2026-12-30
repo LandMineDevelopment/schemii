@@ -68,7 +68,7 @@ class PivotStreamTest(IsolatedAsyncioTestCase):
             statement=SimpleNamespace(catalog_fingerprint=None),
             document=dict(
                 pivot=options,
-                measure=dict(id="private"),
+                measure=dict(id="private", outputIndex=2),
                 sql="private",
                 drillAvailable=True,
                 outputLabels=list(PIVOT_COLUMNS),
