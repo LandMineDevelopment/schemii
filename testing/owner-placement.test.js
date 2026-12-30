@@ -63,6 +63,7 @@ test('reserve one whole stream before sending data and never resend after owner 
     ['/api/v1/schemii/ai/chats/c/continue','assistant.schemii.continue','c'],
     ['/api/v1/schemoo/ai/chats/c/messages','assistant.schemoo.messages','c'],
     ['/api/v1/schemer/ai/chats/c/approval','assistant.schemer.approval','c','pending'],
+    ['/api/v1/schemer/ai/chats/c/explain','assistant.schemer.explain','c'],
     ['/api/v1/schemer/ai/chats/c','assistant.schemer.open','c',null,'GET'],
     ['/api/v1/schemoo/ai/chats/c','assistant.schemoo.open','c',null,'GET'],
     ['/api/v1/schemoo/models/m/explain','model.explain','m'],
@@ -78,7 +79,8 @@ test('reserve one whole stream before sending data and never resend after owner 
     ['/api/v1/schemii/snapshot-workspaces','diagram.open','source'],
   ]) {
     const data = { text:'private', pendingId:'pending', workingSource:{connectionId:'source', review:purpose.endsWith('.review') ? {digest:'private'} : null},
-      modelId:'m', tiles:[{}], selection:{}, connectionId:'source', generation:3, snapshotId:'archive' };
+      modelId:'m', tiles:[{}], selection:{}, connectionId:'source', generation:3, snapshotId:'archive',
+      snapshot:{dashboardId:'private',rows:[['private']]},approval:'private',requestId:'private' };
     await assert.rejects(requestJson(url, { fetcher,method,body:data }),/reconnect/);
     assert.deepEqual(calls.at(-2)[2], { purpose,resource,...(item?{item}:{}) });
   }
