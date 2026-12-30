@@ -1,6 +1,7 @@
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { sourceChanged } from './dashboard-refresh.js';
-import { TILE_TYPES } from './dashboard-state.js';
+import { needsTileRepair, TILE_TYPES } from './dashboard-state.js';
+import { pivotSettings } from './pivot.js';
 
 export const omissions = 'Private IDs, names, notes, units, connections, credentials, grants, SQL, samples, results, execution IDs, filter values, defaults, selections and KPI reference values.';
 export const instructions = 'Map each local reference to the destination model, fields, filters and measures. Restore values and labels, review rules and totals, reauthorize access and save a new dashboard.';
@@ -128,6 +129,10 @@ export function dashboardHandoff({ dashboard, model, catalog, permissions }) {
       requireSetting(tile.measure.modelRevision === model.revision && item?.visibility === 'visible'
         && bindMeasure(index, item).measure);
       output.measure = { ref: measureRef(item.id), modelRevision: model.revision };
+    }
+    if (tile.kind === 'pivot') {
+      requireSetting(!needsTileRepair(tile, model));
+      output.pivot = pivotSettings(tile.pivot);
     }
     if (tile.timeAnalysis) output.timeAnalysis = calendar(tile.timeAnalysis, field);
     if (tile.comparison) output.comparison = {

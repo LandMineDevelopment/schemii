@@ -14,7 +14,7 @@ function fixture() {
   }] };
   const selections = { [filter.id]: { alternativeId: 'private-choice', active: true, values: { 'private-prompt': 'private-value' } } };
   const measure = { id: 'private-measure', label: 'private-label', units: 'private-unit', visibility: 'visible',
-    input: { ...value, family: 'integer' }, aggregate: 'sum', dimensions: [region], timeField: date,
+    input: { ...value, family: 'integer' }, aggregate: 'sum', dimensions: [region, date], timeField: date,
     factKey: ['private-key'], requiredScopeIds: [filter.id], displayFormat: 'number', additivity: 'additive' };
   const share = { id: 'private-share', operation: 'percent_of_total', visibility: 'visible', displayFormat: 'percent',
     numeratorId: measure.id, denominatorId: measure.id, denominatorGrain: 'total', filterScope: 'filtered' };
@@ -36,6 +36,8 @@ function fixture() {
     { ...tile, kind: 'donut', dimensions: [region], measures: [], measure: pin(share.id) },
     { ...tile, kind: 'kpi', dimensions: [], measures: [], measure: pin(ratio.id),
       comparison: { kind: 'target', favorable: 'lower', value: '8888.33' } },
+    { ...tile, kind: 'pivot', dimensions: [date, region], measures: [], measure: pin(measure.id),
+      pivot: { rowTotals: true, columnTotals: false, grandTotal: true } },
   ].map((item, i) => ({ ...item, id: 'private-tile-' + i }));
   const dashboard = { id: 'private-dashboard', name: 'private-name', ownerId: model.ownerId,
     revision: 7, modelId: model.id, modelRevision: 4, selections, optionalFilters: [filter.id], tiles };
@@ -53,8 +55,11 @@ test('A handoff is deterministic under renaming and contains only local bindings
   assert.equal(JSON.stringify(dashboardHandoff(renamed)), bytes);
   assert.equal(file.version, 1);
   assert.ok(file.requiresRebinding && file.requiresRevalidation && file.requiresReauthorization && file.requiresResave);
-  assert.deepEqual(file.tiles.map(item => item.kind), ['line', 'detail', 'bar', 'aggregate', 'donut', 'kpi']);
-  const [line, detail, bar, aggregate, donut, kpi] = file.tiles;
+  assert.deepEqual(file.tiles.map(item => item.kind), ['line', 'detail', 'bar', 'aggregate', 'donut', 'kpi', 'pivot']);
+  const [line, detail, bar, aggregate, donut, kpi, pivot] = file.tiles;
+  assert.deepEqual(pivot.pivot, { rowTotals: true, columnTotals: false, grandTotal: true });
+  assert.deepEqual(pivot.measure, aggregate.measure);
+  assert.deepEqual(pivot.dimensions, [line.dimensions[0], bar.dimensions[0]]);
   assert.deepEqual(line.timeAnalysis, { field: line.dimensions[0], granularity: 'week', timezone: 'America/Puerto_Rico',
     weekStart: 'sunday', comparison: 'prior_year', runningTotal: true });
   assert.deepEqual(bar.dimensions, detail.detailFields);
@@ -88,6 +93,9 @@ test('Refuse stale, unavailable or ambiguous bindings and unrecognized output va
     c => { c.model.definition.calculations[1].numeratorId = 'private-ratio'; },
     c => { c.dashboard.tiles[0].kind = 'private'; }, c => { c.dashboard.tiles[0].limit = 'private'; },
     c => { c.dashboard.tiles[0].timeAnalysis.timezone = 'private'; },
+    c => { c.dashboard.tiles[6].pivot.extra = 'private'; },
+    c => { c.dashboard.tiles[6].measure = c.dashboard.tiles[4].measure; },
+    c => { c.dashboard.tiles[6].dimensions.pop(); },
     c => { c.model.definition.calculations[0].displayFormat = 'private'; },
     c => { c.dashboard.tiles[1].reportFilters[0].conditions[0].operator = 'private'; },
   ]) {
