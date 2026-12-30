@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { linePath, lineSeries, lineTicks, measureTicks } from '../src/schemii/schemer/web/chart-dimensions.js';
-import { needsTileRepair, tileErrors, resultMeasureCount } from '../src/schemii/schemer/web/dashboard-state.js';
+import { completeDrillRoles, needsTileRepair, tileErrors, resultMeasureCount, visibleMeasures, drillSourceCount } from '../src/schemii/schemer/web/dashboard-state.js';
 import { timeSeries } from '../src/schemii/schemer/web/time-analysis.js';
 
 test('editing another tile preserves current visible calculation pins', () => {
   const tile = { kind: 'bar', dimensions: [{ table: 'orders', column: 'region' }], measures: [],
     measure: { id: 'share', modelRevision: 4 } };
-  const calculation = { id: 'share', visibility: 'visible', operation: 'percent_of_total' };
-  const model = { revision: 4, definition: { calculations: [calculation] } };
+  const sales = { id: 'sales', label: 'Sales', visibility: 'visible', aggregate: 'sum',
+    input: { table: 'orders', column: 'sales', family: 'numeric' }, factKey: ['id'], additivity: 'additive',
+    dimensions: tile.dimensions, requiredScopeIds: [] };
+  const calculation = { id: 'share', label: 'Sales share', visibility: 'visible', operation: 'percent_of_total',
+    numeratorId: sales.id, denominatorId: sales.id, denominatorGrain: 'total', filterScope: 'filtered' };
+  const model = { revision: 4, definition: { measures: [sales], calculations: [calculation] } };
   assert.equal(needsTileRepair(tile, model), false);
   assert.equal(needsTileRepair(tile, { ...model, revision: 5 }), true);
+  sales.visibility = 'hidden';
+  assert.equal(needsTileRepair(tile, model), true);
+  sales.visibility = 'visible';
   calculation.visibility = 'hidden';
   assert.equal(needsTileRepair(tile, model), true);
 });
@@ -49,6 +56,81 @@ test('a redacted measure needs one labeled result after the dimensions and never
   }
   assert.equal(resultMeasureCount(tile, { ...result, columns: [] }), 0);
   assert.equal(resultMeasureCount(tile, { ...result, plan: { ...result.plan, measure: { id: 'other' } } }), 0);
+});
+
+test('nested saved calculations share dimensions and filter prompts, with one input per distinct base measure', () => {
+  const fields = Array.from({ length: 64 }, (_, i) => ({ table: 'o', column: String(i) }));
+  const sales = { id: 'sales', label: 'Sales', visibility: 'visible', aggregate: 'sum', input: { ...fields[0], family: 'numeric' },
+    factKey: ['id'], additivity: 'additive', requiredScopeIds: ['open'], dimensions: fields };
+  const orders = { ...sales, aggregate: 'count', id: 'orders', label: 'Orders', dimensions: fields.slice(1) };
+  const ratio = { id: 'average', label: 'Average', operation: 'ratio', denominatorGrain: 'group', filterScope: 'filtered',
+    numeratorId: sales.id, denominatorId: orders.id, visibility: 'visible' };
+  const share = { ...ratio, id: 'share', label: 'Share', operation: 'percent_of_total', denominatorGrain: 'total',
+    numeratorId: ratio.id, denominatorId: ratio.id };
+  const model = { revision: 3, definition: { measures: [sales, orders], calculations: [share, ratio] } };
+  const tile = { title: 'Shares', kind: 'bar', dimensions: fields.slice(1), measures: [], measure: { id: 'share', modelRevision: 3 } };
+  const resolved = visibleMeasures(model).find(entry => entry.id === 'share');
+  assert.deepEqual(resolved.dimensions, orders.dimensions);
+  assert.deepEqual(resolved.requiredScopeIds, ['open']);
+  assert.deepEqual(resolved.components, [sales, orders]);
+  assert.equal(drillSourceCount(tile, resolved), 64);
+  assert.match(tileErrors(tile, model).join(' '), /62 dimensions/);
+  tile.dimensions.pop();
+  assert.deepEqual(tileErrors(tile, model), []);
+  tile.dimensions = [fields[0]];
+  assert.equal(needsTileRepair(tile, model), true);
+  assert.match(tileErrors(tile, model).join(' '), /incompatible/);
+  for (const changes of [{ visibility: 'hidden' }, { numeratorId: 'missing' }, { numeratorId: share.id }, { denominatorGrain: 'total' }]) {
+    model.definition.calculations = [share, { ...ratio, ...changes }];
+    assert.deepEqual(visibleMeasures(model), [sales, orders]);
+  }
+});
+
+test('the editor reserves both group and total operands of nested calculations', () => {
+  const dimensions = Array.from({ length: 63 }, (_, i) => ({ table: 'fact', column: String(i) }));
+  const measures = ['won', 'attempts'].map(id => ({ id, visibility: 'visible', aggregate: 'sum', dimensions,
+    factKey: ['id'], requiredScopeIds: [], input: { table: 'fact', column: id, family: 'integer' } }));
+  const rate = { id: 'rate', visibility: 'visible', operation: 'ratio', denominatorGrain: 'group',
+    numeratorId: 'won', denominatorId: 'attempts', filterScope: 'filtered' };
+  const share = { ...rate, id: 'share', operation: 'percent_of_total', denominatorGrain: 'total', denominatorId: 'won' };
+  for (const [denominatorId, limit] of [['won', 62], ['rate', 61]]) {
+    const result = { ...rate, id: 'result', numeratorId: 'share', denominatorId };
+    const model = { revision: 3, definition: { measures, calculations: [share, rate, result] } };
+    const tile = { title: 'Share', kind: 'bar', dimensions: dimensions.slice(0, limit), measures: [],
+      measure: { id: 'result', modelRevision: 3 } };
+    assert.deepEqual(tileErrors(tile, model), []);
+    assert.equal(needsTileRepair(tile, model), false);
+    tile.dimensions.push(dimensions[limit]);
+    assert.ok(tileErrors(tile, model).some(error => error.includes(limit + ' dimensions')));
+    assert.equal(needsTileRepair(tile, model), true);
+  }
+});
+
+test('a composite drill requires distinct, labeled choices from the matching preview', () => {
+  const tile = { kind: 'kpi', dimensions: [], measures: [], measure: { id: 'share', modelRevision: 2 } };
+  const choice = { componentIndex: 0, label: 'Sales', role: 'Numerator and denominator', grain: 'total' };
+  const calculation = { operation: 'percent_of_total', numeratorId: 'sales', denominatorId: 'sales',
+    denominatorGrain: 'total', filterScope: 'filtered' };
+  const plan = { outputLabels: ['Share'], drillAvailable: true, measure: { ...tile.measure, calculation, outputIndex: 0 } };
+  const count = (drillComponents, changes) => resultMeasureCount(tile, { plan: { ...plan, drillComponents, ...changes }, columns: [{}] });
+  assert.equal(count([choice]), 1);
+  assert.equal(count([choice], { measure: { ...plan.measure, modelRevision: 3 } }), 0);
+  assert.equal(count([choice], { measure: { ...tile.measure, outputIndex: 0, aggregate: 'sum' } }), 0);
+  assert.equal(count(undefined, { drillAvailable: false }), 1);
+  for (const options of [undefined, [], [null], [choice, choice], [{ ...choice, grain: 'other' }],
+    [{ ...choice, componentIndex: 1 }], [{ ...choice, componentIndex: '0' }], [{ ...choice, role: '' }]]) assert.equal(count(options), 0);
+  assert.equal(resultMeasureCount({ ...tile, measure: null, measures: [{}] },
+    { plan: { drillComponents: [choice] }, columns: [{}] }), 0);
+});
+
+test('incomplete component paths cannot enable contributing records, including nested operands', () => {
+  const complete = (...roles) => completeDrillRoles(roles.map(role => ({ role })));
+  assert.equal(complete('Numerator and denominator'), true);
+  assert.equal(complete('Numerator', 'Denominator / Numerator', 'Denominator / Denominator'), true);
+  assert.equal(complete('Numerator'), false);
+  assert.equal(complete('Numerator', 'Denominator / Denominator'), false);
+  assert.equal(complete('Numerator', 'Numerator'), false);
+  assert.equal(complete('Numerator', 'Denominator', 'Numerator and denominator'), false);
 });
 
 test('count ticks keep whole units on both axes without rounding percentages or continuous measures', () => {

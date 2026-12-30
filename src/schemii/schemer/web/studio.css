@@ -292,6 +292,18 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
 .expanded-dialog.show-details .expanded-chart-body, .expanded-dialog.show-details .expanded-chart-pane .viewer-footer { display: none; }
 .filter-chips { display: flex; flex-wrap: wrap; gap: 2px 6px; margin-top: 4px; max-height: 12vh; overflow: auto; font-size: 12px; }
 .filter-chips span { color: var(--text); font-weight: 600; }
+.component-summary { flex-basis: 100%; }
+.filter-chips + .ui-button { margin-top: 6px; }
+.component-picker {
+  width: min(100%, 520px); margin-inline: auto; padding: clamp(16px, 4vw, 40px) 16px; overflow-y: auto;
+}
+.component-picker p { margin-block: 6px 16px; }
+.component-picker .ui-button {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px;
+  width: 100%; margin-top: 8px; padding: 12px; text-align: left; white-space: normal; overflow-wrap: anywhere;
+}
+.component-picker span { color: var(--accent-bright); font-size: var(--ui-type-label); }
+.component-picker small { grid-column: 1 / -1; font-size: var(--ui-type-label); color: var(--muted); }
 .sql-dialog { width: min(1000px,calc(100vw - 28px)); max-height: calc(100dvh - 40px); }
 .sql-dialog[open] { display: grid; grid-template-rows: auto minmax(0,1fr); }
 .sql-dialog .ui-dialog__head .actions { display: flex; flex: none; }
@@ -357,6 +369,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .expanded-dialog { inset: 6px; width: calc(100vw - 12px); height: calc(100dvh - 12px); }
   .expanded-pane-header { padding: 10px; gap: 6px; }
   .expanded-pane-header .actions { gap: 0; flex: none; }
+  .filter-chips + .ui-button { min-height: 40px; }
   .pane-title { font-size: 14px; }
   .viewer-footer { padding: 8px 12px; }
   .viewer-footer > .hint { flex-basis: 100%; }

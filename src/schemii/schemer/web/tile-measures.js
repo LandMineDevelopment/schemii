@@ -10,9 +10,12 @@ export function measurePicker(tile, model, catalog, selected, render) {
   const available = visibleMeasures(model);
   if (!available.length && !tile.measure) return null;
   const labels = available.map(item => item.label);
-  const choices = [['', 'Inline fields'], ...available.map(({ id, label }) => [
-    id, labels.indexOf(label) === labels.lastIndexOf(label) && label !== 'Inline fields' ? label : `${label} · ${id}`,
-  ])];
+  const display = ({ id, label }) => labels.indexOf(label) === labels.lastIndexOf(label) && label !== 'Inline fields'
+    ? label : `${label} · ${id}`;
+  const choices = [['', 'Inline fields'], ...available.map(item => {
+    const type = item.operation === 'ratio' ? 'Ratio' : 'Percent of total';
+    return [item.id, item.operation ? `${display(item)} · ${type}` : display(item)];
+  })];
   const stale = tile.measure && !selected;
   const picker = modelSelect('Saved measure', choices, stale ? null : selected?.id || '', choose);
   const section = element('section', { className: 'field-section tile-measure' }, [
@@ -22,12 +25,27 @@ export function measurePicker(tile, model, catalog, selected, render) {
   if (stale) {
     picker.querySelector('input').placeholder = 'Choose a measure or inline fields';
     const match = available.find(item => item.id === tile.measure.id);
+    const hidden = [model.definition.measures, model.definition.calculations]
+      .some(items => items?.some(item => item.id === tile.measure.id && item.visibility === 'hidden'));
     note(`Saved with model v${tile.measure.modelRevision}. ` + (match
-      ? `Review “${match.label}” and select it again to use this version.`
+      ? `Review “${display(match)}” and select it again to use this version.`
+      : hidden ? 'The previous measure is hidden. Choose another measure or switch to inline fields.'
       : 'The previous measure is no longer available.'));
   } else if (selected) {
-    const aggregate = selected.aggregate.replaceAll('_', ' ').toUpperCase();
-    note(`${aggregate} · ${fieldLabel(model.definition, catalog, selected.input)}`);
+    if (selected.operation) {
+      const operand = id => display(available.find(item => item.id === id));
+      const left = operand(selected.numeratorId), right = operand(selected.denominatorId);
+      const grouped = tile.dimensions.length > 0;
+      if (selected.denominatorGrain === 'total') {
+        note(grouped ? `“${left}” for this group ÷ “${right}” across all filtered groups, including those outside the preview.`
+          : `Without grouping, both sides use “${left}” across all filtered rows.`);
+      } else {
+        note(`${left} ÷ ${right} · ${grouped ? 'within each filtered group' : 'across all filtered rows'}`);
+      }
+    } else {
+      const aggregate = selected.aggregate.replaceAll('_', ' ').toUpperCase();
+      note(`${aggregate} · ${fieldLabel(model.definition, catalog, selected.input)}`);
+    }
     const required = model.definition.scopes.filter(scope => selected.requiredScopeIds?.includes(scope.id));
     if (required.length) note(`Required filters · ${required.map(scope => scope.label || scope.id).join(', ')}`);
     if (required.some(scope => scope.requirement === 'optional')) {

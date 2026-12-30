@@ -299,26 +299,29 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       void runTile(tile);
       if (!streams.main.has(tile.id)) return;
     }
-    openExpanded({ tile, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export,
-      verifyExport: permissions.edit ? verifyExport : null, canDrill: permissions.drill, canViewSql: permissions.edit, cache: streams.main.get(tile.id),
+    openExpanded({ tile, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export === true,
+      verifyExport: permissions.edit ? verifyExport : null, canDrill: permissions.drill === true, canViewSql: permissions.edit === true, cache: streams.main.get(tile.id),
+      planDetail: (selection, current) => showTileSql(tile, selection, current),
       createDrillCache: (selection, refresh) => streams.drill(tile, selection, refresh),
       hideDrill: cache => streams.hideDrill(cache), retryAt: () => retryAt, onRefresh: () => void runTile(tile) });
   }
 
-  async function showTileSql(tile) {
-    if (!permissions.edit || !readyToRun()) return;
-    const plan = streams.main.get(tile.id)?.plan;
+  async function showTileSql(tile, selection, current = () => true) {
+    if (!permissions.edit || (selection && !permissions.drill) || !readyToRun()) return;
+    const plan = !selection && streams.main.get(tile.id)?.plan;
     if (plan?.sql) { openSql(plan, `${tile.title} · executed SQL`); return; }
     planRequest?.abort();
     const controller = planRequest = new AbortController(), origin = dashboard;
     try {
       const generated = await reportRead(`${API}/${origin.id}/tiles/${encodeURIComponent(tile.id)}/plan`,
-        { method: 'POST', body: { expectedRevision: origin.revision }, signal: controller.signal });
-      if (!controller.signal.aborted && origin === dashboard) openSql(generated, `${tile.title} · generated SQL`);
+        { method: 'POST', body: { ...currentView().body, selection }, signal: controller.signal });
+      if (!controller.signal.aborted && origin === dashboard && current()) {
+        openSql(generated, `${selection ? 'Detail rows' : tile.title} · generated SQL`);
+      }
     } catch (error) {
       if (controller.signal.aborted || origin !== dashboard) return;
       if (lostAccess(error)) revoke(error);
-      else message(error.message);
+      else if (current()) message(error.message);
     }
   }
 

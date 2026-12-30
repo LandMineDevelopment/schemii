@@ -4,7 +4,7 @@ import { dimensionLabel, lineSeries, linePath, lineTicks, measureTicks } from '.
 import { barColor, barGroups, dimensionName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
-import { isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
+import { completeDrillRoles, isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
@@ -88,13 +88,12 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   const { compact = false, modelId } = settings;
   // Viewer projections hide the configured detail fields. The plan supplies
   // eligibility separately from the caller's current permission to drill.
-  // A single-output mark cannot choose a calculation component on the user's behalf.
   const plan = fullResult.plan;
-  const onDrill = plan?.drillAvailable === true && plan.drillComponents === undefined && !plan.measure?.calculation
-    ? settings.onDrill : null;
   const count = resultMeasureCount(tile, fullResult);
-  const message = tile.kind === 'kpi' ? kpiMessage(tile, fullResult, count)
-    : fullResult.rows.length && tile.kind !== 'detail' && !count ? 'The result does not match this tile. Refresh the dashboard.' : '';
+  const onDrill = count && plan?.drillAvailable === true && (!plan.drillComponents || completeDrillRoles(plan.drillComponents))
+    ? settings.onDrill : null;
+  const message = fullResult.rows.length && tile.kind !== 'detail' && !count ? 'The result does not match this tile. Refresh the dashboard.'
+    : tile.kind === 'kpi' ? kpiMessage(tile, fullResult, count) : '';
   if (message || !fullResult.rows.length) {
     const text = message || (fullResult.loading ? 'Waiting for the first rows…' : fullResult.error ? fullResult.error
       : fullResult.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.');

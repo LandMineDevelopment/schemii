@@ -1,12 +1,22 @@
 import { timeAnalysisErrors } from './time-analysis.js';
 import { availableFields } from './report-state.js';
+import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { aggregateChoices, isNumericColumn } from '#model/model-columns.js';
 
 export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
-export const fieldKey = field => JSON.stringify([field.table, field.column]);
+export { fieldKey };
 const aggregates = new Set(['count', 'count_distinct', 'sum', 'avg', 'min', 'max']);
 export function visibleMeasures(model) {
-  return (model.definition.measures || []).filter(item => item.visibility === 'visible' && item.input && aggregates.has(item.aggregate));
+  const { measures = [], calculations = [] } = model.definition;
+  const base = measures.filter(item => item.visibility === 'visible' && item.input && aggregates.has(item.aggregate));
+  const index = measureIndex({ measures: base, calculations });
+  const choices = [...base];
+  for (const item of calculations) {
+    if (item.visibility !== 'visible') continue;
+    const { measure, components, width } = bindMeasure(index, item);
+    if (measure) choices.push({ ...measure, components, width });
+  }
+  return choices;
 }
 export function savedMeasure(tile, model) {
   if (tile.measure && model && tile.measure.modelRevision === model.revision) {
@@ -15,33 +25,70 @@ export function savedMeasure(tile, model) {
 }
 export function drillSourceCount(tile, measure) {
   const sources = [...tile.dimensions, ...(tile.measures || []), ...(tile.detailFields || [])];
-  if (measure) sources.push(measure.input);
+  if (measure) for (const component of measure.components || [measure]) sources.push(component.input);
   return new Set(sources.map(fieldKey)).size;
 }
+// Reserve the widest intermediate projection, including group and total values.
+export const dimensionLimit = measure => 64 - (measure?.width ?? 1);
+function incompatibleDimensions(tile, measure) {
+  const allowed = new Set(measure.dimensions?.map(fieldKey));
+  return tile.dimensions.some(field => !allowed.has(fieldKey(field)) || (field.aggregate && field.aggregate !== 'none'));
+}
 const measureCount = tile => (tile.measures?.length || 0) + Number(!!tile.measure);
+function validDrillComponents(plan) {
+  const choices = plan.drillComponents;
+  if (choices === undefined) return !plan.measure?.calculation || !plan.drillAvailable;
+  if (plan.measure?.aggregate || !Array.isArray(choices) || !choices.length) return false;
+  const indices = new Set();
+  for (const choice of choices) {
+    if (!Number.isSafeInteger(choice?.componentIndex) || choice.componentIndex < 0
+      || choice.componentIndex >= choices.length || indices.has(choice.componentIndex)
+      || typeof choice.role !== 'string' || !choice.role.trim() || typeof choice.label !== 'string' || !choice.label.trim()
+      || !['group', 'total'].includes(choice.grain)) return false;
+    indices.add(choice.componentIndex);
+  }
+  return true;
+}
+// Each calculation supplies both sides, or one shared path when both inputs
+// have the same grain and measure. A partial list must not enable a drill.
+export function completeDrillRoles(components) {
+  const branches = new Map(), leaves = new Set();
+  for (const { role } of components) {
+    let path = '';
+    for (const side of role.split(' / ')) {
+      if (!['Numerator', 'Denominator', 'Numerator and denominator'].includes(side)) return false;
+      if (!branches.has(path)) branches.set(path, new Set());
+      branches.get(path).add(side);
+      path += '/' + side;
+    }
+    if (leaves.has(path)) return false;
+    leaves.add(path);
+  }
+  for (const [path, sides] of branches) {
+    if (leaves.has(path) || sides.size !== (sides.has('Numerator and denominator') ? 1 : 2)) return false;
+  }
+  return leaves.size > 0;
+}
 // A shared tile has neither the pin nor the input field. Only the execution's
 // exact projection can establish one measure after the displayed dimensions.
 export function resultMeasureCount(tile, { plan, columns }) {
-  if (tile.kind === 'detail') return 0;
-  if (tile.measures?.length) return tile.measure ? 0 : tile.measures.length;
+  if (tile.kind === 'detail' || plan?.drill) return 0;
+  if (tile.measures?.length) return tile.measure || plan?.measure || plan?.drillComponents !== undefined ? 0 : tile.measures.length;
   const labels = plan?.outputLabels, index = tile.dimensions.length;
   if (tile.timeAnalysis || !Array.isArray(labels) || labels.length !== index + 1
     || columns.length !== labels.length || !labels.every(label => typeof label === 'string' && label.trim())) return 0;
   if (plan.measure && (plan.measure.id !== tile.measure?.id || plan.measure.modelRevision !== tile.measure?.modelRevision
     || plan.measure.outputIndex !== index)) return 0;
-  return 1;
+  return validDrillComponents(plan) ? 1 : 0;
 }
-export const kpiGuidance = 'For a KPI, aggregate one source field. To show each group, switch to an aggregation report.';
+export const kpiGuidance = 'For a KPI, choose one saved measure or aggregate one source field. To show each group, switch to an aggregation report.';
 export function isKpiMeasure(tile, count = measureCount(tile)) {
   return !tile.dimensions.length && count === 1 && (!tile.measures?.length || aggregates.has(tile.measures[0].aggregate));
 }
 export function needsTileRepair(tile, model) {
   const measure = savedMeasure(tile, model);
-  // Editing another tile must preserve a current calculation, even when
-  // its components are not among the base measures in the picker.
-  const calculation = tile.measure && tile.measure.modelRevision === model?.revision
-    && model.definition.calculations?.some(item => item.id === tile.measure.id && item.visibility === 'visible');
-  return (tile.measure && !measure && !calculation) || (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
+  return (tile.measure && (!measure || incompatibleDimensions(tile, measure) || tile.dimensions.length > dimensionLimit(measure)))
+    || (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
 }
 export function newTile() {
   return { id: crypto.randomUUID(), title: '', kind: 'bar', dimensions: [], measures: [], detailFields: [], reportFilters: [], limit: 100 };
@@ -55,8 +102,7 @@ export function tileErrors(tile, model, catalog) {
   if (tile.measure) {
     if (!measure) errors.push('Choose a saved measure again or switch to inline fields.');
     else {
-      const allowed = new Set(measure.dimensions?.map(fieldKey));
-      if (tile.dimensions.some(field => !allowed.has(fieldKey(field)) || (field.aggregate && field.aggregate !== 'none'))) {
+      if (incompatibleDimensions(tile, measure)) {
         errors.push('Remove incompatible dimensions or choose another measure.');
       }
       if (chart && ['min', 'max'].includes(measure.aggregate) && !isNumericColumn(measure.input)) {
@@ -75,6 +121,7 @@ export function tileErrors(tile, model, catalog) {
     : 'Choose at least one dimension for this chart.');
   if (tile.kind === 'donut' && count > 1) errors.push('Choose one measure for this view.');
   if (tile.dimensions.length + count > 64 || tile.detailFields?.length > 64) errors.push('Choose no more than 64 output columns.');
+  else if (measure && tile.dimensions.length > dimensionLimit(measure)) errors.push(`This calculation allows up to ${dimensionLimit(measure)} dimensions.`);
   else if (drillSourceCount(tile, measure) > 64) errors.push('Tile and drill columns together can use at most 64 distinct source fields.');
   return tile.measure ? errors : [...errors, ...timeAnalysisErrors(tile, model, catalog)];
 }

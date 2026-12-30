@@ -119,8 +119,15 @@ export class DashboardStreams {
         if (selection || replacing) await this.verify(view, signal);
         signal.throwIfAborted();
         return readResultStream(`${tileUrl(view, id)}/executions/stream`, { ...view.body, selection }, frame => {
-          if (frame.type === 'start') emit({ ...frame, plan: frame.tiles.find(item => item.tileId === id)?.plan });
-          else emit(frame);
+          if (frame.type === 'start') frame = { ...frame, plan: frame.tiles.find(item => item.tileId === id)?.plan };
+          // Never display a calculation preview as the raw records of one of
+          // its components, including when a response has lost its start frame.
+          if (selection?.componentIndex !== undefined && (
+            (frame.type === 'start' && (frame.plan?.drill !== true || frame.plan.measure || frame.plan.drillComponents))
+            || (frame.type === 'rows' && (frame.tileId !== id || !cache.plan)))) {
+            throw new Error('These rows do not match the selected component. Refresh the tile.');
+          }
+          emit(frame);
         }, signal, control);
       },
       onChange: () => {
