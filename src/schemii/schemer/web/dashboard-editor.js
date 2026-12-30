@@ -75,6 +75,13 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     button.focus();
     return true;
   }
+  function hasRoom() {
+    const limit = report.maximumTiles;
+    if (report.dashboard.tiles.length < limit) return true;
+    message(Number.isInteger(limit) ? `This dashboard is full (${limit} ${limit === 1 ? "tile" : "tiles"} maximum). Choose another dashboard or remove a tile.`
+      : 'Reload the dashboard to check its tile limit.');
+    return false;
+  }
   function startMetric({ ownerId, link }) {
     const { dashboard, model, catalog } = report;
     if (!report.editable || dashboard?.ownerId !== ownerId || !canOpenModel()) {
@@ -83,7 +90,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     if (report.saving || document.querySelector('dialog[open]')) return message('Finish editing, then start again from Explore.');
     if (dashboard.modelId !== link.modelId) return message('This dashboard uses a different model. Start again from Explore.');
     if (needsUpdate(' Then start the tile again from Explore.')) return;
-    if (dashboard.tiles.length >= 64) return message('This dashboard is full. Choose another dashboard from Explore.');
+    if (!hasRoom()) return;
     try {
       const tile = metricTile(link, model, catalog);
       $('add-tile').focus();
@@ -135,7 +142,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     } catch (error) { if (report.dashboard) message(error.message); }
   }
   async function duplicateTile(tile) {
-    if (report.saving || !report.editable || needsUpdate()) return;
+    if (report.saving || !report.editable || needsUpdate() || !hasRoom()) return;
     try {
       const copied = { ...structuredClone(tile), id: crypto.randomUUID(), title: `${tile.title.slice(0, 120)} copy` };
       if (await update({ tiles: [...report.dashboard.tiles, copied] }) !== report.dashboard) return;
@@ -220,8 +227,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
           if (signal.aborted || !dialog.open) return;
         }
         dialog.close('saved');
-        if (mode !== 'rename') await created(saved);
-        if (metric && report.dashboard?.id === saved.id) startMetric(metric);
+        if (mode !== 'rename') await created(saved, metric ? () => startMetric(metric) : undefined);
       } catch (failure) { error.textContent = failure.message; }
       finally { pending = false; unlock(); }
     };
@@ -298,7 +304,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   $('rename-dashboard').addEventListener('click', () => dashboardDialog('rename'), { signal });
   $('duplicate-dashboard').addEventListener('click', () => dashboardDialog('duplicate'), { signal });
   $('delete-dashboard').addEventListener('click', deleteDashboard, { signal });
-  $('add-tile').addEventListener('click', () => editTile(newTile()), { signal });
+  $('add-tile').addEventListener('click', () => { if (report.dashboard && hasRoom()) editTile(newTile()); }, { signal });
   $('manage-dashboard-filters').addEventListener('click', manageDashboardFilters, { signal });
   $('update-dashboard-model').addEventListener('click', updateDashboardModel, { signal });
   return { update, startMetric, createWithMetric: metric => dashboardDialog('create', metric),

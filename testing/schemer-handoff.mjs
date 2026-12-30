@@ -51,6 +51,7 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
   const selected = viewport === phone ? units : share;
   const pin = { id: selected.id, modelRevision: 3 };
   const writes = [], reads = [], errors = [];
+  let failContext = false, maximumTiles = 20;
   const dashboard = { id: 'owned', ownerId: 'me', name: 'Order report', modelId: id,
     modelRevision: 3, revision: 8, tiles: [], selections: {} };
   const other = { ...dashboard, id: 'another', name: 'Another report' };
@@ -103,7 +104,11 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
       .map(({ name, id }) => ({ id, name, tileCount: 0 })) });
     if (path === modelPath) return ok(model);
     if (path === modelPath + '/dependencies') return ok({ dashboards: destinations.map(({ id, name }) => ({ id, name })) });
-    if (path.endsWith('/context')) return ok({ dashboard: path.includes('/created/') ? created : dashboard,
+    if (path.endsWith('/context') && failContext) {
+      failContext = false;
+      return route.fulfill({ status: 503, json: { error: { code: 'unavailable', message: 'Temporarily unavailable.' } } });
+    }
+    if (path.endsWith('/context')) return ok({ maximumTiles, dashboard: path.includes('/created/') ? created : dashboard,
       model, catalog: api.catalog, permissions: { edit, drill: false, export: false } });
     if (path.endsWith('/ai/status')) return ok({ providers: [] });
     return route.abort();
@@ -202,7 +207,10 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
     await expect(create.getByRole('alert')).toContainText('now v4');
     assert.deepEqual(writes, []);
     model.revision--;
+    failContext = true;
     await button(create, 'Create dashboard').click();
+    await expect(fresh.locator('#notice')).toContainText('Saved “Regional sales”');
+    await button(fresh, 'Retry').click();
     await expect(fresh.locator('.tile-editor')).toContainText('orders · region');
     assert.deepEqual(writes, [{ path: apiPath, method: 'POST', body: { name: 'Regional sales',
       modelId: id, modelRevision: 3, optionalFilters: [], selections: {}, tiles: [] } }]);
@@ -213,6 +221,17 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
     await fresh.close();
   } else {
     destinations = [dashboard];
+    maximumTiles = 1;
+    dashboard.tiles = [{ id: 'existing', kind: 'kpi', title: 'Existing', measures: [], measure: pin,
+      dimensions: [], detailFields: [], selections: {}, reportFilters: [], limit: 100 }];
+    const full = await open(route);
+    await button(full, 'Start tile').click();
+    await expect(full.locator('#notice')).toContainText('full');
+    await expect(full.locator('.tile-editor')).toHaveCount(0);
+    assert.deepEqual(writes, []);
+    await full.close();
+    maximumTiles = 20;
+    dashboard.tiles = [];
     const canceled = await open(route);
     await button(canceled, 'Cancel').click();
     await expect(canceled.locator('#notice')).toContainText('canceled');

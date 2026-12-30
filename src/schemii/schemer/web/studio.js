@@ -90,11 +90,11 @@ function changed(next, opened = false) {
   else if (opened) library.push(summaryOf(next));
   renderLibrary();
 }
-function created(saved) {
+function created(saved, onOpen) {
   if (libraryRequest) void readLibrary();
   library.push(summaryOf(saved));
   renderLibrary(saved.id);
-  return openDashboard(saved.id, false, saved.name);
+  return openDashboard(saved.id, false, { savedName: saved.name, onOpen });
 }
 async function removed(item) {
   clearView();
@@ -184,8 +184,7 @@ async function startFromExplore(account, hash) {
     return message('Finish your current changes, then start again from Explore.');
   }
   if (!choice.dashboardId) return editor.createWithMetric(choice);
-  await openDashboard(choice.dashboardId);
-  if (viewer.dashboard?.id === choice.dashboardId) editor.startMetric(choice);
+  await openDashboard(choice.dashboardId, false, { onOpen: () => editor.startMetric(choice) });
 }
 
 // Following a fragment in an already open tab must not replace its draft.

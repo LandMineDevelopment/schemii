@@ -20,7 +20,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   let dashboard, model, catalog, slicerDraft, slicersDirty = false, filtersExpanded = false;
   let writing, saving = false, slicerEditVersion = 0;
   let permissions = { edit: false, export: false, drill: false };
-  let contextRequest, planRequest, deferredOpen, deferredRun, retryTimer, retryAt = 0;
+  let contextRequest, planRequest, deferredOpen, deferredRun, retryTimer, retryAt = 0, maximumTiles;
   const labels = new Map();
   const editor = bindEditor({
     get dashboard() { return dashboard; },
@@ -28,6 +28,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     get catalog() { return catalog; },
     get saving() { return saving; },
     get editable() { return permissions.edit; },
+    get maximumTiles() { return maximumTiles; },
     get modelLink() { return access().modelAuthor ? $('review-dashboard-model').href : null; },
     get selections() { return slicerDraft.selections; },
     get editVersion() { return slicerEditVersion; },
@@ -159,7 +160,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     }
   }
   function adoptModel(context, version) {
-    model = context.model; catalog = context.catalog; permissions = context.permissions;
+    model = context.model; catalog = context.catalog; maximumTiles = context.maximumTiles; permissions = context.permissions;
     slicersDirty = version !== slicerEditVersion;
     labels.clear(); renderHeading();
     if (slicersDirty) {
@@ -371,14 +372,14 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     setSaving(false);
   }
 
-  async function openDashboard(id, refresh = false, savedName = '') {
+  async function openDashboard(id, refresh = false, options = {}) {
     if (signal.aborted || (contextRequest?.dashboardId === id && !contextRequest.signal.aborted)) return;
-    const confirmation = savedName ? `Saved “${savedName}”. ` : '';
+    const confirmation = options.savedName ? `Saved “${options.savedName}”. ` : '';
     if (Date.now() < retryAt) {
-      retryMessage(confirmation + 'Reports are busy. Try again shortly.', () => openDashboard(id, refresh, savedName));
+      retryMessage(confirmation + 'Reports are busy. Try again shortly.', () => openDashboard(id, refresh, options));
       return;
     }
-    if (document.hidden && !refresh) { deferredOpen = { id, savedName }; return; }
+    if (document.hidden && !refresh) { deferredOpen = { id, options }; return; }
     const origin = dashboard, previousModel = model, wasViewer = !permissions.edit;
     if (refresh) {
       stopRuns({ keepCache: true });
@@ -388,8 +389,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       clearView();
       $('empty-dashboard').hidden = true;
     }
-    const controller = contextRequest = new AbortController();
-    controller.dashboardId = id; controller.savedName = savedName;
+    const controller = contextRequest = Object.assign(new AbortController(), { dashboardId: id, options });
     message(refresh ? 'Refreshing dashboard…' : confirmation + 'Loading dashboard…');
     try {
       const context = await reportRead(contextUrl(id), { signal: controller.signal });
@@ -401,7 +401,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       permissions = { ...context.permissions, edit: access().author && context.permissions.edit };
       dashboard = refresh && wasViewer && !permissions.edit
         ? { ...next, selections: refreshedSelections(origin, previousModel, next, context.model) } : next;
-      model = context.model; catalog = context.catalog; slicersDirty = false;
+      model = context.model; catalog = context.catalog; maximumTiles = context.maximumTiles; slicersDirty = false;
       changed(next, true);
       $('empty-dashboard').hidden = true; $('dashboard-content').hidden = false;
       history.replaceState(null, '', `/schemer?dashboard=${encodeURIComponent(id)}`);
@@ -410,6 +410,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       if (modelNeedsUpdate()) message(permissions.edit && !access().modelAuthor
         ? 'The source model changed. Review this dashboard before updating.' : staleModelMessage(permissions.edit));
       else void runAll(true);
+      options.onOpen?.();
     } catch (error) {
       if (controller.signal.aborted || contextRequest !== controller) return;
       if (lostAccess(error)) { revoke(error, id); return; }
@@ -417,7 +418,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
         : refresh ? error.message : `The source model could not be loaded. ${error.message}`;
       retryMessage(confirmation + text, () => {
         if (refresh) { if (dashboard === origin) void refreshDashboard(); }
-        else if (!dashboard) void openDashboard(id, false, savedName);
+        else if (!dashboard) void openDashboard(id, false, options);
       });
     } finally {
       if (contextRequest === controller) {
@@ -474,15 +475,14 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
         contextRequest.abort();
         if (dashboard) {
           retryMessage('Refresh canceled while this tab was hidden.', refreshDashboard);
-        } else deferredOpen = { id: contextRequest.dashboardId, savedName: contextRequest.savedName };
+        } else deferredOpen = { id: contextRequest.dashboardId, options: contextRequest.options };
       }
       if (streams.active.size || streams.drills.size) stopRuns({ keepCache: true });
-      planRequest?.abort();
-      return;
+      planRequest?.abort(); return;
     }
     if (deferredOpen) {
-      const { id, savedName } = deferredOpen; deferredOpen = null;
-      void openDashboard(id, false, savedName);
+      const { id, options } = deferredOpen; deferredOpen = null;
+      void openDashboard(id, false, options);
     } else if (deferredRun && deferredRun === dashboard) void runAll();
   }
   document.addEventListener('visibilitychange', visibilityChanged, { signal });
