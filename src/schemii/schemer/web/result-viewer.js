@@ -179,12 +179,12 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     if (detailCache.hasMore) void detailCache.loadMore();
     else renderDetails();
   }
-  function footer(host, stream) {
+  function footer(host, stream, snapshot) {
     host.hidden = !canExport;
     if (!canExport) return;
     const selection = host === detailFooter;
     const existing = footers.get(host);
-    if (existing?.stream === stream) return existing.update();
+    if (existing?.stream === stream) return existing.update(snapshot);
     clearFooter(host);
     const status = element('span', { className: 'hint', attrs: { role: 'status' } });
     host.append(status);
@@ -216,18 +216,18 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const fresh = selection ? 'Download reads the selection from the source again.' : 'Download runs a fresh query on the source.';
     const mounted = {
       stream, transfer: null,
-      update() {
-        displayedRows = stream.rows.length;
+      update(result) {
+        displayedRows = result.rows.length;
         const cached = csv && displayedRows > 0;
         if (csv) csv.hidden = !cached;
-        const partial = !stream.complete || stream.limitReached;
+        const partial = !result.complete || result.limitReached;
         const subset = `Cached CSV saves ${displayedRows} row${displayedRows === 1 ? '' : 's'}${partial ? ' (partial)' : ''} from this browser. `;
         note.textContent = (cached ? subset : '') + fresh;
         if (!mounted.transfer) download.disabled = !stream.download || stream.disposed;
       },
     };
     footers.set(host, mounted);
-    mounted.update();
+    mounted.update(snapshot);
     download.onclick = async () => {
       if (mounted.transfer) {
         download.disabled = true;
@@ -266,7 +266,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
       pane('chart');
       clearFooter(chartFooter);
       chartFooter.hidden = true;
-    } else footer(chartFooter, cache);
+    } else footer(chartFooter, cache, result);
     stop.hidden = !result.loading;
     refresh.hidden = result.loading;
     refresh.disabled = result.failure?.stopState === 'requested' || Date.now() < retryAt();
@@ -299,7 +299,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     if (currentSelection.componentIndex !== undefined && data.plan?.drill !== true) {
       clearFooter(detailFooter);
       detailFooter.hidden = true;
-    } else footer(detailFooter, detailCache);
+    } else footer(detailFooter, detailCache, data);
   }
   if (canViewSql) chartActions.append(icon('sql', 'Show tile SQL', () => { if (cache.plan?.sql) openSql(cache.plan, `${tile.title} · executed SQL`); }));
   const refresh = icon('refresh', refreshLabel, () => { dialog.close(); onRefresh(); });
