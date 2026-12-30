@@ -11,7 +11,7 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.backends import TargetOperation
 from schemii.schemer import routes, streaming
 from schemii.schemer.access import OwnerReportAccess, ReportAccess
-from schemii.schemer.dashboard_models import Dashboard
+from schemii.schemer.dashboard_models import Dashboard, DashboardTile
 from schemii.schemer.filter_coverage import FilterCoverage
 from schemii.schemer.streaming import viewer_plan
 from schemii.schemer.tile_queries import DashboardPlanning, tile_plan
@@ -311,7 +311,15 @@ class CoverageTest(DashboardFixture):
             )
         # Fixed report conditions must not silently use a literal in place of an input.
         group = dict(conditions=[dict(INPUT, parameterId="key", value=3)])
-        stale = self.dashboard(dict(INLINE, reportFilters=[group]))
+        invalid = dict(INLINE, reportFilters=[group])
+        with self.assertRaisesRegex(ApiProblem, "filter"):
+            self.dashboard(invalid)
+        with self.assertRaisesRegex(ApiProblem, "filter"):
+            self.update(saved, invalid)
+        # Existing definitions still need the execution check.
+        stale = saved.model_copy(
+            update={"tiles": [DashboardTile.model_validate(invalid)]}
+        )
         with self.assertRaisesRegex(ApiProblem, "filter"):
             self.plan(stale)
 

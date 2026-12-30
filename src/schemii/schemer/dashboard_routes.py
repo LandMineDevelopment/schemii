@@ -8,7 +8,7 @@ from schemii.schemoo.models import ExploreState, ModelScope, ScopeSelection
 from schemii.schemoo.prototype import resolve_parameter
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
-from .dashboard_validation import dashboard_scope, tile_scope, validate_inline_measure, validate_output
+from .dashboard_validation import dashboard_scope, selected_option, tile_selections, validate_inline_measure, validate_output
 from .impact_models import ImpactRequest, ModelImpact
 from .model_impact import review_model
 from .time_analysis import validate_time_analysis
@@ -48,8 +48,7 @@ def _validate_selections(scopes: dict[str, ModelScope], selections: dict[str, Sc
         scope = scopes.get(key)
         if scope is None:
             continue
-        choice = selection.alternativeId
-        option = next((item for item in scope.alternatives if choice is None or item.id == choice), None)
+        option = selected_option(scope, selection)
         if option is None:
             raise ValueError(f"Unknown alternative for {scope.label or key}.")
         if scope.requirement == "optional" and not selection.active:
@@ -101,8 +100,7 @@ def validate_dashboard(services, owner, body):
         prompts = viewer_scopes(model, body, catalog)
 
     for tile in body.tiles:
-        if any(not tile_scope(scopes.get(key)) for key in tile.selections):
-            raise ValueError("Tile selections may only override required source-conditional model filters")
+        tile_selections(model.definition, body.optional_filters, body.selections, tile)
         _validate_selections(scopes, tile.selections)
         if tile.measure:
             selections = validation_selections(prompts, body, tile)
