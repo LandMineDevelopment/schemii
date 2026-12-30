@@ -118,6 +118,7 @@ export function createWorkspaceSession({
   async function loadActiveDesign({ discardPositions = false, refreshWorkspace = false } = {}) {
     if (!state.activeWorkspace || signal.aborted) return;
     const workspaceId = state.activeWorkspace.id;
+    const retryingActivation = !state.catalog && state.catalogError;
     const request = operations.beginRead();
     state.catalogError = null;
     loading(true);
@@ -154,6 +155,7 @@ export function createWorkspaceSession({
       const location = readWorkspaceNavigation(browser.location.href);
       if (!restoring() && location.workspaceId === workspaceId) {
         applyLocation(location);
+        if (retryingActivation) camera.restore(workspaceId);
         syncNavigation();
       }
     } catch (error) {
@@ -196,13 +198,17 @@ export function createWorkspaceSession({
     return ready();
   }
 
-  async function activate(workspace, request, mode) {
+  async function activate(workspace, request, { historyMode, location, generation }) {
     camera.persist();
     resetWorkspace(workspace, workspace.id === state.activeWorkspace?.id);
-    syncNavigation(mode);
+    syncNavigation(historyMode);
     await loadActiveDesign();
     if (!request.isCurrent() || state.activeWorkspace?.id !== workspace.id) return false;
-    if (state.catalog) camera.restore(workspace.id);
+    // Measure the restored selection with the correct layer and inspector in place.
+    if (state.catalog) {
+      if (location && generation === layerGeneration) applyLocation(location);
+      camera.restore(workspace.id);
+    }
     return true;
   }
 
@@ -211,7 +217,7 @@ export function createWorkspaceSession({
     const request = navigation.begin();
     try {
       if (!await allowNavigation(request, true, workspace.id) || !request.isCurrent()) return false;
-      return await activate(workspace, request, historyMode);
+      return await activate(workspace, request, { historyMode });
     } finally {
       request.finish();
     }
@@ -232,10 +238,7 @@ export function createWorkspaceSession({
       if (location.workspaceId) showToast("The workspace saved in this browser URL no longer exists.", { error: true });
       return true;
     }
-    if (activateWorkspace && !await activate(workspace, request, null)) return false;
-    if (!request.isCurrent()) return false;
-    // Stay on the failed target with its retry control and original selection URL.
-    if (!state.catalog) return true;
+    if (activateWorkspace) return activate(workspace, request, { historyMode: null, location, generation });
     if (generation === layerGeneration) applyLocation(location);
     return true;
   }

@@ -27,6 +27,10 @@ function validatedPreferences(raw) {
   const y = finiteInRange(raw.camera?.y, -MAX_CAMERA_COORDINATE, MAX_CAMERA_COORDINATE);
   const zoom = finiteInRange(raw.camera?.zoom, MIN_ZOOM, MAX_ZOOM);
   const camera = x === null || y === null || zoom === null ? null : { x, y, zoom };
+  const { width, height } = raw.camera || {};
+  if (camera && Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+    Object.assign(camera, { width, height });
+  }
   const inspector = DOCK_STATES.has(raw.inspector) ? raw.inspector : null;
   return {
     ...(camera ? { camera } : {}),
