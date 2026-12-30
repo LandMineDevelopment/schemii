@@ -157,6 +157,7 @@ class Fixture:
     list_aggregate: bool
     cast_instants: bool
     counted_pages: bool
+    report_csv_null: str
     extra_values: str = ""
     extra_cells: tuple = ()
     seed: Callable | None = None
@@ -165,16 +166,16 @@ class Fixture:
 
 FIXTURES = (
     Fixture("postgresql", "public", SERVER, SERVER, 4, add_column, json_plan,
-            analyze=True, list_aggregate=True, cast_instants=True, counted_pages=False,
+            analyze=True, list_aggregate=True, cast_instants=True, counted_pages=False, report_csv_null="",
             extra_values=""", 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float8, 'NaN'::text,
                 ARRAY[9007199254740993::bigint], '{"score":9007199254740993,"flag":true}'::jsonb""",
             extra_cells=("NaN", "Infinity", "-Infinity", "NaN", ["9007199254740993"],
                          {"score": "9007199254740993", "flag": True})),
     Fixture("sqlite", "main", SNAPSHOT, WORKING, 2, replace_table, detail_plan,
-            analyze=False, list_aggregate=False, cast_instants=False, counted_pages=True,
+            analyze=False, list_aggregate=False, cast_instants=False, counted_pages=True, report_csv_null=r"\N",
             seed=seed_snapshot, reference=snapshot_reference),
     Fixture("duckdb", "main", DUCKDB, DUCKDB, 2, None, None,
-            analyze=False, list_aggregate=False, cast_instants=True, counted_pages=True,
+            analyze=False, list_aggregate=False, cast_instants=True, counted_pages=True, report_csv_null=r"\N",
             seed=seed_duckdb, reference=duckdb_reference),
 )
 

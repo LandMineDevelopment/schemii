@@ -251,12 +251,12 @@ def download(viewer, path, body, labels):
     return rows
 
 
-def contributors(viewer, path, body, components):
+def contributors(viewer, path, body, components, csv_null):
     # The clicked group contributes a different pair of rows to each SUM.
     # Both total components must also return the off-preview West and Zero facts.
     east = [["East", "1", "2"]]
-    units = east + [["East", "0", ""]]
-    visits = east + [["East", "", "0"]]
+    units = east + [["East", "0", csv_null]]
+    visits = east + [["East", csv_null, "0"]]
     other = [
         ["West", "4", "40"],
         ["West", "4", "40"],
@@ -324,14 +324,19 @@ def exercise(api, admin, author, viewer, fixture, reader, timings):
     with stage(timings, "export"):
         ((value,),) = download(viewer, path + "/tiles/kpi", body, ["Rate"])
         ratio(value, WEIGHTED)
-        groups(download(viewer, grouped, body, ["Fact.region", "Rate"]), empty="")
+        groups(
+            download(viewer, grouped, body, ["Fact.region", "Rate"]),
+            empty=fixture.report_csv_null,
+        )
         groups(
             download(viewer, relative, body, ["Fact.region", "Relative"]),
             divisor=WEIGHTED,
-            empty="",
+            empty=fixture.report_csv_null,
         )
     with stage(timings, "contributors"):
-        drill = contributors(viewer, relative, body, components)
+        drill = contributors(
+            viewer, relative, body, components, fixture.report_csv_null
+        )
     with stage(timings, "refusals"):
         api(admin, "PATCH", "/admin/accounts/" + account["id"], access(can_drill=False))
         denied = api(viewer, "POST", relative + "/export", drill, 403)

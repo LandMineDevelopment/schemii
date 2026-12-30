@@ -38,7 +38,8 @@ relevant check and record its result and elapsed time.
   Discovery and direct execution must match Explore at 210/94 under the
   required measure scope. Adding the report filter must give 10/92 in
   Explore and the shared KPI, 1/2 in the one-row regional preview, and
-  1/2, 9/90 and a blank zero-divisor result in the complete CSV. The
+  1/2, 9/90 and a NULL zero-divisor result in the complete CSV (empty
+  field on PostgreSQL, `\N` on managed files). The
   comparison tile divides each regional rate by the filtered rate. Its
   component exports check both inputs at both grains, including equal
   facts beyond the preview. Removing drill access and advancing the model
