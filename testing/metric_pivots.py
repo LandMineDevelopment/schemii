@@ -6,6 +6,12 @@ from math import isclose
 
 REGION = dict(table="fact", column="region")
 DAY = dict(table="fact", column="sold_on")
+LEVELS = [
+    REGION,
+    dict(table="fact", column="tenant"),
+    DAY,
+    dict(table="fact", column="item"),
+]
 # Cell, row, column and grand totals over six non-NULL units in four cells.
 PIVOTS = {
     "matrix": [[1, 1, 6, 10], [5, 9, 6, 10], [4, 9, 4, 10], [0, 0, 6, 10]],
@@ -101,4 +107,49 @@ def pivot_contributors(viewer, path, body, csv_null):
                 ["Fact.region", "Fact.units", "Fact.visits"],
             )
             assert sorted(detail) == sorted(facts)
+    _nested_export(viewer, path + "/nested", body, labels, east, csv_null)
     return drill
+
+
+def nested_preview(row):
+    # First occupied cell is East, tenant 1, leap day, item 1. Parent averages
+    # include the filtered facts outside this preview and ignore one NULL.
+    assert row[:2] == ["East", "2024-02-29"]
+    assert list(map(int, row[6:19])) == [5, 5, 1, 0, 0, 0, 0, 0, 0, 0, 7, 1, 1]
+    assert list(map(int, row[24:])) == [0] * 7
+    for value, expected in zip(
+        [*row[2:6], *row[19:24]],
+        [1, 1 / 2, 1, 10 / 6, 1, 1 / 2, 1 / 2, 1 / 2, 6 / 5],
+        strict=True,
+    ):
+        assert isclose(float(str(value).removeprefix("'")), expected, rel_tol=1e-14)
+
+
+def _nested_export(viewer, path, body, labels, east, csv_null):
+    extra = [
+        "rowChild",
+        "columnChild",
+        "rowSubtotal",
+        "columnSubtotal",
+        "groupSubtotal",
+        "rowSubtotalTotal",
+        "columnSubtotalTotal",
+    ]
+    rows = download(
+        viewer, path, body, labels + extra + [name + "IsNull" for name in extra]
+    )
+    assert len(rows) == 7
+    nested_preview(rows[0])
+    assert rows[2][2] == csv_null and rows[2][11] == "1"
+    selection = dict(
+        pivotScope="groupSubtotal",
+        measureIndex=0,
+        dimensions=[dict(REGION, value="East"), dict(DAY, value="2024-02-29")],
+    )
+    records = download(
+        viewer,
+        path,
+        dict(body, selection=selection),
+        ["Fact.region", "Fact.units", "Fact.visits"],
+    )
+    assert sorted(records) == sorted(east)

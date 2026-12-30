@@ -29,6 +29,79 @@ class PivotFixture(DashboardFixture):
 
 
 class DashboardPivotTest(PivotFixture):
+    def test_saved_axis_split_controls_subtotals_labels_and_plan_reuse(self):
+        self.measure["dimensions"].append(LINE)
+        self.publish()
+        tile = dict(PIVOT, dimensions=[REGION, NOTE, LINE])
+        saved = self.dashboard(
+            dict(tile, pivot=dict(rowLevels=2)),
+            dict(tile, id="other", pivot=dict(columnLevels=2, columnSubtotals=False)),
+        )
+        reopened = self.services.dashboards.get("author", saved.id)
+        first, second = document(reopened)["tiles"]
+        defaults = dict.fromkeys(OFF, True)
+        self.assertEqual(
+            first["pivot"],
+            dict(
+                defaults,
+                rowLevels=2,
+                columnLevels=1,
+                rowSubtotals=True,
+                columnSubtotals=False,
+            ),
+        )
+        self.assertEqual(
+            second["pivot"],
+            dict(
+                defaults,
+                rowLevels=1,
+                columnLevels=2,
+                rowSubtotals=False,
+                columnSubtotals=False,
+            ),
+        )
+        planning = DashboardPlanning(self.services, "author", reopened)
+        a = self.plan(reopened, planning=planning).document["pivot"]
+        _, other = tile_plan(
+            self.services, "author", reopened, "other", planning=planning
+        )
+        b = other.document["pivot"]
+        self.assertEqual(
+            (a["rowChildLabel"], a["columnLabel"]), ("Sale.note", "Sale.id")
+        )
+        self.assertEqual(
+            (b["columnLabel"], b["columnChildLabel"]), ("Sale.note", "Sale.id")
+        )
+        self.assertNotIn("columnChildLabel", a)
+        self.assertNotIn("rowChildLabel", b)
+        self.assertTrue(a["rowSubtotals"])
+        self.assertFalse(b["columnSubtotals"])
+        simple = self.update(saved, PIVOT, second)
+        self.assertEqual(document(simple)["tiles"][0]["pivot"], defaults)
+
+    def test_levels_and_subtotals_are_strict_and_match_distinct_fields(self):
+        for axis in ("row", "column"):
+            for value in (0, 3, True, "1", 1.0, None):
+                options = {axis + "Levels": value}
+                with self.subTest(options=options), self.assertRaises(ValidationError):
+                    DashboardTile.model_validate(dict(PIVOT, pivot=options))
+            for value in (True, 0, "false", None):
+                options = {axis + "Subtotals": value}
+                with self.subTest(options=options), self.assertRaises(ValidationError):
+                    DashboardTile.model_validate(dict(PIVOT, pivot=options))
+        for dimensions in (
+            [REGION, NOTE],
+            [REGION, NOTE, REGION],
+            [REGION, NOTE, LINE, INPUT],
+        ):
+            with (
+                self.subTest(dimensions=dimensions),
+                self.assertRaises(ValidationError),
+            ):
+                DashboardTile.model_validate(
+                    dict(PIVOT, pivot=dict(rowLevels=2), dimensions=dimensions)
+                )
+
     def test_save_reopen_option_changes_and_request_cache(self):
         self.publish()
         saved = self.dashboard(PIVOT, dict(PIVOT, id="other", pivot=OFF))
