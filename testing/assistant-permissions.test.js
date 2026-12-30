@@ -124,9 +124,11 @@ async function exercise(page, product, width) {
       await document.fonts.ready;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
+    await page.waitForFunction(() => !document.getAnimations().some(motion =>
+      motion.playState === "running" && motion.playbackRate && Number.isFinite(motion.effect?.getComputedTiming().endTime)));
     const path = `${directory}/${product}-${width}-${name}`;
-    const first = await page.screenshot({ path: `${path}.png`, animations: "disabled" });
-    const second = await page.screenshot({ path: `${path}-second.png`, animations: "disabled" });
+    const first = await page.screenshot({ path: `${path}.png`, animations: "allow", caret: "initial" });
+    const second = await page.screenshot({ path: `${path}-second.png`, animations: "allow", caret: "initial" });
     assert.ok(first.equals(second), `Unstable ${name} at ${width}px in ${product}`);
   };
   async function openPermissions(pointer = false) {
@@ -251,8 +253,14 @@ test("assistant permissions, settings and model readiness", { concurrency: 3 }, 
   t.after(() => browser.close());
   const cases = ["schemii", "schemoo", "schemer"].flatMap(product => [390, 1440].map(width => ({ product, width })));
   await Promise.all(cases.map(({ product, width }) => t.test(`${product} at ${width}px`, async t => {
-    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
+    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 }, reducedMotion: "reduce" });
     t.after(() => page.close());
+    // Match Artisan: suppress caret blinking once so each capture is a passive read.
+    if (process.env.SCHEMII_SCREENSHOTS) await page.addInitScript(() => {
+      const caret = new CSSStyleSheet();
+      caret.replaceSync("input, textarea, [contenteditable] { caret-color: transparent !important }");
+      document.adoptedStyleSheets.push(caret);
+    });
     await exercise(page, product, width);
   })));
 });
