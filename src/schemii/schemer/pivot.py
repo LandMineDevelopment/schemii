@@ -2,6 +2,7 @@
 
 from decimal import Decimal, InvalidOperation
 from math import isfinite
+from typing import NamedTuple
 
 from pydantic import Field, StrictBool, StrictInt, model_serializer, model_validator
 from pydantic.alias_generators import to_camel
@@ -15,6 +16,17 @@ MAX_CELLS = 1000
 PIVOT_MEASURE_GUIDANCE = (
     "Choose a saved average, distinct count, additive sum or additive count."
 )
+
+
+class PivotTotal(NamedTuple):
+    scope: str
+    relation: str
+    keys: tuple[str, ...]
+    enabled: bool
+
+    @property
+    def column(self) -> str:
+        return self.scope + "Total" if self.scope in {"row", "column", "grand"} else self.scope
 
 
 class PivotOptions(Contract):
@@ -33,6 +45,33 @@ class PivotOptions(Contract):
     @property
     def nested(self) -> bool:
         return self.row_levels == 2 or self.column_levels == 2
+
+    @property
+    def row_keys(self) -> tuple[str, ...]:
+        return ("r", "r2")[:self.row_levels]
+
+    @property
+    def column_keys(self) -> tuple[str, ...]:
+        return ("c", "c2")[:self.column_levels]
+
+    def totals(self) -> tuple[PivotTotal, ...]:
+        """SQL groups, wire validation and contributor drill use the same keys."""
+        rows, columns = self.row_keys, self.column_keys
+        base = (
+            PivotTotal("row", "rt", rows, self.row_totals),
+            PivotTotal("column", "ct", columns, self.column_totals),
+            PivotTotal("grand", "gt", (), self.grand_total),
+        )
+        if not self.nested:
+            return base
+        rs, cs = self.row_subtotals, self.column_subtotals
+        return (*base,
+            PivotTotal("rowSubtotal", "rs", rows[:1] + columns, rs),
+            PivotTotal("columnSubtotal", "cs", rows + columns[:1], cs),
+            PivotTotal("groupSubtotal", "gs", ("r", "c"), rs and cs),
+            PivotTotal("rowSubtotalTotal", "rst", rows[:1], rs and self.row_totals),
+            PivotTotal("columnSubtotalTotal", "cst", columns[:1], cs and self.column_totals),
+        )
 
     @model_validator(mode="after")
     def valid_subtotals(self):

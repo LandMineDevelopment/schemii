@@ -60,8 +60,10 @@ class TileRequest(Contract):
         default=None,
         description="For drill, supply dimensions and measureIndex. Calculations also require "
                     "componentIndex from the tile plan's drillComponents. For pivots, use "
-                    "measureIndex 0 and pivotScope cell (row, column), row (row only), "
-                    "column (column only) or grand (no dimensions). Totals must be enabled.",
+                    "measureIndex 0 and pivotScope cell (all levels), row, column or grand (none). "
+                    "For rowSubtotal or columnSubtotal send only that axis's parent and the full other axis. "
+                    "Use groupSubtotal for both parents, rowSubtotalTotal or columnSubtotalTotal for one "
+                    "parent alone. Send row levels first. Totals must be enabled.",
     )
     selections: dict[str, ScopeSelection] | None = Field(default=None, max_length=20)
 

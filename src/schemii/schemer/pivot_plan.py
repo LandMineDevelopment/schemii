@@ -81,16 +81,7 @@ def _occupied(
     # All enabled grains read the same complete facts. Axis relations also
     # supply keys and leaf counts when their aggregate is switched off.
     query.with_("cells", as_=_group(rows + columns, operation), copy=False)
-    for relation, keys, enabled in (
-        ("rt", rows, options.row_totals),
-        ("ct", columns, options.column_totals),
-        ("gt", (), options.grand_total),
-        ("rs", rows[:1] + columns, options.row_subtotals),
-        ("cs", rows + columns[:1], options.column_subtotals),
-        ("gs", ("r", "c"), options.row_subtotals and options.column_subtotals),
-        ("rst", rows[:1], options.row_subtotals and options.row_totals),
-        ("cst", columns[:1], options.column_subtotals and options.column_totals),
-    ):
+    for _, relation, keys, enabled in options.totals():
         if not enabled and relation not in axes.values():
             continue
         query.with_(relation, as_=_group(keys, operation, enabled), copy=False)
@@ -204,8 +195,7 @@ def plan_pivot(planner, tile, explore, *, bounded: bool) -> GeneratedQuery:
     # Keep its aliases, joins, EXISTS filters, placeholders and scope evidence.
     facts = plan.select
     options = tile.pivot
-    row_keys = ("r", "r2")[: options.row_levels]
-    column_keys = ("c", "c2")[: options.column_levels]
+    row_keys, column_keys = options.row_keys, options.column_keys
     *dimensions, measure = facts.expressions
     axes = dict(zip(row_keys + column_keys, dimensions, strict=True))
     operand = measure.this.this

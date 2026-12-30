@@ -37,12 +37,11 @@ def _pivot_dimensions(tile, scope):
     """Only the selected grain changes. Both axes still participate in the query."""
     if scope == "cell":
         return tile.dimensions
-    if scope == "row" and tile.pivot.row_totals:
-        return tile.dimensions[:1]
-    if scope == "column" and tile.pivot.column_totals:
-        return tile.dimensions[1:]
-    if scope == "grand" and tile.pivot.grand_total:
-        return []
+    options = tile.pivot
+    for total in options.totals():
+        if total.scope == scope and total.enabled:
+            axes = dict(zip(options.row_keys + options.column_keys, tile.dimensions, strict=True))
+            return [axes[key] for key in total.keys]
     _problem("Choose a pivot cell or an enabled total.")
 
 
@@ -290,7 +289,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         if not all(isinstance(part, str) for part in key) or key in selected or key not in dimensions:
             _problem("The selected dimensions do not match this tile.")
         if tile.kind == "pivot" and key != _key(field):
-            _problem("Select the row dimension before the column dimension.")
+            _problem("Select dimensions in displayed order, row levels before column levels.")
         value = item["value"]
         if value is not None:
             try:
@@ -340,7 +339,13 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if tile.kind == "pivot":
         scope = selection["pivotScope"]
         plan.metadata["pivotScope"] = scope
-        grain = "Raw rows contributing to the pivot " + ("cell" if scope == "cell" else scope + " total")
+        label = {
+            "cell": "cell", "row": "row total", "column": "column total", "grand": "grand total",
+            "rowSubtotal": "row subtotal", "columnSubtotal": "column subtotal",
+            "groupSubtotal": "group subtotal", "rowSubtotalTotal": "row group total",
+            "columnSubtotalTotal": "column group total",
+        }[scope]
+        grain = "Raw rows contributing to the pivot " + label
     if components:
         grain = ("Raw rows contributing to the filtered total" if total else
                  "Raw rows contributing to the selected group")

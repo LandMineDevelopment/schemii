@@ -146,6 +146,49 @@ class PivotGroupsTest(PivotFixture):
                 changed[index] = bad
                 validate_pivot_row(changed)
 
+    def test_drill_each_enabled_scope_with_ordered_parent_and_leaf_keys(self):
+        self.measure.update(aggregate="count_distinct", additivity="non_additive")
+        self.database()
+        self.db.execute("""
+            INSERT INTO orders VALUES
+                (1,'East','2024-01-01','complete'),(2,'East','2024-01-02','complete'),
+                (3,'West','2024-01-01','complete'),(4,'East',NULL,'void');
+            INSERT INTO lines VALUES
+                (1,1,2,'A',1), (2,1,2,'A',1), (3,1,3,'A',2), (4,1,5,'B',1),
+                (5,2,7,'A',1), (6,2,11,'A',2), (7,3,13,'A',1), (8,1,NULL,'A',1),
+                (9,4,99,'A',1), (10,1,100,'A',1);
+        """)
+        tile = dict(NESTED,detailFields=[LINE],reportFilters=[dict(conditions=[dict(LINE, operator="lt", value=10)])])
+        saved = self.dashboard(tile)
+        first = self.execute(self.plan(saved))[0]
+        self.assertEqual(first[2:6], (1,3,3,6))
+        self.assertEqual(first[19:24], (2,2,4,5,5))
+        axes = [dict(field,value=value) for field,value in zip(tile["dimensions"], ["East","2024-01-01","A",1],strict=True)]
+        def at(scope, keys):
+            selection = dict(pivotScope=scope,measureIndex=0,dimensions=[axes[k] for k in keys])
+            return self.plan(saved,selection=selection)
+
+        for scope, keys, ids in (
+            ("cell", [0,1,2,3], [1,2]),
+            ("row",[0,1],[1,2,3,4]), ("column",[2,3],[1,2,5,7]),
+            ("rowSubtotal",[0,2,3],[1,2,5]), ("columnSubtotal",[0,1,2],[1,2,3]),
+            ("groupSubtotal",[0,2],[1,2,3,5,6]),
+            ("rowSubtotalTotal",[0],[1,2,3,4,5,6]),
+            ("columnSubtotalTotal",[2],[1,2,3,5,6,7]),
+            ("grand",[],[1,2,3,4,5,6,7]),
+        ):
+            with self.subTest(scope=scope):
+                drill=at(scope,keys)
+                self.assertEqual(drill.document["pivotScope"],scope)
+                rows=self.db.execute(drill.statement.sql, drill.statement.parameters).fetchall()
+                self.assertEqual([row[0] for row in rows],ids)
+        for keys in ([0,1],[2,0],[0,2,3]):
+            with self.assertRaises(ApiProblem):
+                at("groupSubtotal", keys)
+        saved = self.update(saved,dict(tile,pivot=dict(BOTH,rowSubtotals=False)))
+        with self.assertRaises(ApiProblem):
+            at("groupSubtotal",[0,2])
+
     def test_children_share_the_same_parent_key_even_without_parent_totals(self):
         self.measure["aggregate"] = "count"
         self.database()
