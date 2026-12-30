@@ -1,9 +1,10 @@
 import { element as el } from './dom.js';
+import { installDetailsMenu } from './ui.js';
 import { currentAccount } from './accounts-session.js';
 import { loginUrl } from './login-return.js';
 import {
   POOL, createProviderAccess, denied, readSection, readLegacyProfiles, readPolicies,
-  canAssign, grantSummary, managedGrants, missingProfileLabel, rolesByUser, sourceLabel,
+  canAssign, databaseRoute, grantSummary, managedGrants, missingProfileLabel, rolesByUser, sourceDetail, sourceLabel,
 } from './admin-data.js';
 import { confirmAction } from './confirmation.js';
 import { button, icon } from './accounts-controls.js';
@@ -256,13 +257,13 @@ export async function loadAdministration(main, account, updateNavigation) {
         try { message = result(data); }
         catch (error) { verificationError = error.message; }
       }
-      const { users, roles, managed } = data;
-      const totals = { users: users?.length, roles: roles?.length, databases: managed?.connections.length };
+      const { users, roles, sources } = data;
+      const totals = { users: users?.length, roles: roles?.length, databases: sources?.size };
       for (const anchor of navigation.children) {
         const total = totals[anchor.dataset.section];
-        if (total == null) continue;
+        if (total == null && !(anchor.dataset.section === 'databases' && tab === 'databases' && !id)) continue;
         anchor.querySelector('span')?.remove();
-        anchor.append(el('span', { text: anchor.dataset.section === 'databases' ? `${total} PG` : total }));
+        if (total != null) anchor.append(el('span', { text: total }));
       }
       await show(tab, id, mode, data, module, signal);
       if (verificationError && !signal.aborted) {
@@ -282,11 +283,10 @@ export async function loadAdministration(main, account, updateNavigation) {
   }
 
   async function show(tab, id, mode, data, module, signal) {
-    const { users = [], roles = [], managed, resources, profile, sources } = data;
-    const connections = managed?.connections || [];
+    const { users = [], roles = [], resources, sources } = data;
     const profiles = new Map();
     const key = (owner, id) => JSON.stringify([owner, id]);
-    for (const c of resources?.connections || connections) profiles.set(key(c.owner_id || c.ownerId || POOL, c.id), c);
+    for (const c of resources?.connections || []) profiles.set(key(c.owner_id || c.ownerId || POOL, c.id), c);
     // Older grants can refer to personal profiles outside the managed inventory.
     const missingPrivate = grant => grant.owner_id !== POOL && !profiles.has(key(grant.owner_id, grant.connection_id));
     const records = tab === 'users' ? users : roles;
@@ -304,7 +304,7 @@ export async function loadAdministration(main, account, updateNavigation) {
       const { connection_id: id, owner_id: owner } = grant;
       if (owner === POOL) {
         const source = sources?.get(id);
-        if (source) return `${sourceLabel(source)}${canAssign(source) ? '' : ' · Unavailable'}`;
+        if (source) return sourceLabel(source);
         return missingProfileLabel(id, sources);
       }
       const profile = profiles.get(key(owner, id));
@@ -361,10 +361,11 @@ export async function loadAdministration(main, account, updateNavigation) {
       if (data.inventory) return module.sqlitePage(context, id, data.inventory, mode);
       const { editConnection, databasePage } = module.databaseWorkspace(context);
       if (id === 'new') return editConnection();
-      const connection = profile || connections.find(c => encodeURIComponent(c.id) === id);
-      if (!connection) return unavailable();
-      if (mode === 'edit') return editConnection(connection);
-      return databasePage(connection);
+      if (!sources) return page('Database unavailable', 'Couldn’t load database profiles.', button('Retry lookup', context.reload));
+      const source = sources.get(id);
+      if (!source || databaseRoute(source) !== `databases/${id}`) return unavailable();
+      if (mode === 'edit') return module.loginProfile(source) ? editConnection(source.profile) : unavailable();
+      return databasePage(source);
     }
     if (tab === 'users') return usersPage(users, roles);
     if (tab === 'roles') {
@@ -376,26 +377,35 @@ export async function loadAdministration(main, account, updateNavigation) {
         action: editButton(role.name, () => go(`roles/${encodeURIComponent(role.id)}`)),
       })), 'No roles yet. Create a role to share permissions with a team.'));
     } else if (tab === 'databases') {
-      page('Databases', 'Manage PostgreSQL logins and approved SQLite datasets.',
-        button('Add PostgreSQL profile', () => go('databases/new'), true, 'add'));
-      body.append(el('div', {
-        className: 'account-actions admin-database-actions',
-      }, [
-        button('SQLite snapshots', () => go('databases/snapshots'), false, 'database'),
-        button('SQLite working copies', () => go('databases/working-copies'), false, 'edit'),
-      ]));
+      const setup = el('details', { className: 'ui-menu' }, [
+        el('summary', { className: 'ui-button primary' }, [icon('add'), 'Add profile']),
+        el('div', { className: 'ui-menu__surface admin-database-actions' }, [
+          button('Add PostgreSQL profile', () => go('databases/new')),
+          button('Register SQLite snapshot', () => go('databases/snapshots')),
+          button('Register SQLite working copy', () => go('databases/working-copies')),
+        ]),
+      ]);
+      signal.addEventListener('abort', installDetailsMenu(setup).destroy, { once: true });
+      page('Databases', 'Review access to saved profiles.', setup);
+      if (!sources) return body.append(lookupWarning(context.reload));
       const roleCounts = new Map();
       for (const role of roles) {
         for (const grant of role.connections) {
           if (grant.owner_id === POOL) roleCounts.set(grant.connection_id, (roleCounts.get(grant.connection_id) || 0) + 1);
         }
       }
-      body.append(searchList('databases', connections.map(c => directoryRow({
-        name: c.name, subtitle: `${c.database} · ${c.username}@${c.host}`, glyph: 'database',
-        detail: `PostgreSQL · ${count(roleCounts.get(c.id) || 0, 'role')}`,
-        status: c.credentialStored ? 'Credential stored' : 'Credential missing', warning: !c.credentialStored,
-        action: button('Manage access', () => go(`databases/${encodeURIComponent(c.id)}`)),
-      })), 'No PostgreSQL profiles yet. Add an existing login to share it with users.'));
+      body.append(searchList('databases', [...sources.values()].map(source => {
+        const { profile } = source;
+        const action = button('Manage access', () => go(databaseRoute(source)));
+        action.setAttribute('aria-label', `Manage access to ${sourceLabel(source)}`);
+        const status = !source.available ? 'Unavailable' : !canAssign(source) ? 'No new grants'
+          : profile.credentialStored == null ? 'Available' : profile.credentialStored ? 'Credential stored' : 'Credential missing';
+        return directoryRow({
+          name: profile.name, subtitle: `${profile.backend} · ${count(roleCounts.get(profile.id) || 0, 'role')}`, glyph: 'database',
+          detail: sourceDetail(source), status,
+          warning: !canAssign(source) || profile.credentialStored === false, action,
+        });
+      }), 'No saved profiles. Use Add profile to add a login or register an approved dataset.'));
     } else if (tab === 'ai') {
       page('AI Connections', 'Connect a provider here, then grant access through a user or role. App and database permissions still apply.');
       body.append(module.providerPanels(signal, providerAccess));

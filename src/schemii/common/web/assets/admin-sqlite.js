@@ -1,9 +1,9 @@
 import { element as el, formatTimestamp } from './dom.js';
 import { button, dangerButton } from './accounts-controls.js';
 import { paragraph, record, section, searchList } from './admin-components.js';
-import { directAccess, fileHelp, wrappingChoice } from './admin-access.js';
+import { accessPanel, wrappingChoice } from './admin-access.js';
 import {
-  canAssign, denied, registerSQLite, removeSQLite, sameDataset, managedGrants, sqliteLabel, testSQLite, grantSummary,
+  canTest, denied, registerSQLite, removeSQLite, sameDataset, sqliteLabel, testProfile,
 } from './admin-data.js';
 
 function picker({ saveSQLite, signal }, kind, inventory) {
@@ -62,58 +62,24 @@ function picker({ saveSQLite, signal }, kind, inventory) {
   return el('div', { className: 'admin-sqlite-picker' }, [choice.node, register, detail]);
 }
 
-function accessPanel({ users, roles, go, sources }, profile, working) {
-  const assignable = canAssign(sources?.get(profile.id));
-  const rows = [];
-  const select = el('select', { attrs: { 'aria-label': 'Role or user' } });
-  select.append(el('option', { text: 'Choose a role or user', attrs: { value: '' } }));
-  for (const [kind, subjects] of [['roles', roles], ['users', users]]) {
-    const role = kind === 'roles';
-    for (const subject of subjects) {
-      const access = role ? subject : directAccess(subject);
-      const label = role ? `Role · ${subject.name}` : `User · ${subject.display_name} (${subject.username})`;
-      const route = `${kind}/${encodeURIComponent(subject.id)}/${profile.id}`;
-      const grant = managedGrants(access).find(grant => grant.connection_id === profile.id);
-      if (grant) {
-        const scope = role ? `All members (${subject.user_ids.length})` : subject.disabled ? 'Disabled user' : 'Direct user access';
-        rows.push(record(label, scope, grantSummary(grant),
-          button(role ? 'Edit role' : 'Edit user', () => go(route))));
-      } else if (assignable && !subject.disabled) {
-        select.append(el('option', { text: label, attrs: { value: route } }));
-      }
-    }
-  }
-  const panel = section(working ? 'Access through this profile' : 'Access to this generation', fileHelp,
-    rows.length ? rows : [paragraph('No role or user has a saved grant for this profile.')]);
-  const grants = el('div', { className: 'account-list' });
-  if (assignable) {
-    const create = button('Create role', () => go(`roles/new/${profile.id}`));
-    if (select.length > 1) {
-      const choice = wrappingChoice('Grant access through', select);
-      choice.sync();
-      const review = button('Review access', () => go(select.value), true);
-      review.disabled = true;
-      select.onchange = () => { review.disabled = !select.value; };
-      grants.append(choice.node, el('div', { className: 'account-actions' }, [review, create]));
-    } else grants.append(create);
-    panel.append(grants);
-  } else panel.append(paragraph('New grants are unavailable. Refresh to check status or edit a saved grant to reduce access.'));
-  return { panel, grants, inUse: rows.length > 0 };
-}
-
 function profileDetails(context, kind, profile) {
   const working = kind === 'working-copies';
   const directory = `databases/${kind}`;
   const { body, go, leaveAdministration, saveSQLite, signal } = context;
-  const { panel, grants, inUse } = accessPanel(context, profile, working);
-  const availability = profile.available ? 'Available · Test the connection before sharing.'
-    : `${profile.status} · New grants are unavailable. You can revoke saved grants and remove the unused profile.`;
+  const current = context.sources?.get(profile.id);
+  const source = profile.available && current?.profile.revision === profile.revision &&
+    current.database === (profile.writableId || profile.snapshotId) && sameDataset(profile, current.profile)
+    ? current : null;
+  const { panel, grants, inUse } = accessPanel(context, profile, source);
+  const availability = !profile.available ? `${profile.status} · New grants are unavailable. You can revoke saved grants and remove the unused profile.`
+    : !source?.available ? 'Unavailable · Refresh to check this profile.'
+    : canTest(source) ? 'Available · Test the connection before sharing.' : 'Available';
   const result = el('p', { text: availability, attrs: { role: 'status' } });
   const test = button('Test connection', async () => {
     test.disabled = true;
     result.textContent = 'Testing connection…';
     try {
-      await testSQLite(profile, signal);
+      await testProfile(source, signal);
       result.textContent = working ? 'Connected to the approved working copy.'
         : 'Connected. SQLite confirmed read-only access to this generation.';
       grants.hidden = false;
@@ -127,7 +93,7 @@ function profileDetails(context, kind, profile) {
     }
   });
   body.append(section(working ? 'Working copy status' : 'Snapshot status', '', [
-    result, profile.available ? test : button('View approved datasets', () => go(directory)),
+    result, canTest(source) ? test : !profile.available ? button('View approved datasets', () => go(directory)) : null,
   ]), panel);
   const remove = dangerButton('Remove profile', () => saveSQLite({
     title: 'Remove SQLite profile?', message: sqliteLabel(profile),

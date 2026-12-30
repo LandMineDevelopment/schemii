@@ -7,11 +7,9 @@ export function matchesCatalog(description, catalog) {
 }
 
 export function sourceLabel(description, { database, namespace }) {
-  const { profile, mode } = description ?? {};
+  const { profile, mode, generation } = description ?? {};
   if (!profile) return [database, namespace].filter(Boolean).join(".");
-  if (mode === "read_only" || mode === "read_write") {
-    const engine = profile.backend === "sqlite" ? "SQLite" : profile.backend;
-    return [profile.name, engine, mode === "read_write" ? "Working copy" : "Snapshot", namespace].join(" · ");
-  }
-  return [profile.name, database, namespace || profile.username].filter(Boolean).join(" · ");
+  const details = mode === "server" ? [database, namespace || profile.username]
+    : [mode === "read_write" ? "Working copy" : "Snapshot", namespace, generation && `Generation ${generation}`];
+  return [profile.name, profile.backend, ...details].filter(Boolean).join(" · ");
 }

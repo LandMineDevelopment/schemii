@@ -4,7 +4,8 @@ import { button as btn, field, check } from './accounts-controls.js';
 import { lookupWarning, paragraph, record, section, searchList } from './admin-components.js';
 import { accessEditor, directAccess, roleAiScopes, aiScopeLabel } from './admin-access.js';
 import {
-  POOL, accountGrantChecks, accountPatch, canAssign, checkSavedSubject, editableSubject, grantSummary, managedGrants, needsGrantCheck, reviewedRole, sourceLabel,
+  POOL, accountGrantChecks, accountPatch, canAssign, checkSavedSubject, databaseRoute, editableSubject, grantSummary,
+  managedGrants, needsGrantCheck, reviewedRole, sourceLabel,
 } from './admin-data.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
@@ -50,7 +51,7 @@ export function editSubject(
   // A failed lookup still identifies a saved SQLite grant by its profile ID.
   const profileId = selectedConnection?.profile.id;
   const fileKind = profileId?.startsWith('work_') ? 'working-copies' : profileId?.startsWith('sqlite_') ? 'snapshots' : null;
-  const returnTo = fileKind ? `databases/${fileKind}/${profileId}` : directory;
+  const returnTo = reviewingFile ? databaseRoute(selectedConnection) : fileKind ? `databases/${fileKind}/${profileId}` : directory;
   let savedId = subject?.id;
   const name = field(isRole ? 'Role name' : 'Display name', {
     value: isRole ? subject?.name : subject?.display_name,
