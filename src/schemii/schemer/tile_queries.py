@@ -33,6 +33,19 @@ def _key(field):
     return field.table, field.column
 
 
+def _pivot_dimensions(tile, scope):
+    """Only the selected grain changes. Both axes still participate in the query."""
+    if scope == "cell":
+        return tile.dimensions
+    if scope == "row" and tile.pivot.row_totals:
+        return tile.dimensions[:1]
+    if scope == "column" and tile.pivot.column_totals:
+        return tile.dimensions[1:]
+    if scope == "grand" and tile.pivot.grand_total:
+        return []
+    _problem("Choose a pivot cell or an enabled total.")
+
+
 class DashboardPlanning:
     """One lazy model/catalog projection, owned only by a dashboard request.
 
@@ -170,6 +183,9 @@ def _ordered(plan, fields, catalog, definition, page_size):
     plan.select = exp.select(*columns).from_(sql.subquery("page_rows", copy=False), copy=False)
     plan.select.order_by(*order, copy=False)
     plan.metadata.update(rowLimit=page_size, outputLabels=labels)
+    if "pivotScope" in plan.metadata:
+        # The selected axes can add binds beyond the saved pivot's budget.
+        return render_pivot(plan)
     return plan.render()
 
 
@@ -239,9 +255,13 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     keys = {"dimensions", "measureIndex"}
     if components:
         keys.add("componentIndex")
+    if tile.kind == "pivot":
+        keys.add("pivotScope")
     if not isinstance(selection, dict) or set(selection) != keys:
         if components:
             _problem("Select the displayed dimensions, measure and a contributing component.")
+        if tile.kind == "pivot":
+            _problem("Select the pivot scope, its dimensions and the saved measure.")
         _problem("Select the dimensions and measure of a tile result.")
     measure_index = selection["measureIndex"]
     if type(measure_index) is not int or not 0 <= measure_index < tile.measure_count:
@@ -255,17 +275,22 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         sources = tile.drill_sources([measure])
     else:
         measure = measures[measure_index]
+    fields = tile.dimensions
+    if tile.kind == "pivot":
+        fields = _pivot_dimensions(tile, selection["pivotScope"])
     values = selection["dimensions"]
-    if not isinstance(values, list) or len(values) != len(tile.dimensions):
+    if not isinstance(values, list) or len(values) != len(fields):
         _problem("Supply exactly the dimensions displayed by this tile.")
     selected = {}
-    dimensions = {_key(field) for field in tile.dimensions}
-    for item in values:
+    dimensions = {_key(field) for field in fields}
+    for field, item in zip(fields, values):
         if not isinstance(item, dict) or set(item) != {"table", "column", "value"}:
             _problem("A dimension selection needs its table, column and value.")
         key = item["table"], item["column"]
         if not all(isinstance(part, str) for part in key) or key in selected or key not in dimensions:
             _problem("The selected dimensions do not match this tile.")
+        if tile.kind == "pivot" and key != _key(field):
+            _problem("Select the row dimension before the column dimension.")
         value = item["value"]
         if value is not None:
             try:
@@ -312,6 +337,10 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if measure.aggregate == "count_distinct":
         warnings.append("These are raw contributing rows; repeated values count once in COUNT DISTINCT.")
     grain = "Raw rows contributing to the selected measure"
+    if tile.kind == "pivot":
+        scope = selection["pivotScope"]
+        plan.metadata["pivotScope"] = scope
+        grain = "Raw rows contributing to the pivot " + ("cell" if scope == "cell" else scope + " total")
     if components:
         grain = ("Raw rows contributing to the filtered total" if total else
                  "Raw rows contributing to the selected group")
