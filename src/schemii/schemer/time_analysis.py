@@ -78,9 +78,12 @@ def time_source(
                 "Choose a saved base measure. Calculations cannot be grouped by calendar period."
             )
         fact = named.fact
-        if fact["input"]["family"] not in NUMERIC_FAMILIES:
+        if (
+            fact["aggregate"] not in {"count", "count_distinct"}
+            and fact["input"]["family"] not in NUMERIC_FAMILIES
+        ):
             raise _invalid_time(
-                "Calendar grouping requires a saved measure with a numeric input."
+                "Calendar grouping requires a saved measure with a numeric result."
             )
         time = fact.get("timeField")
         if time and (time["table"], time["column"]) != (

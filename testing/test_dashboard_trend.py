@@ -196,6 +196,32 @@ class DashboardTrendTest(ImpactFixture):
             with self.assertRaisesRegex(ApiProblem, "Revoked"):
                 routes.plan_tile(saved.id, "units", body, *args)
 
+    def test_count_uses_the_output_type_even_for_a_text_input(self):
+        self.rules["exposedFields"].append(field("sale", "note"))
+        self.measure.update(
+            aggregate="count", input=dict(table="sale", column="note", family="text")
+        )
+        self.rules["measures"].append(
+            dict(
+                self.measure,
+                id="unique",
+                aggregate="count_distinct",
+                additivity="non_additive",
+            )
+        )
+        self.publish()
+        saved = self.dashboard(TREND)
+        self.assertTrue(self.plan(saved).document["timeAnalysis"]["runningTotal"])
+        distinct = dict(TREND, measure=dict(pin(), id="unique"))
+        with self.assertRaisesRegex(ApiProblem, "additive"):
+            self.update(saved, distinct)
+        distinct["timeAnalysis"] = dict(MONTH, runningTotal=False)
+        self.assertFalse(
+            self.plan(self.update(saved, distinct)).document["timeAnalysis"][
+                "runningTotal"
+            ]
+        )
+
     def test_pins_proof_and_unsupported_semantics_fail_closed(self):
         other_day = field("delivery", "day")
         self.rules["nodes"].append(
@@ -214,7 +240,9 @@ class DashboardTrendTest(ImpactFixture):
                 dict(
                     self.measure,
                     id="text",
-                    aggregate="count",
+                    aggregate="min",
+                    displayFormat="auto",
+                    additivity="non_additive",
                     input=dict(table="sale", column="note", family="text"),
                 ),
             ]
@@ -236,11 +264,11 @@ class DashboardTrendTest(ImpactFixture):
         self.assertEqual(outside.exception.code, "invalid_measure_dimension")
         for key, reason in (
             ("share", "Calculations"),
-            ("text", "numeric input"),
+            ("text", "numeric result"),
             ("mean", "additive"),
             ("fixed", "additive"),
         ):
-            tile = dict(TREND, measure=dict(pin(), id=key))
+            tile = dict(TREND, kind="aggregate", measure=dict(pin(), id=key))
             with (
                 self.subTest(key=key),
                 self.assertRaisesRegex(ApiProblem, reason) as refused,
