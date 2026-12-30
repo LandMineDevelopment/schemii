@@ -44,7 +44,8 @@ class Approval(BaseModel):
     expectedRevision: int = Field(ge=1)
 
 
-def conversation_router(product: str, *, subject_query: str, request_scope: bool, create: Callable) -> APIRouter:
+def conversation_router(product: str, *, subject_query: str, request_scope: bool, create: Callable,
+                        cancel_handler: Callable | None = None) -> APIRouter:
     """Products own creation and decide whether subject access needs the initiating request."""
     router = APIRouter(prefix=f"/api/v1/{product}/ai", tags=[f"{product}-ai"])
 
@@ -95,9 +96,10 @@ def conversation_router(product: str, *, subject_query: str, request_scope: bool
         background_tasks.add_task(conversations.run, principal.user_id, chat_id, value["turnId"], actions, rejected)
         return value
 
-    @router.post("/chats/{chat_id}/cancel")
     def cancel(chat_id: str, request: Request, principal: CurrentPrincipal, body: AiChatCancellation | None = None):
         return service(request).cancel(principal.user_id, chat_id, scope(request), condition=body)
+
+    router.add_api_route("/chats/{chat_id}/cancel", cancel_handler or cancel, methods=["POST"])
 
     @router.delete("/chats/{chat_id}", status_code=204)
     def delete(chat_id: str, request: Request, principal: CurrentPrincipal):

@@ -17,7 +17,7 @@ from .sessions import SessionIdentity
 PUBLIC = {'/api/v1/auth/status','/api/v1/auth/setup','/api/v1/auth/login','/api/v1/readiness'}
 REPORT_READ = re.compile(r'^/api/v1/schemer/dashboards(?:/[^/]+(?:/context)?)?$')
 REPORT_RUN = re.compile(r'^/api/v1/schemer/dashboards/[^/]+/(?:parameter-values|executions(?:/stream)?|tiles/[^/]+/(?:plan|parameter-values|executions(?:/stream)?|export))$')
-SCHEMER_AI = re.compile(r'^/api/v1/schemer/ai(?:/settings|/chats(?:/[^/]+(?:/(?:messages|preferences|approval|cancel))?)?)?$')
+SCHEMER_AI = re.compile(r'^/api/v1/schemer/ai(?:/settings|/chats(?:/[^/]+(?:/(?:messages|preferences|approval|cancel|explain))?)?)?$')
 SELF_AI = re.compile(r'^/api/v1/ai/(?:status|credentials/[^/]+|prototype/(?:credentials|catalog|login|logins/[^/]+))$')
 RESULT_READ = re.compile(r'^/api/v1/common/query-executions/[^/]+(?:/activity|/results/[^/]+(?:/rows|/export\.csv)?)?$')
 ACCOUNT_ENDPOINTS = {'/api/v1/session','/api/v1/auth/me','/api/v1/auth/logout','/api/v1/auth/change-password'}
