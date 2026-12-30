@@ -233,6 +233,12 @@ svg .drill-mark:is(:hover,:focus-visible,[aria-pressed=true]) { filter: brightne
 .stream-progress.is-loading { color: var(--accent-bright); }
 .stream-progress.is-error, .chart-partial-notice { color: var(--warning); overflow-wrap: anywhere; }
 .chart-partial-notice { font-size: 12px; margin: 0 0 8px; }
+.chart-view-tools { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 14px; }
+.chart-view-tools p { flex: 1 1 320px; margin: 0; }
+.chart-view-tools .ui-button { min-height: 40px; }
+.expanded-chart-body:has(.result-table) .chart-view-tools { padding: 12px 16px; margin: 0; }
+.expanded-chart-body:has(.result-table) .chart-view-tools ~ .hint { padding: 0 16px 12px; }
+.chart-view-tools ~ .result-table { min-height: 160px; }
 
 /* Editors and expanded report panes */
 .ui-dialog, .expanded-dialog { padding: 0; border: 1px solid var(--control-line); border-radius: var(--radius-lg); background: var(--panel); color: var(--text); box-shadow: var(--shadow-dialog); }

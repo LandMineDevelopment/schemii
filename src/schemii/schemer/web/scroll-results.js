@@ -13,7 +13,7 @@ export function createResultGrid(result, decorate = () => {}) {
   const spacer = () => element('tr', { className: 'result-spacer', attrs: { 'aria-hidden': 'true' } },
     [element('td', { attrs: { colspan: result.columns.length + 1 } })]);
   const above = spacer(), below = spacer();
-  let first = 0, end = 0, count = 0, order, sortable = false;
+  let first = 0, end = 0, count = 0, visible = 0, order, sortable = false;
   let activeRow = 0, activeColumn = 0, activeCell;
   // Sort complete results by index so export, cell inspection and drill keep
   // the original row identity. A truncated preview cannot establish global order.
@@ -66,8 +66,9 @@ export function createResultGrid(result, decorate = () => {}) {
   }
   function cellAtCursor() { return body.rows[activeRow - first + (first ? 1 : 0)]?.cells[activeColumn + 1]; }
   function draw({ reset = false } = {}) {
-    // Measuring an empty table collapses its column widths and resets horizontal scroll.
-    const visible = Math.floor(viewport.scrollTop / height);
+    // A hidden drill parent reports scrollTop zero. Keep its window and
+    // selected cell mounted across late scroll events and incoming batches.
+    if (viewport.clientHeight) visible = Math.floor(viewport.scrollTop / height);
     if (reset) {
       body.replaceChildren();
       first = end = 0;
@@ -120,6 +121,10 @@ export function createResultGrid(result, decorate = () => {}) {
     activeRow = Number(target.parentElement.dataset.displayIndex);
     activeColumn = target.cellIndex - 1;
   });
+  function revealCell(cell) {
+    viewport.style.scrollPaddingTop = table.tHead.offsetHeight + 'px';
+    cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   body.addEventListener('keydown', event => {
     if (!event.target.matches('td') || event.altKey || event.metaKey) return;
     const lastRow = result.rows.length - 1, lastColumn = result.columns.length - 1;
@@ -139,15 +144,15 @@ export function createResultGrid(result, decorate = () => {}) {
     }
     const cell = cellAtCursor();
     cell.focus({ preventScroll: true });
-    viewport.style.scrollPaddingTop = viewport.querySelector('thead').offsetHeight + 'px';
-    cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    revealCell(cell);
   });
   viewport.addEventListener('scroll', () => draw(), { passive: true });
   viewport.updateResult(result);
   const hint = element('div', { className: 'grid-overflow', text: 'Scroll sideways to see the full row ↔', hidden: true });
-  const resize = new ResizeObserver(() => {
+  const resize = new ResizeObserver(entries => {
     if (!viewport.isConnected) { resize.disconnect(); return; }
     hint.hidden = viewport.scrollWidth <= viewport.clientWidth;
+    if (activeCell === document.activeElement && entries.some(entry => entry.target === viewport)) revealCell(activeCell);
   });
   // Sorting or scrolling the virtual window can resize the table independently.
   resize.observe(viewport);

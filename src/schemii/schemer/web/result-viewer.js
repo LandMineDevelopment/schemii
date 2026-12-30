@@ -246,8 +246,8 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   function renderMain() {
     if (!dialog.open) return;
     const result = cache.snapshot();
-    const mounted = renderVisualization(chartBody, tile, result, { modelId, canExport, canExportCached: canExport && !!verifyExport, onDrill: !canDrill || tile.kind === 'detail' ? null : startDrill });
-    if (mounted) gridInteractions(chartBody, result);
+    renderVisualization(chartBody, tile, result, { modelId, canExport, onGrid: gridInteractions,
+      onDrill: !canDrill || tile.kind === 'detail' ? null : startDrill });
     if (tile.kind !== 'kpi') updateStreamStatus(chartBody, result);
     showStatus(chartStatus, tile, result);
     if (tile.kind !== 'detail' && result.rows.length && !resultMeasureCount(tile, result)) {
