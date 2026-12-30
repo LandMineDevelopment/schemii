@@ -6,7 +6,7 @@ import { requestJson } from "./http.js";
 import { element } from "./dom.js";
 import { createIconButton, createIconElement } from "./ui.js";
 import { assistantEmpty, modelIssue, setAssistantStatus, updateStream, createMessageNode, availableModels, populateModelOptions, modelValue, apiKeyProviderDetails, providerConnectionState, zenConnectionNotice, sharedCodexConnectionNotice, sharedCodexPolicy, aiStatusPath } from "./ai-presentation.js";
-import { actionMode, permissionSummary, renderPermissionBundles } from "./ai-permissions.js";
+import { bindSettingsDialog, focusActionPermissions, renderPermissionSummary, renderPermissionBundles } from "./ai-permissions.js";
 import { renderAiActivity, updateElapsed } from "./ai-activity.js";
 import { enhanceModelPicker } from "./ai-model-picker.js";
 import { nearBottom, placeTurnActivity } from "./ai-timeline.js";
@@ -53,17 +53,17 @@ export function createProductAssistant({
   const reasoningSelect = element("select", { attrs: { "aria-label": "Assistant reasoning level" } });
   const settingsReasoning = element("select", { attrs: { "aria-label": "Reasoning level" } });
   const notice = element("p", { className: "model-ai-notice", hidden: true, attrs: { role: "status" } });
-  const disclosure = el("p", "", "model-ai-disclosure");
+  const disclosure = element("p", { className: "model-ai-disclosure", attrs: { id: "model-ai-disclosure" } });
   const messages = element("div", { className: "model-ai-messages", attrs: { role: "log", "aria-label": "Conversation", "aria-live": "polite" } });
   const scroll = element("div", { className: "model-ai-scroll" }, [messages]);
   const input = element("textarea", { attrs: { rows: 3, "aria-label": `Message to ${title.toLowerCase()}` } });
   const send = createIconButton({ icon: "later", label: "Send", className: "primary" });
   send.type = "submit";
   const cancel = button("Stop", () => void act("cancel", { pendingId: chat?.pending?.id }), "stop");
-  const settingsButton = button("Assistant settings", () => void showSettings(), "settings");
-  const permissionsCopy = el("strong", "No actions enabled");
-  const permissions = element("button", { type: "button", className: "model-ai-permissions-summary", attrs: { "aria-label": "Assistant permissions" } }, [createIconElement("administration"), el("span", "Permissions"), permissionsCopy]);
-  permissions.onclick = () => void showSettings();
+  const settingsButton = button("Assistant settings", showSettings, "settings");
+  const permissionsCopy = element("strong", { attrs: { id: "model-ai-permission-count" } });
+  const permissions = element("button", { type: "button", className: "model-ai-permissions-summary", attrs: { "aria-label": "Assistant permissions", "aria-haspopup": "dialog", "aria-describedby": `${permissionsCopy.id} ${disclosure.id}` } }, [createIconElement("administration"), el("span", "Permissions"), permissionsCopy]);
+  permissions.onclick = showSettings;
   const history = button("Conversation history", () => void showHistory(), "history");
   const fresh = button("New conversation", () => void guard(async () => {
     if (busy) return;
@@ -110,11 +110,13 @@ export function createProductAssistant({
   document.body.append(panel);
   enhanceModelPicker(modelSelect, { refresh: () => refreshProviders({ refresh: true }) });
   const settingsDialog = dialog("Assistant settings"), historyDialog = dialog("Conversation history");
+  const openDialog = bindSettingsDialog(settingsDialog, settingsButton);
   const settingsBody = el("div", "", "model-ai-settings"), settingsStatus = element("p", { attrs: { role: "status" } });
   const providers = el("div", "", "model-ai-providers"), permissionList = el("div", "", "model-ai-permissions");
+  const permissionHeading = element("h3", { text: "Action permissions", attrs: { tabindex: -1 } });
   const saveSettings = button("Save settings", () => void persistSettings());
   saveSettings.classList.add("primary");
-  settingsBody.append(element("label", { className: "model-ai-reasoning" }, [el("span", "Reasoning level"), settingsReasoning]), el("p", "Higher levels can take longer. Model default keeps the provider’s default behavior.", "model-ai-muted"), el("h3", "Providers"), providers, el("h3", "Action permissions"), el("p", "Permissions apply to this conversation and become defaults for new conversations.", "model-ai-muted"), permissionList, settingsStatus, saveSettings);
+  settingsBody.append(element("label", { className: "model-ai-reasoning" }, [el("span", "Reasoning level"), settingsReasoning]), el("p", "Higher levels can take longer. Model default keeps the provider’s default behavior.", "model-ai-muted"), el("h3", "Providers"), providers, permissionHeading, el("p", "Permissions apply to this conversation and become defaults for new conversations.", "model-ai-muted"), permissionList, settingsStatus, saveSettings);
   settingsDialog.append(settingsBody);
   const historyBody = el("div", "", "model-ai-history"); historyDialog.append(historyBody);
   const assistant = bindAssistantPanel(panel, trigger, dismiss, stopPolling);
@@ -168,11 +170,10 @@ export function createProductAssistant({
       Boolean(modelProblem()) || !draftTarget || draftTarget.chatId !== chat?.id || draftTarget.model !== modelSelect.value;
   }
   function controls() {
-    const running = active(chat);
+    const running = active(chat), problem = modelProblem();
     const state = { working: "Working", waiting_approval: "Review batch", failed: "Needs attention" }[chat?.status];
-    setAssistantStatus(status, busy ? "Loading" : loadFailed ? "Unavailable" : state || modelProblem()?.status || "Ready");
+    setAssistantStatus(status, busy ? "Loading" : loadFailed ? "Unavailable" : state || problem?.status || "Ready");
     sourceField.hidden = !needsSource();
-    const problem = modelProblem();
     input.disabled = needsSource() && (loadFailed || !!problem);
     input.placeholder = !needsSource() ? `Ask about this ${subjectLabel} or describe a change…`
       : loadFailed || problem?.retry ? "Assistant unavailable"
@@ -180,25 +181,21 @@ export function createProductAssistant({
       : "Describe the semantic model you want to create…";
     sourceSelect.disabled = busy || Boolean(chat);
     updateSend();
-    if (explain) explain.disabled = busy || loadFailed || running || !hasContext() || Boolean(modelProblem());
+    if (explain) explain.disabled = busy || loadFailed || running || !hasContext() || Boolean(problem);
     send.hidden = running;
     cancel.hidden = !running; cancel.disabled = busy;
     if (modelSelect.disabled !== (busy || loadFailed)) modelSelect.disabled = busy || loadFailed;
     settingsButton.disabled = permissions.disabled = busy;
     reasoningSelect.disabled = busy || loadFailed || running || reasoningSelect.options.length <= 1;
     settingsReasoning.disabled = busy || loadFailed || running || settingsReasoning.options.length <= 1;
-    fresh.disabled = busy || running || !hasContext() || (!chat && !sourceReady()) || loadFailed || Boolean(modelProblem()); history.disabled = busy || !hasContext();
+    fresh.disabled = busy || running || !hasContext() || (!chat && !sourceReady()) || loadFailed || Boolean(problem); history.disabled = busy || !hasContext();
     saveSettings.disabled = busy || loadFailed || !permissionEditor;
     if (settingsDialog.open) permissionEditor?.setBusy(busy);
     if (chat?.pending) messages.querySelectorAll(".model-ai-approval button").forEach(control => { control.disabled = busy; });
-    const permitted = new Set(chat?.availableActions || getAvailableActions?.(settings?.actions || []) || (settings?.actions || []).map(action => action.id));
-    const actions = (settings?.actions || []).filter(action => permitted.has(action.id));
-    const modes = chat?.modes || settings?.modes || {};
-    permissionsCopy.textContent = permissionSummary({ actionModes: modes }, actions);
-    const automatic = actions.some(action => actionMode(modes, action.id) === "automatic");
-    const provider = runtime?.providers?.find(item => item.id === (chat?.providerId || selected()?.providerId));
-    const policy = automatic ? "Automatic actions enabled. Other actions need approval." : "Review action batches before they run.";
-    disclosure.textContent = [chat && modelProblem()?.description || policy, provider?.privacy || provider?.privacyNotice].filter(Boolean).join(" ");
+    renderPermissionSummary({ permissionsCopy, disclosure }, {
+      actions: settings && permissionActions(), modes: chat?.modes || settings?.modes, problem, loadFailed, loading: busy && !settings,
+      provider: runtime?.providers?.find(item => item.id === (chat?.providerId || selected()?.providerId)),
+    });
   }
   function details(title, value) {
     return element("details", {}, [el("summary", title), element("pre", {}, [el("code", typeof value === "string" ? value : JSON.stringify(value, null, 2))])]);
@@ -574,20 +571,17 @@ export function createProductAssistant({
       const saved = await requestJson(`${api}/settings`, { method: "PUT", body: values });
       if (!current()) return;
       settings = saved;
-      if (dialog) settingsDialog.close();
       tell(message);
     } catch (error) {
       if (!current()) return;
       clearDenied(error);
       if (dialog) settingsStatus.textContent = error.message;
       else tell(error.message, true);
+      return;
     } finally {
-      finishChange(ticket, () => {
-        populateModels();
-        if (messages.querySelector(".model-ai-empty")) render();
-        else controls();
-      });
+      finishChange(ticket, refreshModelControls);
     }
+    if (dialog) settingsDialog.close();
   }
   modelSelect.onchange = () => {
     const choice = selected(); if (!choice || busy) return;
@@ -606,8 +600,11 @@ export function createProductAssistant({
     }, "Reasoning level saved for your next message.");
   };
 
-  async function showSettings() {
-    settingsDialog.showModal();
+  async function showSettings(event) {
+    if (settingsDialog.open) return;
+    const opener = event.currentTarget;
+    openDialog(opener);
+    settingsBody.scrollTop = 0;
     invalidateEditor("Loading settings…");
     const request = editorRequest, id = subject();
     const current = () => settingsDialog.open && request === editorRequest && id === subject();
@@ -625,21 +622,21 @@ export function createProductAssistant({
       }
       if (!current()) return;
       if (loadFailed) { settingsStatus.textContent = "Could not load settings. Refresh the assistant and try again."; return; }
-      populateModels();
+      renderProviders();
+      permissionEditor = renderPermissionBundles(permissionList, permissionActions(), chat?.modes || settings?.modes, { attribute: "data-action" });
+      if (permissionScopeNote) permissionList.prepend(el("p", permissionScopeNote, "model-ai-muted"));
+      refreshModelControls();
       populateScopedReasoningOptions(settingsReasoning, runtime, selected(), chat?.reasoningEffort || settings?.reasoningEffort || "default", active(chat));
-      renderProviders(); renderPermissions();
       settingsStatus.textContent = active(chat) ? "Saving permissions stops the current turn and clears its pending batch. Send a follow-up to continue with the new permissions." : "";
+      if (opener === permissions) focusActionPermissions(permissionHeading);
     } catch (error) {
       if (current()) settingsStatus.textContent = error.message;
     }
   }
-  function renderPermissions() {
-    const availableActions = chat?.availableActions || getAvailableActions?.(settings?.actions || []);
-    const allowed = availableActions ? new Set(availableActions) : null;
-    const actions = (settings?.actions || []).filter(action => !allowed || allowed.has(action.id));
-    permissionEditor = renderPermissionBundles(permissionList, actions, chat?.modes || settings?.modes, { attribute: "data-action" });
-    if (allowed && permissionScopeNote) permissionList.prepend(el("p", permissionScopeNote, "model-ai-muted"));
-    controls();
+  function permissionActions() {
+    const actions = settings?.actions || [], ids = chat?.availableActions || getAvailableActions?.(actions);
+    const allowed = ids && new Set(ids);
+    return allowed ? actions.filter(action => allowed.has(action.id)) : actions;
   }
   function persistSettings() {
     if (busy || loadFailed || !permissionEditor) return;
@@ -656,13 +653,16 @@ export function createProductAssistant({
     const next = await readResource(requestJson(aiStatusPath(productLabel.toLowerCase(), id, refresh), { timeoutMs: refresh ? 20_000 : 10_000 }), current);
     if (!current()) return;
     runtime = next;
-    populateModels();
     if (settingsDialog.open) renderProviders();
-    if (messages.querySelector(".model-ai-empty")) render();
-    else controls();
+    refreshModelControls();
     if (refresh && (runtime.healthy === false || runtime.providers?.some(provider => provider.catalogError))) {
       throw new Error(runtime.message || "Could not check available models. Try again.");
     }
+  }
+  function refreshModelControls() {
+    populateModels();
+    if (messages.querySelector(".model-ai-empty")) render();
+    else controls();
   }
   function renderProviders() {
     providers.replaceChildren();

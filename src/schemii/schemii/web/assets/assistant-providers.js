@@ -4,7 +4,7 @@ import {
   apiKeyProviderDetails, providerConnectionState, zenConnectionNotice, sharedCodexConnectionNotice,
   sharedCodexPolicy, aiStatusPath, populateModelOptions,
 } from "#common/ai-presentation.js";
-import { permissionValues, renderPermissionBundles, bindContextSelection } from "#common/ai-permissions.js";
+import { permissionValues, renderPermissionBundles, bindContextSelection, bindSettingsDialog, focusActionPermissions } from "#common/ai-permissions.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { enhanceModelPicker } from "#common/ai-model-picker.js";
 
@@ -28,7 +28,9 @@ export function bindAssistantProviders({
   const elements = {
     settingsReasoning: document.querySelector("#ai-settings-reasoning"),
     settingsDialog: document.querySelector("#ai-settings-dialog"),
+    settingsBody: document.querySelector("#ai-settings-dialog .ai-settings-body"),
     settingsForm: document.querySelector("#ai-settings-form"),
+    permissionHeading: document.querySelector("#ai-action-permissions"),
     permissionActions: document.querySelector("#ai-permission-actions"),
     settingsModel: document.querySelector("#ai-settings-model"),
     settingsStatus: document.querySelector("#ai-settings-status"),
@@ -39,6 +41,8 @@ export function bindAssistantProviders({
   let loginTimer = null;
   let permissionEditor = null;
   let settingsSaving = false;
+  let settingsRequest = 0;
+  const openDialog = bindSettingsDialog(elements.settingsDialog, settingsButton, signal);
   const refreshContextSelection = bindContextSelection(elements.settingsForm.querySelector("[data-context-permissions]"), { signal });
 
   function clearProviderLogin() {
@@ -239,7 +243,10 @@ export function bindAssistantProviders({
     renderProviders();
   }
 
-  async function openSettings() {
+  async function openSettings(event) {
+    if (elements.settingsDialog.open) return;
+    const opener = event?.currentTarget || settingsButton;
+    const request = ++settingsRequest;
     let providerError = null;
     try {
       if (!context().settings || !context().runtime) await loadAssistant();
@@ -248,14 +255,15 @@ export function bindAssistantProviders({
       if (!context().settings || !context().runtime) { showError(error); return; }
       providerError = error;
     }
-    if (!panel.open || signal.aborted) return;
+    if (!panel.open || signal.aborted || request !== settingsRequest) return;
     fillSettings();
     const providers = elements.providerList.closest(".ai-provider-settings");
     if (context().models.length) elements.settingsForm.after(providers);
     else elements.settingsForm.before(providers);
-    if (document.activeElement === document.body) settingsButton.focus();
-    if (!elements.settingsDialog.open) elements.settingsDialog.showModal();
     if (providerError) elements.settingsStatus.textContent = `Provider status could not be refreshed: ${providerError.message}`;
+    openDialog(opener);
+    if (opener === permissions) focusActionPermissions(elements.permissionHeading);
+    else elements.settingsBody.scrollTop = 0;
   }
 
   const pickers = [model, elements.settingsModel].map(select =>
@@ -307,6 +315,7 @@ export function bindAssistantProviders({
   }, { signal });
 
   function close() {
+    settingsRequest++;
     reads.cancel();
     stopLogin();
     if (elements.settingsDialog.open) elements.settingsDialog.close();

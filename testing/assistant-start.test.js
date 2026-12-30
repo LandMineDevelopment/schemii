@@ -260,7 +260,7 @@ test("a missing default never changes providers silently and declining consent s
   const { page, server, trigger, panel, input, send } = await editor(t, desktop);
   server.providers = [{ id: "opencode", name: "Zen", available: true, models: [{ id: "zen", name: "Zen model", status: "active" }] }];
   await trigger.click();
-  await expect(panel.getByText("Choose an available AI model")).toBeVisible();
+  await expect(panel.getByRole("heading", { name: "Choose an available AI model", exact: true })).toBeVisible();
   await input.fill("Review this design");
   await expect(send).toBeDisabled();
   const model = panel.getByRole("combobox", { name: "AI model", exact: true });

@@ -1,9 +1,5 @@
 export const PERMISSION_MODES = Object.freeze(["disabled", "ask", "automatic"]);
 
-export function permissionMode(capabilities, actionId) {
-  return actionMode(capabilities?.actionModes, actionId);
-}
-
 export function actionMode(modes, actionId) {
   const mode = modes?.[actionId];
   return PERMISSION_MODES.includes(mode) ? mode : "disabled";
@@ -16,9 +12,48 @@ export function permissionValues(modes, actions) {
   ])) };
 }
 
-export function permissionSummary(capabilities, actions) {
-  const enabled = actions.filter(({ id }) => permissionMode(capabilities, id) !== "disabled").length;
-  return enabled ? `${enabled} of ${actions.length} actions` : "No actions enabled";
+function policyNotice({ automatic, ask }) {
+  if (!automatic && !ask) return "No actions permitted.";
+  if (!automatic) return "All configured actions require approval.";
+  if (!ask) return "All configured actions are automatic.";
+  return `${automatic} automatic · ${ask} ${ask === 1 ? "requires" : "require"} approval.`;
+}
+
+// A saved policy can outlive its provider or model. Only describe execution
+// modes when the same model check used by the composer has passed.
+export function renderPermissionSummary({ permissionsCopy, disclosure }, {
+  actions, modes, problem, loading, loadFailed, provider, contextNotice,
+}) {
+  const counts = { automatic: 0, ask: 0, disabled: 0 };
+  for (const { id } of actions || []) counts[actionMode(modes, id)]++;
+  const configured = counts.automatic + counts.ask;
+  permissionsCopy.textContent = !actions ? (loading ? "Loading…" : "Unavailable")
+    : actions.length ? `${configured} of ${actions.length} actions configured` : "No actions available";
+  const notice = loading ? "Checking assistant availability…"
+    : loadFailed ? "Assistant unavailable."
+    : problem ? `${problem.title}.` : policyNotice(counts);
+  disclosure.textContent = [notice, contextNotice, provider?.privacy || provider?.privacyNotice].filter(Boolean).join(" ");
+}
+
+export function bindSettingsDialog(dialog, settingsButton, signal) {
+  let opener;
+  // A status refresh can remove the setup prompt. A queued close from a
+  // previous opening must not consume the new dialog's focus restoration.
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    if (opener && !opener.isConnected) settingsButton.focus({ preventScroll: true });
+    opener = null;
+  }, { signal });
+  return trigger => {
+    opener = trigger.isConnected ? trigger : settingsButton;
+    opener.focus({ preventScroll: true });
+    dialog.showModal();
+  };
+}
+
+export function focusActionPermissions(heading) {
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: "start", behavior: "instant" });
 }
 
 export function permissionBundle(action) {

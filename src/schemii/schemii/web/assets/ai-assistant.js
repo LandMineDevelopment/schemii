@@ -6,7 +6,7 @@ import { element } from "#common/dom.js";
 import { requestJson } from "#common/http.js";
 import { assistantEmpty, modelIssue, setAssistantStatus, modelValue, availableModels, populateModelOptions, aiStatusPath } from "#common/ai-presentation.js";
 import { bindAssistantDraft } from "./assistant-draft.js";
-import { permissionMode, permissionSummary } from "#common/ai-permissions.js";
+import { renderPermissionSummary } from "#common/ai-permissions.js";
 import { bindAssistantProviders } from "./assistant-providers.js";
 import { bindAssistantHistory, listConversations } from "./assistant-history.js";
 import { bindAssistantProgress } from "./assistant-progress.js";
@@ -244,7 +244,6 @@ function bindAssistant(workspace, { onDesignSaved, openWorkspaces }) {
     const provider = chat?.providerId || settings?.defaultProviderId;
     const model = chat?.modelId || settings?.defaultModelId;
     populateModelOptions(elements.model, models, provider, model);
-    elements.permissionsCopy.textContent = permissionSummary(chat?.capabilities || settings?.defaultCapabilities, settings?.permissionActions || []);
     // A catalog refresh may make the first model available after opening
     // without a chat. Require a selection before creating that conversation.
     if (!chat && !model) elements.model.selectedIndex = -1;
@@ -258,14 +257,11 @@ function bindAssistant(workspace, { onDesignSaved, openWorkspaces }) {
     elements.permissions.disabled = busy;
     elements.historyButton.disabled = busy;
     updateStatus();
-    const capabilities = chat?.capabilities || settings?.defaultCapabilities || {};
-    const automatic = (settings?.permissionActions || []).some(({ id }) => permissionMode(capabilities, id) === "automatic");
-    elements.disclosure.textContent = problem && chat ? problem.description
-      : automatic ? "Automatic actions enabled. Other actions need approval. Query rows are temporary."
-      : "Review action batches before they run. Query rows are temporary.";
-    const providerStatus = runtime?.providers?.find(item => item.id === provider);
-    const privacyNotice = providerStatus?.privacy || providerStatus?.privacyNotice;
-    if (privacyNotice) elements.disclosure.textContent += ` ${privacyNotice}`;
+    renderPermissionSummary(elements, {
+      actions: settings?.permissionActions, modes: (chat?.capabilities || settings?.defaultCapabilities)?.actionModes,
+      problem, loading, loadFailed, provider: runtime?.providers?.find(item => item.id === provider),
+      contextNotice: "Query rows are temporary.",
+    });
   }
 
   function emptyTranscript() {
