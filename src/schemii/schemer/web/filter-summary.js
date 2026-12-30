@@ -3,23 +3,27 @@ import { showEditorValidation } from '#model/editor-validation.js';
 
 const empty = value => value == null || value === '' || Array.isArray(value) && !value.length;
 
-function activeFilters(scopes, selections) {
+export function selectedAlternative(scope, selection) {
+  return scope.alternatives.find(item => item.id === selection?.alternativeId) || scope.alternatives[0];
+}
+
+function filterChoices(scopes, selections, includeInactive = false) {
   return scopes.flatMap(scope => {
     const selection = selections[scope.id];
-    if (scope.requirement === 'optional' && selection?.active !== true) return [];
-    const alternative = scope.alternatives.find(item => item.id === selection?.alternativeId) || scope.alternatives[0];
-    if (!alternative?.conditions.length) return [];
+    const inactive = scope.requirement === 'optional' && selection?.active !== true;
+    const alternative = selectedAlternative(scope, selection);
+    if (!alternative || !includeInactive && (inactive || !alternative.conditions.length)) return [];
     const inputs = alternative.inputs.filter(input => alternative.conditions.some(condition => condition.parameterId === input.id));
     const values = inputs.map(input => {
       const entered = selection?.values?.[input.id];
       return { input, value: empty(entered) ? input.defaultValue : entered };
     });
-    return [{ label: scope.label || inputs[0]?.label || 'Filter', scope, alternative, values }];
+    return [{ label: scope.label || inputs[0]?.label || 'Filter', scope, alternative, values, inactive }];
   });
 }
 
-export function appliedFilterSummary(scopes, selections, labels = new Map()) {
-  return activeFilters(scopes, selections).map(({ label, alternative, values }) => {
+export function appliedFilterSummary(scopes, selections, labels = new Map(), includeInactive = false) {
+  return filterChoices(scopes, selections, includeInactive).map(({ label, scope, alternative, values, inactive }) => {
     const parts = values.map(({ input, value }) => {
       const choices = labels.get(input);
       const display = item => choices?.get(item) ?? String(item);
@@ -28,12 +32,17 @@ export function appliedFilterSummary(scopes, selections, labels = new Map()) {
     });
     const single = values.length === 1 && values[0].input.label;
     const name = single && single !== label ? [label, single].join(' · ') : label;
-    return [name, parts.length ? parts.join(' · ') : alternative.label || 'Fixed rule'].join(': ');
+    const rule = alternative.label || (alternative.conditions.length ? 'Fixed rule' : 'No restriction');
+    if (parts.length && scope.alternatives.length > 1 && alternative.label) parts.unshift(alternative.label);
+    const choice = parts.length ? parts.join(' · ') : rule;
+    return [name, inactive ? 'Off · ' + choice : choice].join(': ');
   });
 }
 
-export function renderFilterSummary(host, applied, dirty) {
-  host.replaceChildren(element('span', { className: 'hint', text: applied.length ? 'Applied' : 'No dashboard-wide filters' }),
+export function renderFilterSummary(host, applied, dirty, personal) {
+  const title = personal ? 'Personal choices' : 'Saved choices';
+  const empty = personal ? 'Personal choices · no active selections' : 'No active selections';
+  host.replaceChildren(element('span', { className: 'hint', text: applied.length ? title : empty }),
     ...applied.slice(0, 3).map(text => element('span', { className: 'filter-summary-chip', text, attrs: { title: text } })));
   if (applied.length > 3) host.append(element('span', { className: 'hint', text: '+' + (applied.length - 3) + ' more', attrs: { title: applied.slice(3).join('\n') } }));
   if (dirty) host.append(element('span', { className: 'filter-summary-pending', text: 'Unapplied changes' }));
@@ -48,7 +57,7 @@ export function createSlicerDraft(model, dashboard) {
 }
 
 export function filterIssues(draft) {
-  return activeFilters(draft.scopes, draft.selections).flatMap(({ label, scope, values }) =>
+  return filterChoices(draft.scopes, draft.selections).flatMap(({ label, scope, values }) =>
     values.flatMap(({ input, value }) => {
       const key = JSON.stringify([scope.id, input.id]);
       const name = input.label && input.label !== label ? [label, input.label].join(': ') : label;

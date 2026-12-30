@@ -13,7 +13,7 @@ export function viewerRequestSelections(scopes, selections) {
 }
 
 // Preserve personal viewer choices only while their filter contract is unchanged.
-export function refreshedSelections(previous, previousModel, next, nextModel) {
+export function refreshedSelections(previous, previousModel, next, nextModel, previousSaved) {
   const selections = structuredClone(next.selections || {});
   if (!previousModel || previous.modelId !== next.modelId) return selections;
   const previousScopes = new Map(previousModel.definition.scopes.map(scope => [scope.id, scope]));
@@ -22,6 +22,7 @@ export function refreshedSelections(previous, previousModel, next, nextModel) {
     const available = scope.kind === 'required' && scope.requirement !== 'optional' || offered.has(scope.id);
     // Shared scopes include an opaque bindingKey for conditions and domains hidden from viewers.
     if (available && Object.hasOwn(previous.selections || {}, scope.id)
+      && JSON.stringify(previous.selections[scope.id]) !== JSON.stringify(previousSaved?.[scope.id])
       && JSON.stringify(previousScopes.get(scope.id)) === JSON.stringify(scope)) {
       selections[scope.id] = structuredClone(previous.selections[scope.id]);
     }

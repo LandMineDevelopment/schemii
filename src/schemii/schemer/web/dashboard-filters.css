@@ -1,0 +1,32 @@
+#slicer-panel > header > div { min-width: 0; }
+#slicer-panel .actions { flex-wrap: wrap; }
+#slicers .mf-parameter-block { overflow-wrap: anywhere; }
+#slicers .mf-scope-status { display: block; margin: -4px 0 0; color: var(--muted); }
+#slicers .mf-parameter-block > strong { font-size: var(--ui-type-body); }
+#slicers .mf-heading { min-width: 0; }
+#slicers [aria-invalid="true"] { outline: 2px solid var(--danger); }
+#slicers .mf-help:not(.mf-scope-status) { margin: 0; }
+#filter-coverage { padding-top: 12px; }
+#slicers:not(:empty) ~ #filter-coverage { border-top: 1px solid var(--line); margin-top: 14px; }
+#filter-guidance:not(:empty) { margin-top: 3px; }
+#tile-coverage { margin: 6px 0 0; font-size: var(--ui-type-helper); overflow-wrap: anywhere; }
+#tile-coverage dl { margin: 0; }
+#tile-coverage dl > div { padding-block: 8px; }
+#tile-coverage dl > div + div { border-top: 1px solid var(--line); }
+#tile-coverage dl > div:last-child { padding-bottom: 0; }
+#tile-coverage dt { font-weight: 600; }
+#tile-coverage dt .hint { display: block; font-weight: 400; }
+#tile-coverage dd { display: grid; gap: 2px; margin: 0; align-content: start; }
+#coverage-summary { overflow-wrap: anywhere; }
+#coverage-summary:empty, #slicer-panel > header .actions:not(:has(button:not([hidden]))) { display: none; }
+@media (min-width: 761px) {
+  #tile-coverage dl > div { display: grid; grid-template-columns: minmax(178px, 23%) 1fr; gap: 16px; }
+}
+@media (max-width: 760px) {
+  #slicer-panel { padding: 12px; }
+  #slicer-panel .actions { gap: 6px; }
+  #slicer-panel .actions button { padding-inline: 9px; }
+  #tile-coverage dd { margin-top: 3px; }
+  #slicers .mf-scope-toggle { min-height: 36px; }
+  #slicers .mf-scope-toggle input { width: 18px; height: 18px; }
+}

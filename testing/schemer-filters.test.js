@@ -48,3 +48,56 @@ test('an explicit model update uses the corrected draft only for the displayed r
   assert.equal(dashboard.selections.first.values.min, 'bad');
   assert.throws(() => patch({ dashboard, model: { ...model, revision: 3 } }), /Refresh/);
 });
+
+test('viewer refresh keeps only personal overrides with the same filter contract', async () => {
+  const { refreshedSelections } = await import('../src/schemii/schemer/web/dashboard-refresh.js');
+  const second = { ...first, id: 'second', requirement: 'optional', bindingKey: 'v1' };
+  const model = { definition: { scopes: [first, second] } };
+  const saved = { first: { values: { min: '1' } }, second: { active: true, values: { min: '4' } } };
+  const previous = { modelId: 'orders', selections: structuredClone(saved) };
+  const next = { modelId: 'orders', optionalFilters: ['second'], selections: { first: { values: { min: '2' } } } };
+  const refresh = () => refreshedSelections(previous, model, next, { definition: { scopes: [first, second] } }, saved);
+  assert.deepEqual(refresh(), next.selections);
+  previous.selections.second.values.min = '12';
+  const merged = refresh();
+  assert.deepEqual(merged, { ...next.selections, second: previous.selections.second });
+  merged.second.values.min = '20';
+  assert.equal(previous.selections.second.values.min, '12');
+  assert.equal(saved.second.values.min, '4');
+  const changed = { definition: { scopes: [first, { ...second, bindingKey: 'v2' }] } };
+  assert.deepEqual(refreshedSelections(previous, model, next, changed, saved), next.selections);
+  next.optionalFilters = [];
+  assert.deepEqual(refresh(), next.selections);
+});
+
+test('coverage identifies forced, defaulted, unused and literal filters using only prompt labels', async () => {
+  const { tileCoverage } = await import('../src/schemii/schemer/web/filter-coverage.js');
+  const optional = { ...first, requirement: 'optional' };
+  const fixed = { ...first, id: 'fixed', label: 'In stock',
+    alternatives: [{ id: 'yes', inputs: [], conditions: [{ fixed: true }] }] };
+  const prompts = [
+    { scopeId: first.id, requirement: 'required', applied: true, appliedInputIds: ['min'], unusedInputIds: [] },
+    { scopeId: fixed.id, requirement: 'required', applied: true, appliedInputIds: [], unusedInputIds: [] },
+  ];
+  const plan = { filterCoverage: { policyApplied: true, prompts } };
+  const cache = { complete: true, rows: [], plan };
+  const coverage = () => tileCoverage(cache, [optional, fixed], {});
+  assert.deepEqual(coverage(), { empty: true, policy: true, forced: ['First order'], effects: [
+    'First order (required here) · Applied Start at', 'In stock (required) · Applied',
+  ] });
+  Object.assign(prompts[0], { requirement: 'optional', applied: false, appliedInputIds: [], unusedInputIds: ['min'] });
+  assert.match(coverage().effects[0], /optional\) · Not applied · Unused: Start at/);
+  prompts[0].unusedInputIds = ['not-exposed'];
+  assert.deepEqual(coverage(), { status: 'Filter details unavailable' });
+  prompts[0].scopeId = 'hidden';
+  assert.deepEqual(coverage(), { status: 'Filter details unavailable' });
+  delete plan.filterCoverage;
+  assert.deepEqual(coverage(), { status: 'Filter details unavailable' });
+});
+
+test('reset preview includes inactive prompts without unbound data or hidden choices', () => {
+  const optional = { ...first, requirement: 'optional' };
+  const selections = { first: { active: false, values: { min: '7', hidden: 'never' } }, hidden: { values: { min: 'never' } } };
+  assert.deepEqual(appliedFilterSummary([optional], selections), []);
+  assert.deepEqual(appliedFilterSummary([optional], selections, new Map(), true), ['First order · Start at: Off · 7']);
+});
