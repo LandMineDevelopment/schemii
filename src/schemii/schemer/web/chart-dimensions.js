@@ -5,7 +5,7 @@ const valueLabel = value => value === null ? 'NULL' : String(value);
 /** Only count-based axes are discrete. A percentage of two counts can still be fractional. */
 export function measureTicks(tile, metric, low, high, intervals = 4) {
   if (low === high) return [low];
-  const counts = metric !== 'percent' && tile.measures.every(field => ['count', 'count_distinct'].includes(field.aggregate));
+  const counts = metric !== 'percent' && tile.measures?.length && tile.measures.every(field => ['count', 'count_distinct'].includes(field.aggregate));
   if (!counts) return Array.from({ length: intervals + 1 }, (_, i) => low + (high - low) * i / intervals);
   // Keep exact endpoints while preferring evenly divisible intervals for counts.
   const span = high - low;

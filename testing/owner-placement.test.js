@@ -56,6 +56,7 @@ test('reserve one whole stream before sending data and never resend after owner 
   for (const [url,purpose,resource,item,method='POST'] of [
     ['/api/v1/schemer/dashboards','dashboard.create','m'],
     ['/api/v1/schemer/dashboards/s','dashboard.update','m','s','PUT'],
+    ['/api/v1/schemer/dashboards/models/current/impact','dashboard.impact','current'],
     ['/api/v1/schemii/ai/chats/c/messages','assistant.schemii.messages','c','source'],
     ['/api/v1/schemii/ai/chats/c/messages','assistant.schemii.review','c','source'],
     ['/api/v1/schemii/ai/chats/c/proposals/p/executions','assistant.schemii.execute','c','p'],

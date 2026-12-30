@@ -1,6 +1,55 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { linePath, lineSeries, lineTicks, measureTicks } from '../src/schemii/schemer/web/chart-dimensions.js';
+import { needsTileRepair, tileErrors, resultMeasureCount } from '../src/schemii/schemer/web/dashboard-state.js';
+import { timeSeries } from '../src/schemii/schemer/web/time-analysis.js';
+
+test('editing another tile preserves current visible calculation pins', () => {
+  const tile = { kind: 'bar', dimensions: [{ table: 'orders', column: 'region' }], measures: [],
+    measure: { id: 'share', modelRevision: 4 } };
+  const calculation = { id: 'share', visibility: 'visible', operation: 'percent_of_total' };
+  const model = { revision: 4, definition: { calculations: [calculation] } };
+  assert.equal(needsTileRepair(tile, model), false);
+  assert.equal(needsTileRepair(tile, { ...model, revision: 5 }), true);
+  calculation.visibility = 'hidden';
+  assert.equal(needsTileRepair(tile, model), true);
+});
+
+test('a model measure takes one output and one distinct input even when the input is a drill column', () => {
+  const fields = Array.from({ length: 65 }, (_, index) => ({ table: 'o', column: String(index) }));
+  const measure = { id: 'spend', visibility: 'visible', aggregate: 'sum', input: fields[0], dimensions: fields.slice(1) };
+  const model = { revision: 2, definition: { measures: [measure] } };
+  const tile = { title: 'Sales', kind: 'bar', dimensions: fields.slice(1, 64), measure: { id: 'spend', modelRevision: 2 },
+    detailFields: [fields[0]] };
+  const issues = changes => tileErrors({ ...tile, ...changes }, model).join(' ');
+  assert.equal(issues({}), '');
+  assert.equal(issues({ kind: 'kpi', dimensions: [], measures: [] }), '');
+  assert.match(issues({ dimensions: fields.slice(1) }), /64 output/);
+  assert.match(issues({ detailFields: [fields[64]] }), /64 distinct/);
+  assert.match(issues({ dimensions: [fields[0]] }), /incompatible/);
+  assert.match(issues({ timeAnalysis: fields[1] }), /time analysis/);
+  assert.match(issues({ measures: [fields[1]] }), /inline measures/);
+  assert.equal(needsTileRepair(tile, model), false);
+  assert.equal(needsTileRepair(tile, { ...model, revision: 3 }), true);
+  measure.aggregate = 'min';
+  measure.input = { ...fields[0], family: 'text' };
+  assert.match(issues({}), /numeric measure/);
+  assert.equal(issues({ kind: 'aggregate' }), '');
+  measure.visibility = 'hidden';
+  assert.match(issues({}), /choose a saved measure again/i);
+});
+
+test('a redacted measure needs one labeled result after the dimensions and never implies count ticks', () => {
+  const tile = { kind: 'line', dimensions: [{ table: 'o', column: 'day' }], measures: [] };
+  const result = { plan: { outputLabels: ['Day', 'Sales'] }, columns: [{ name: 'Day' }, { name: 'Sales' }] };
+  assert.deepEqual(timeSeries(tile, 'values', resultMeasureCount(tile, result)), [{ column: 1, drill: 0 }]);
+  assert.deepEqual(measureTicks(tile, 'values', 0, 1), [0, .25, .5, .75, 1]);
+  for (const outputLabels of [undefined, ['Sales'], ['Day', ''], ['Day', 'Sales', 'More']]) {
+    assert.equal(resultMeasureCount(tile, { ...result, plan: { outputLabels } }), 0);
+  }
+  assert.equal(resultMeasureCount(tile, { ...result, columns: [] }), 0);
+  assert.equal(resultMeasureCount(tile, { ...result, plan: { ...result.plan, measure: { id: 'other' } } }), 0);
+});
 
 test('count ticks keep whole units on both axes without rounding percentages or continuous measures', () => {
   const tile = { measures: [{ aggregate: 'count' }, { aggregate: 'count_distinct' }] };

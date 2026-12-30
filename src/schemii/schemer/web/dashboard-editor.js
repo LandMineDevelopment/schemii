@@ -6,6 +6,7 @@ import { createIconButton } from '#common/ui.js';
 import { confirmAction } from '#common/confirmation.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
 import { newTile, dashboardUpdate, modelRevisionPatch, needsTileRepair } from './dashboard-state.js';
+import { openDashboardRepair, reviewingDashboard } from './dashboard-repair.js';
 import { openTileEditor } from './tile-editor.js';
 
 const $ = id => document.getElementById(id);
@@ -23,96 +24,92 @@ function requiredSelections(source, values = {}) {
 export function bindDashboardEditor({ API, signal, report, message, revoke, created, removed }) {
   const { checkLeave, beginSave, modelNeedsUpdate, stopRuns, runAll, renderTiles } = report;
 
-  async function persistDashboard(original, source, patch) {
-    const optionalFilters = patch.optionalFilters || original.optionalFilters || [];
-    const allowed = source ? new Set([...optionalFilters, ...source.definition.scopes.filter(scope => scope.kind === 'required' && scope.requirement !== 'optional').map(scope => scope.id)]) : null;
-    const selections = Object.fromEntries(Object.entries(patch.selections || original.selections).filter(([id]) => !allowed || allowed.has(id)));
-    const saved = await requestJson(`${API}/${original.id}`, { method: 'PUT', body: dashboardUpdate(original, { ...patch, optionalFilters, selections }) })
+  async function persistDashboard(original, patch, signal) {
+    const saved = await requestJson(`${API}/${original.id}`, { method: 'PUT', body: dashboardUpdate(original, patch), signal })
       .catch(error => { if (report.dashboard === original && lostAccess(error)) revoke(error); throw error; });
     await report.acceptSave(original, saved);
     return saved;
   }
   async function update(patch) {
-    const original = report.dashboard, source = report.model;
+    const original = report.dashboard;
+    if (!report.editable || modelNeedsUpdate()) throw new Error('Review the dashboard update before making changes.');
     const saving = beginSave();
     try {
-      return await persistDashboard(original, source, patch);
+      return await persistDashboard(original, patch, saving.signal);
     } finally { saving.finish(); }
   }
 
   function updateDashboardModel() {
-    if (!report.dashboard || report.saving || !modelNeedsUpdate() || !report.editable) return;
-    const repairs = report.dashboard.tiles.filter(needsTileRepair);
-    if (repairs.length) configureTiles(repairs, saveModelUpdate, $('update-dashboard-model').textContent);
-    else void saveModelUpdate();
-  }
-
-  async function saveModelUpdate(tiles) {
+    if (reviewingDashboard() || !report.dashboard || report.saving || !modelNeedsUpdate() || !report.editable) return;
     const origin = report.dashboard, source = report.model, version = report.editVersion;
-    const selections = structuredClone(report.selections);
-    const saving = beginSave(); message('Validating this dashboard against the current model…');
-    try {
-      const context = await report.readContext(origin.id, saving.signal);
-      if (saving.signal.aborted || report.dashboard !== origin || report.model !== source) return;
-      if (!context.permissions.edit) { revoke({ status: 403 }); return; }
-      const patch = modelRevisionPatch(origin, source, context, selections);
-      if (tiles) patch.tiles = tiles;
-      stopRuns();
-      const saved = await persistDashboard(origin, source, patch);
-      if (report.dashboard !== saved) return;
-      await report.adoptModel(context, version);
-    } catch (error) {
-      if (report.dashboard?.id === origin.id && !saving.signal.aborted) {
-        if (lostAccess(error)) { revoke(error); return; }
-        report.renderHeading();
-        message(`Dashboard was not updated. ${error.message}`);
-        if (tiles) throw error;
-      }
-    } finally { saving.finish(); }
+    const current = () => !signal.aborted && report.dashboard === origin && report.model === source && report.editable;
+    void openDashboardRepair({
+      dashboard: origin, model: source, catalog: report.catalog, selections: structuredClone(report.selections),
+      modelLink: report.modelLink, current, configureTiles, onLoadDomain: report.loadDomainOptions,
+      load: signal => report.readImpact(source, signal),
+      onError: error => { if (current() && lostAccess(error)) revoke(error); },
+      async save(changes) {
+        if (!current()) return;
+        const saving = beginSave();
+        try {
+          const context = await report.readContext(origin.id, saving.signal);
+          if (saving.signal.aborted || !current()) return;
+          if (!context.permissions?.edit) { revoke({ status: 403 }); return; }
+          const patch = modelRevisionPatch(origin, source, context, changes.selections);
+          report.verifyContext(context);
+          if (version !== report.editVersion) throw new Error('Dashboard filters changed. Reopen the review to include your changes.');
+          stopRuns();
+          const saved = await persistDashboard(origin, { ...changes, ...patch }, saving.signal);
+          if (report.dashboard === saved) report.adoptModel(context, version);
+        } finally { saving.finish(); }
+      },
+    });
   }
 
+  function needsUpdate() {
+    if (!modelNeedsUpdate()) return false;
+    const button = $('update-dashboard-model');
+    message(`Choose “${button.textContent}” to repair tiles and update the dashboard together.`);
+    button.focus();
+    return true;
+  }
   function editTile(tile) {
     const { model, dashboard } = report;
-    if (!model || report.saving) return;
-    if (modelNeedsUpdate() && dashboard.tiles.some(needsTileRepair)) {
-      const button = $('update-dashboard-model');
-      message(`Choose “${button.textContent}” to repair tiles and update the dashboard together.`);
-      button.focus();
-      return;
-    }
-    const queue = [tile, ...dashboard.tiles.filter(item => item.id !== tile.id && needsTileRepair(item))];
-    configureTiles(queue, async (tiles, edited) => {
-      const saved = await update({ tiles });
+    if (!model || report.saving || !report.editable || needsUpdate()) return;
+    const queue = [tile, ...dashboard.tiles.filter(item => item.id !== tile.id && needsTileRepair(item, model))];
+    configureTiles(queue, async (edits, edited) => {
+      const tiles = new Map(dashboard.tiles.map(item => [item.id, item]));
+      for (const item of edits) tiles.set(item.id, item);
+      const saved = await update({ tiles: [...tiles.values()] });
       if (saved !== report.dashboard) return;
       renderTiles({ runId: queue.length === 1 ? edited.id : null });
       if (queue.length > 1) void runAll();
     });
   }
 
-  // Stage repairs locally. Only the final step submits the whole dashboard,
-  // including a model change only when the author explicitly requested one.
-  function configureTiles(queue, submit, saveLabel) {
+  // Keep each sequence local until its last tile is accepted.
+  function configureTiles(queue, submit, options = {}) {
     const { model, dashboard } = report;
-    const tiles = new Map(dashboard.tiles.map(item => [item.id, item]));
+    const edits = [];
     function configure(index) {
       if (signal.aborted || dashboard !== report.dashboard || model !== report.model) return;
       openTileEditor({
         tile: queue[index], model, catalog: report.catalog, onLoadDomain: report.loadDomainOptions,
-        step: index + 1, total: queue.length, saveLabel,
+        step: index + 1, total: queue.length, ...options,
         onNext: edited => {
-          tiles.set(edited.id, edited);
+          edits.push(edited);
           configure(index + 1);
         },
         onSave: edited => {
           if (dashboard !== report.dashboard || model !== report.model) throw new Error('The dashboard or model changed. Reopen the tile to continue.');
-          tiles.set(edited.id, edited);
-          return submit([...tiles.values()], edited);
+          return submit([...edits, edited], edited);
         },
       });
     }
     configure(0);
   }
   async function moveTile(index, offset) {
+    if (report.saving || !report.editable || needsUpdate()) return;
     try {
       const tiles = [...report.dashboard.tiles], [tile] = tiles.splice(index, 1);
       tiles.splice(index + offset, 0, tile);
@@ -120,6 +117,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     } catch (error) { if (report.dashboard) message(error.message); }
   }
   async function duplicateTile(tile) {
+    if (report.saving || !report.editable || needsUpdate()) return;
     try {
       const copied = { ...structuredClone(tile), id: crypto.randomUUID(), title: `${tile.title.slice(0, 120)} copy` };
       if (await update({ tiles: [...report.dashboard.tiles, copied] }) !== report.dashboard) return;
@@ -127,13 +125,23 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     } catch (error) { if (report.dashboard) message(error.message); }
   }
   async function deleteTile(tile) {
-    await confirmAction({ title: 'Delete tile?', message: `Remove “${tile.title}” from this dashboard?`, details: 'The model and database data are kept.', confirmLabel: 'Delete tile', onConfirm: async () => {
-      if (await update({ tiles: report.dashboard.tiles.filter(t => t.id !== tile.id) }) === report.dashboard) renderTiles();
-    } });
+    if (report.saving || !report.editable || needsUpdate()) return;
+    const origin = report.dashboard;
+    await confirmAction({
+      title: 'Delete tile?', message: `Remove “${tile.title}” from this dashboard?`,
+      details: tile.measure ? 'The saved measure stays in the model.' : 'The model and database data are kept.',
+      confirmLabel: 'Delete tile', onConfirm: async () => {
+        if (report.dashboard !== origin) throw new Error('The dashboard changed. Review the tile before deleting it.');
+        const patch = { tiles: origin.tiles.filter(t => t.id !== tile.id) };
+        if (tile.measure) patch.removedMeasureTileIds = [tile.id];
+        if (await update(patch) === report.dashboard) renderTiles();
+      },
+    });
   }
 
   async function dashboardDialog(mode = 'create') {
     if (report.saving || !checkLeave()) return;
+    if (mode !== 'create' && needsUpdate()) return;
     let modelList;
     if (mode === 'create') {
       const saving = beginSave();
@@ -203,7 +211,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     const selected = new Set(origin.optionalFilters || []);
     const dialog = element('dialog', { className: 'ui-dialog dashboard-dialog', attrs: { 'aria-label': 'Choose dashboard filters' } });
     const body = element('div', { className: 'dialog-form dashboard-filter-options' });
-    body.append(element('p', { className: 'hint', text: 'Choose which optional model filters viewers may activate. Inactive filters do not affect dashboard queries.' }));
+    body.append(element('p', { className: 'hint', text: 'Choose which optional filters viewers can use. A saved measure can require a filter even when it is off for the dashboard.' }));
     if (!available.length) body.append(element('p', { className: 'empty-state', text: 'This model has no optional dashboard filters. Mark a model filter optional in Schemoo first.' }));
     for (const scope of available) {
       const checkbox = element('input', { attrs: { type: 'checkbox', 'aria-label': `Offer ${scope.label || scope.id}` } }); checkbox.checked = selected.has(scope.id);
@@ -226,7 +234,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
         await stopRuns();
         if (!dialog.open) return;
         if (report.dashboard !== origin || report.model !== source) { error.textContent = 'This dashboard changed. Close this dialog and reopen its filters.'; return; }
-        saved = await persistDashboard(origin, source, { optionalFilters, selections });
+        saved = await persistDashboard(origin, { optionalFilters, selections }, saving.signal);
         if (report.dashboard !== saved || !dialog.open) return;
         renderTiles({ resetFilters: true }); dialog.close(); message('Available dashboard filters saved.');
       } catch (failure) { error.textContent = failure.message; }
@@ -262,5 +270,5 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   $('add-tile').addEventListener('click', () => editTile(newTile()), { signal });
   $('manage-dashboard-filters').addEventListener('click', manageDashboardFilters, { signal });
   $('update-dashboard-model').addEventListener('click', updateDashboardModel, { signal });
-  return { update, tiles: { edit: editTile, move: moveTile, duplicate: duplicateTile, remove: deleteTile } };
+  return { update, get reviewing() { return reviewingDashboard(); }, tiles: { edit: editTile, move: moveTile, duplicate: duplicateTile, remove: deleteTile } };
 }

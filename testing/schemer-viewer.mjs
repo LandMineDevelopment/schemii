@@ -1,5 +1,6 @@
 // Offline regression for the report viewer. Run with node testing/schemer-viewer.mjs.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { expect } from '@playwright/test';
 import { offlineReport } from './schemer-fixture.mjs';
 
@@ -225,5 +226,90 @@ await offlineReport(response, async page => {
   await expect(viewer.locator('.empty-state')).toHaveText(/more than one/);
   await expect(viewer.locator('.kpi-value')).toHaveCount(0);
   if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/groups.png' });
+  await close();
+
+  // The streamed labels, rather than the internal column aliases or an
+  // author catalog, describe the measure to both readers and cached CSV.
+  tiles.length = 0;
+  const measure = { id: 'sales', modelRevision: 1 };
+  const label = 'Net sales';
+  for (const kind of ['kpi', 'bar', 'aggregate', 'line', 'donut']) {
+    const scalar = kind === 'kpi';
+    tiles.push({ id: kind, kind, title: scalar ? 'Sales' : 'Sales by status', dimensions: scalar ? [] : [status],
+      measure, measures: [], detailFields: [field('id')] });
+    plans[kind] = { outputLabels: scalar ? [label] : ['Status', label], drillAvailable: true, ...(scalar && { scalar }) };
+    data[kind] = scalar ? [['output_1'], [[20.5]]] : [['output_1', 'output_2'], [['paid', 12.5], [null, 8]]];
+  }
+  Object.assign(permissions, { edit: true, export: true, drill: true });
+  plans.kpi.measure = { ...measure, outputIndex: 0 };
+  data.kpi[1][0][0] = '00123';
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload();
+  await expect(card('kpi').locator('.kpi-value span')).toHaveText(label);
+  await expect(card('kpi').locator('.kpi-value strong')).toHaveText('00123');
+  await open('aggregate');
+  const download = page.waitForEvent('download');
+  await button('Cached CSV').click();
+  assert.equal(await readFile(await (await download).path(), 'utf8'), '"Status","Net sales"\r\n"paid","12.5"\r\n\\N,"8"');
+  await close();
+
+  permissions.edit = false;
+  delete plans.kpi.measure;
+  data.kpi[1][0][0] = '1e4';
+  for (const tile of tiles) { delete tile.measure; tile.detailFields = []; }
+  const sourceReads = [];
+  page.on('request', request => { if (request.url().includes('/api/v1/schemoo/') || request.url().endsWith('/plan')) sourceReads.push(request.url()); });
+  await page.reload();
+  await expect(card('kpi').locator('strong')).toHaveText('1e4');
+  await expect(card('bar').locator('.bar-measure-caption')).toHaveText(label);
+  await expect(card('line').locator('.chart-legend')).toHaveText(label);
+  await expect(card('donut').locator('.donut-entry')).toHaveCount(2);
+  await expect(card('aggregate').locator('thead')).toContainText(label);
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/viewer-desktop.png', fullPage: true });
+  await open('aggregate');
+  const cells = viewer.locator('tbody tr').last().locator('td');
+  await cells.first().press('ArrowRight');
+  await expect(cells.last()).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  assert.deepEqual(drills.at(-1), { dimensions: [{ ...status, value: null }], measureIndex: 0 });
+  await page.evaluate(() => {
+    HTMLFormElement.prototype.submit = function () { window.selectionExport = JSON.parse(new FormData(this).get('payload')); };
+  });
+  await button('Download selected records').click();
+  await page.waitForFunction(() => window.selectionExport);
+  assert.deepEqual(await page.evaluate(() => window.selectionExport), { expectedRevision: 1, selections: {}, selection: drills.at(-1) });
+  await close();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open('bar');
+  await expect(viewer.locator('.bar-group').first()).toHaveAttribute('tabindex', '0');
+  await viewer.locator('.bar-group').first().press('Enter');
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  assert.deepEqual(drills.at(-1), { dimensions: [{ ...status, value: 'paid' }], measureIndex: 0 });
+  await close();
+  await open('kpi');
+  await expect(viewer.locator('.kpi-value span')).toHaveText(label);
+  await expect(viewer.locator('[aria-label*="SQL"]')).toHaveCount(0);
+  await expect(button('Cached CSV')).toHaveCount(0);
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/viewer-phone.png' });
+  await viewer.locator('.kpi-value').press('Space');
+  await expect(viewer.locator('.drill-body table')).toBeVisible();
+  assert.deepEqual(drills.at(-1), { dimensions: [], measureIndex: 0 });
+  await close();
+  assert.deepEqual(sourceReads, []);
+  delete plans.kpi.scalar;
+  plans.bar.drillAvailable = false;
+  plans.aggregate.drillComponents = [{ componentIndex: 0, role: 'Numerator', grain: 'group', label: 'Units' }];
+  await page.reload();
+  await expect(card('kpi').locator('.empty-state')).toContainText('aggregation report');
+  await expect(card('kpi').locator('.kpi-value')).toHaveCount(0);
+  await open('aggregate');
+  await expect(viewer.locator('tbody')).toContainText('paid');
+  await expect(viewer.locator('.drill-mark')).toHaveCount(0);
+  await close();
+  await open('bar');
+  await expect(viewer.locator('.bar-group')).toHaveCount(2);
+  await expect(viewer.locator('.drill-mark')).toHaveCount(0);
+  console.log('Projected measure tiles, scalar proof, keyboard drill, CSV labels and selection export passed.');
   console.log('Measure names, row sizing, overlap, scroll cues, SQL, selection scope, pane retention and grants passed.');
 });

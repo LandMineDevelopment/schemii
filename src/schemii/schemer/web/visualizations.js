@@ -4,7 +4,7 @@ import { dimensionLabel, lineSeries, linePath, lineTicks, measureTicks } from '.
 import { barColor, barGroups, dimensionName } from './bar-series.js';
 import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
-import { isKpiMeasure, kpiGuidance, markSelection } from './dashboard-state.js';
+import { isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
@@ -65,12 +65,12 @@ function chartNavigation(viewport) {
   };
 }
 
-function kpiMessage(tile, result) {
+function kpiMessage(tile, result, count) {
   if (result.error) return result.error;
   if (result.limitReached || result.visualTruncated) return 'The preview was truncated. Refresh to get a complete KPI.';
   if (result.loading || result.hasMore) return 'Waiting for the complete KPI…';
   if (!result.complete) return 'The KPI is incomplete. Refresh to try again.';
-  if (!isKpiMeasure(tile) || result.plan?.scalar !== true) return kpiGuidance;
+  if (result.plan?.scalar !== true || !isKpiMeasure(tile, count)) return kpiGuidance;
   if (!result.rows.length) return '';
   if (result.rows.length > 1 || result.cachedRows > 1 || result.columns.length > 1 || result.rows[0]?.length > 1) {
     return 'This result contains more than one value. Use an aggregation report to see all groups.';
@@ -88,8 +88,13 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   const { compact = false, modelId } = settings;
   // Viewer projections hide the configured detail fields. The plan supplies
   // eligibility separately from the caller's current permission to drill.
-  const onDrill = fullResult.plan?.drillAvailable === true ? settings.onDrill : null;
-  const message = tile.kind === 'kpi' && kpiMessage(tile, fullResult);
+  // A single-output mark cannot choose a calculation component on the user's behalf.
+  const plan = fullResult.plan;
+  const onDrill = plan?.drillAvailable === true && plan.drillComponents === undefined && !plan.measure?.calculation
+    ? settings.onDrill : null;
+  const count = resultMeasureCount(tile, fullResult);
+  const message = tile.kind === 'kpi' ? kpiMessage(tile, fullResult, count)
+    : fullResult.rows.length && tile.kind !== 'detail' && !count ? 'The result does not match this tile. Refresh the dashboard.' : '';
   if (message || !fullResult.rows.length) {
     const text = message || (fullResult.loading ? 'Waiting for the first rows…' : fullResult.error ? fullResult.error
       : fullResult.limitReached ? 'No rows fit in this preview.' : 'No matching rows for these slicers and filters.');
@@ -99,7 +104,7 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   const options = [['values', 'Period values'], ...(tile.timeAnalysis && tile.timeAnalysis.comparison !== 'none' ? [['change', 'Absolute change'], ['percent', 'Percentage change']] : []), ...(tile.timeAnalysis?.runningTotal ? [['running', 'Running totals']] : [])];
   const metric = options.some(([value]) => value === host.dataset.timeMetric) ? host.dataset.timeMetric : 'values';
   if (host.dataset.timeMetric !== metric) host.dataset.timeMetric = metric;
-  const selectedSeries = timeSeries(tile, metric);
+  const selectedSeries = timeSeries(tile, metric, count);
   const series = tile.kind === 'donut' ? selectedSeries.slice(0, 1) : selectedSeries;
   const result = chartPreview({ ...tile, measures: series }, fullResult);
   const previous = rendered.get(host.firstElementChild);
@@ -109,7 +114,7 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   const reuse = sameRows && previous.tile === tile && previous.modelId === modelId
     && previous.compact === compact && previous.onDrill === onDrill && previous.metric === metric
     && previous.group === group && (grid || previous.shown === result.rows.length);
-  const view = reuse ? previous : { tile, modelId, onDrill, compact, metric, group, shown: result.rows.length };
+  const view = reuse ? previous : { tile, modelId, onDrill, compact, metric, group, count, shown: result.rows.length };
   view.result = fullResult;
   view.settings = settings;
   if (reuse) {
@@ -159,7 +164,7 @@ function drawPlot(host, tile, result, view, options, series) {
   if (tile.kind === 'detail' || tile.kind === 'aggregate') {
     const grid = createResultGrid(result, (tr, rowIndex) => {
       if (onDrill && tile.kind === 'aggregate') [...tr.querySelectorAll('td')].forEach((td, columnIndex) => {
-        if (columnIndex >= tile.dimensions.length && columnIndex < tile.dimensions.length + tile.measures.length) actionable(td, `View records for ${td.textContent}`, drill(result.rows[rowIndex], columnIndex - tile.dimensions.length));
+        if (columnIndex >= tile.dimensions.length && columnIndex < tile.dimensions.length + view.count) actionable(td, `View records for ${td.textContent}`, drill(result.rows[rowIndex], columnIndex - tile.dimensions.length));
       });
     });
     if (tile.timeAnalysis && onDrill) host.append(element('p', { className: 'hint', text: 'Select a period’s base measure to see its contributing records. Comparison and running-total columns combine periods and do not drill through.' }));
@@ -167,7 +172,10 @@ function drawPlot(host, tile, result, view, options, series) {
   }
   const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
-    const value = element('div', { className: 'kpi-value' }, [element('strong', { text: format(result.rows[0][0]) }), element('span', { text: result.columns[0].name })]);
+    // Text extrema and exact decimal strings must retain their original digits.
+    const raw = result.rows[0][0];
+    const text = typeof raw === 'number' ? format(raw) : label(raw);
+    const value = element('div', { className: 'kpi-value' }, [element('strong', { text }), element('span', { text: result.columns[0].name })]);
     chartMark(value, 'View contributing records', drill(result.rows[0], 0)); host.append(value); return;
   }
   if (tile.timeAnalysis && options.length > 1) {

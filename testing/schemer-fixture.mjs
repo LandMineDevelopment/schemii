@@ -32,3 +32,12 @@ export async function offlineReport(handle, run) {
     await browser.close();
   }
 }
+
+export function savedModelImpact(dashboard, model) {
+  const repin = path => ({ path, kind: 'repin', code: 'stale_revision', message: 'Review the new revision.' });
+  const { id, name, revision, modelRevision, tiles } = dashboard;
+  return { modelId: model.id, modelRevision: model.revision, targetRevision: model.revision,
+    dashboardCoverage: 'complete', previewCoverage: 'unavailable', previews: [],
+    dashboards: [{ id, name, revision, modelRevision, issues: [repin('/modelRevision')],
+      tiles: tiles.map(({ id, title, measure }) => ({ id, title, issues: measure ? [repin('/measure/modelRevision')] : [] })) }] };
+}
