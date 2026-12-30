@@ -3,11 +3,16 @@ import { test } from "node:test";
 import { chromium, expect } from "@playwright/test";
 
 const assets = "src/schemii/common/web/assets/", prefix = "/assets/common/";
+// Discovery can return usable model sources even with no runnable AI provider.
 const connections = [
-  { id: "archive", name: "Archive", snapshotId: "snapshot_a" },
-  { id: "notes", name: "Notes", writableId: "writable_b" },
-  { id: "books", name: "Mercury Books", database: "bookstore" },
-];
+  ["archive", "Archive", "sqlite", "read_only", "snapshot_a"],
+  ["notes", "Notes", "sqlite", "read_write", "writable_b"],
+  ["books", "Mercury Books", "postgresql", "server", "bookstore"],
+].map(([id, name, backend, mode, database]) => ({
+  profile: { id, name, backend, ownership: "schemii", revision: 1 },
+  mode, database, namespace: mode === "server" ? null : "main", available: true,
+  actions: ["inspect_readable", "model_read", "ai_read", ...(mode === "server" ? ["list_namespaces"] : [])],
+}));
 
 test("personal Codex setup and first-model source choices", async t => {
   const browser = await chromium.launch();
@@ -35,6 +40,9 @@ test("personal Codex setup and first-model source choices", async t => {
         if (calls.length === 3) credentials.push({ provider_id: "openai-codex", credential_id: "codex-prototype", connected: true });
         return route.fulfill({ json: { credentials } });
       }
+      if (pathname.endsWith("/ai/settings")) return route.fulfill({ json: {
+        actions: [{ id: "tables", label: "Tables" }], modes: { tables: "automatic" },
+      } });
       if (pathname.startsWith("/api/")) return route.fulfill({ json: { connections, providers: [], chats: [] } });
       return route.abort();
     });
@@ -72,10 +80,18 @@ test("personal Codex setup and first-model source choices", async t => {
     });
     await page.locator("#assistant").click();
     const source = page.getByRole("combobox", { name: /source connection/i });
-    for (const [id, label] of [["archive", "Archive"], ["notes", "Notes"], ["books", "Mercury Books · bookstore"]]) {
+    for (const [id, label] of [
+      ["archive", "Archive · sqlite · Snapshot · main"],
+      ["notes", "Notes · sqlite · Working copy · main"],
+      ["books", "Mercury Books · postgresql · bookstore"],
+    ]) {
       await source.selectOption(id);
       await expect(source.locator("option:checked")).toHaveText(label);
       await expect(source).toBeInViewport();
+      await expect(page.locator(".model-ai-status")).toHaveText("Setup needed");
+      await expect(page.locator(".model-ai-disclosure")).toContainText("No AI models available");
+      await expect(page.locator(".model-ai-disclosure")).not.toContainText(/automatic/i);
+      await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
     }
   });
 });
