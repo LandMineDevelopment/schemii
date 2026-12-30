@@ -10,6 +10,7 @@ from .pivot import (
     MAX_CELLS,
     MAX_COLUMNS,
     MAX_ROWS,
+    NESTED_PIVOT_COLUMNS,
     PIVOT_COLUMNS,
     PIVOT_MEASURE_GUIDANCE,
     PivotOptions,
@@ -41,32 +42,62 @@ def _count(relation: str, name: str) -> exp.Subquery:
     return exp.select(count).from_(exp.table_(relation)).subquery(name + "_count")
 
 
-def _occupied(options: PivotOptions) -> exp.Select:
-    # Use the axis groups' canonical keys, even where a collation considers
-    # different spellings equal. NULL joins only to the genuine NULL group.
-    query = exp.select(
-        exp.column("r", table="row_groups"),
-        exp.column("c", table="col_groups"),
-        exp.column("metric", table="cells").as_("v"),
-        exp.column("present", table="cells"),
-    ).from_(exp.table_("cells"))
-    for relation, key, enabled in (
-        ("row_groups", "r", options.row_totals),
-        ("col_groups", "c", options.column_totals),
-    ):
-        match = exp.NullSafeEQ(
+def _join_group(data: exp.Select, relation: str, keys: tuple[str, ...]) -> None:
+    if not keys:
+        data.join(exp.table_(relation), join_type="CROSS", copy=False)
+        return
+    matches = [
+        exp.NullSafeEQ(
             this=exp.column(key, table="cells"),
             expression=exp.column(key, table=relation),
         )
-        query.join(exp.table_(relation), on=match, join_type="INNER", copy=False)
+        for key in keys
+    ]
+    data.join(
+        exp.table_(relation), on=exp.and_(*matches), join_type="INNER", copy=False
+    )
+
+
+def _occupied(
+    query: exp.Select,
+    operation: str,
+    options: PivotOptions,
+    rows: tuple[str, ...],
+    columns: tuple[str, ...],
+) -> exp.Select:
+    # Each axis supplies canonical labels even if its collation equates
+    # different spellings. A parent must be consistent across all its children.
+    axes = {"r": "rt", "c": "ct"}
+    if len(rows) == 2:
+        axes.update(r="rst", r2="rt")
+    if len(columns) == 2:
+        axes.update(c="cst", c2="ct")
+    data = exp.select(
+        *(exp.column(key, table=relation) for key, relation in axes.items()),
+        exp.column("metric", table="cells").as_("v"),
+        exp.column("present", table="cells"),
+    ).from_(exp.table_("cells"))
+
+    # All enabled grains read the same complete facts. Axis relations also
+    # supply keys and leaf counts when their aggregate is switched off.
+    query.with_("cells", as_=_group(rows + columns, operation), copy=False)
+    for relation, keys, enabled in (
+        ("rt", rows, options.row_totals),
+        ("ct", columns, options.column_totals),
+        ("gt", (), options.grand_total),
+        ("rs", rows[:1] + columns, options.row_subtotals),
+        ("cs", rows + columns[:1], options.column_subtotals),
+        ("gs", ("r", "c"), options.row_subtotals and options.column_subtotals),
+        ("rst", rows[:1], options.row_subtotals and options.row_totals),
+        ("cst", columns[:1], options.column_subtotals and options.column_totals),
+    ):
+        if not enabled and relation not in axes.values():
+            continue
+        query.with_(relation, as_=_group(keys, operation, enabled), copy=False)
+        _join_group(data, relation, keys)
         if enabled:
-            query.select(
-                exp.column("metric", table=relation).as_(key + "t"), copy=False
-            )
-    if options.grand_total:
-        query.join(exp.table_("overall"), join_type="CROSS", copy=False)
-        query.select(exp.column("metric", table="overall").as_("gt"), copy=False)
-    return query
+            data.select(exp.column("metric", table=relation).as_(relation), copy=False)
+    return data
 
 
 def _null_flag(value: exp.Expression) -> exp.Expression:
@@ -75,62 +106,70 @@ def _null_flag(value: exp.Expression) -> exp.Expression:
     return exp.Coalesce(this=one, expressions=[exp.Literal.number(0)])
 
 
-def _matrix(facts: exp.Select, operation: str, options: PivotOptions) -> exp.Select:
-    values: list[exp.Expression] = [exp.column(key) for key in ("r", "c", "v")]
-    for key, enabled in (
-        ("rt", options.row_totals),
-        ("ct", options.column_totals),
-        ("gt", options.grand_total),
-    ):
-        values.append(exp.column(key) if enabled else exp.Null())
-    flags = [
-        exp.Literal.number(0) if isinstance(value, exp.Null) else _null_flag(value)
-        for value in values
-    ]
+def _matrix(
+    facts: exp.Select,
+    operation: str,
+    options: PivotOptions,
+    row_keys: tuple[str, ...],
+    column_keys: tuple[str, ...],
+) -> exp.Select:
+    query = exp.select().with_("facts", as_=facts, copy=False)
+    data = _occupied(query, operation, options, row_keys, column_keys)
+    available = set(data.named_selects)
+
+    def fields(*names: str) -> list[exp.Expression]:
+        return [exp.column(name) if name in available else exp.Null() for name in names]
+
+    def flags(values: list[exp.Expression]) -> list[exp.Expression]:
+        return [
+            exp.Literal.number(0) if isinstance(value, exp.Null) else _null_flag(value)
+            for value in values
+        ]
+
     rows, columns, occupied = (exp.column(key) for key in ("nr", "nc", "n"))
     present = exp.column("present")
+    values = fields("r", "c", "v", "rt", "ct", "gt")
     projection = [
         *values,
         rows,
         columns,
         exp.Coalesce(this=present, expressions=[exp.Literal.number(0)]),
-        *flags,
+        *flags(values),
         _null_flag(present),
         occupied,
     ]
-    query = exp.select(
+    labels: tuple[str, ...] = PIVOT_COLUMNS
+    if options.nested:
+        extra = fields("r2", "c2", "rs", "cs", "gs", "rst", "cst")
+        projection.extend([*extra, *flags(extra)])
+        labels = NESTED_PIVOT_COLUMNS
+    query.select(
         *(
             expression.as_(name, quoted=True)
-            for expression, name in zip(projection, PIVOT_COLUMNS, strict=True)
-        )
+            for expression, name in zip(projection, labels, strict=True)
+        ),
+        copy=False,
     )
-    query.with_("facts", as_=facts, copy=False)
-    query.with_("cells", as_=_group(("r", "c"), operation), copy=False)
-    query.with_(
-        "row_groups", as_=_group(("r",), operation, options.row_totals), copy=False
-    )
-    query.with_(
-        "col_groups", as_=_group(("c",), operation, options.column_totals), copy=False
-    )
-    if options.grand_total:
-        query.with_("overall", as_=_group((), operation), copy=False)
 
     # Anchor on a single row of complete counts. An oversized shape gets
     # exactly one refusal record and no data. Empty input gets no records.
-    query.from_(_count("row_groups", "nr"), copy=False)
-    query.join(_count("col_groups", "nc"), join_type="CROSS", copy=False)
+    query.from_(_count("rt", "nr"), copy=False)
+    query.join(_count("ct", "nc"), join_type="CROSS", copy=False)
     query.join(_count("cells", "n"), join_type="CROSS", copy=False)
     axes_fit = exp.and_(rows <= MAX_ROWS, columns <= MAX_COLUMNS)
     area = exp.Case(ifs=[exp.If(this=axes_fit, true=rows * columns)])
     query.join(
-        _occupied(options).subquery("data"),
+        data.subquery("data"),
         on=area <= MAX_CELLS,
         join_type="LEFT",
         copy=False,
     )
     query.where(occupied > 0, copy=False)
     query.order_by(
-        *(exp.Ordered(this=exp.column(key), nulls_first=False) for key in ("r", "c")),
+        *(
+            exp.Ordered(this=exp.column(key), nulls_first=False)
+            for key in row_keys + column_keys
+        ),
         copy=False,
     )
     return query
@@ -147,10 +186,10 @@ def plan_pivot(planner, tile, explore, *, bounded: bool) -> GeneratedQuery:
         or not explore.measure
         or tile.measure.id != explore.measure.id
         or explore.fields != tile.dimensions
-        or len(explore.fields) != 2
+        or len(explore.fields) != tile.pivot.row_levels + tile.pivot.column_levels
     ):
         raise ApiProblem(
-            422, "invalid_pivot", "Choose the saved measure and both pivot dimensions."
+            422, "invalid_pivot", "Choose the saved measure and all pivot dimensions."
         )
     plan = planner.plan(explore, bounded=False)
     named = plan.named_measure
@@ -164,7 +203,11 @@ def plan_pivot(planner, tile, explore, *, bounded: bool) -> GeneratedQuery:
     # The named-measure compiler has proved this grain and prevented fanout.
     # Keep its aliases, joins, EXISTS filters, placeholders and scope evidence.
     facts = plan.select
-    row, column, measure = facts.expressions
+    options = tile.pivot
+    row_keys = ("r", "r2")[: options.row_levels]
+    column_keys = ("c", "c2")[: options.column_levels]
+    *dimensions, measure = facts.expressions
+    axes = dict(zip(row_keys + column_keys, dimensions, strict=True))
     operand = measure.this.this
     if isinstance(operand, exp.Distinct):
         # DISTINCT belongs to each COUNT, never to the shared fact projection.
@@ -173,28 +216,35 @@ def plan_pivot(planner, tile, explore, *, bounded: bool) -> GeneratedQuery:
     facts.set(
         "expressions",
         [
-            row.this.as_("r"),
-            column.this.as_("c"),
+            *(output.this.as_(key) for key, output in axes.items()),
             operand.as_("v"),
         ],
     )
-    plan.select = _matrix(facts, named.fact["aggregate"], tile.pivot)
+    plan.select = _matrix(
+        facts, named.fact["aggregate"], options, row_keys, column_keys
+    )
     if bounded:
         plan.select.limit(exp.Literal.number(tile.limit), copy=False)
+    # The measure stays third on the wire even with four source dimensions.
+    plan.metadata["measure"]["outputIndex"] = 2
     plan.metadata.update(
         grain="One occupied cell per row and column pair",
-        outputLabels=list(PIVOT_COLUMNS),
+        outputLabels=plan.select.named_selects,
         rowLimit=tile.limit,
         pivot={
-            **tile.pivot.model_dump(by_alias=True),
+            **options.model_dump(by_alias=True),
             "maxRows": MAX_ROWS,
             "maxColumns": MAX_COLUMNS,
             "maxCells": MAX_CELLS,
-            "rowLabel": _label(row),
-            "columnLabel": _label(column),
+            "rowLabel": _label(axes["r"]),
+            "columnLabel": _label(axes["c"]),
             "measureLabel": _label(measure) or "Measure",
         },
     )
+    if "r2" in axes:
+        plan.metadata["pivot"]["rowChildLabel"] = _label(axes["r2"])
+    if "c2" in axes:
+        plan.metadata["pivot"]["columnChildLabel"] = _label(axes["c2"])
     return plan
 
 

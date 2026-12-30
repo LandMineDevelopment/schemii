@@ -121,7 +121,8 @@ class DashboardTile(_Tile):
     kind: Literal[_InlineKind, "pivot"]
     pivot: PivotOptions | None = Field(
         default=None,
-        description="Pivot totals. Select dimensions in row, column order. " + PIVOT_MEASURE_GUIDANCE,
+        description="Select one or two row dimensions, then one or two column dimensions. "
+                    "Subtotals default on for two-level axes. " + PIVOT_MEASURE_GUIDANCE,
     )
     measure: MeasureReference | None = Field(
         default=None,
@@ -149,10 +150,10 @@ class DashboardTile(_Tile):
             if self.kind == "pivot":
                 raise ValueError("Time analysis is unavailable for pivots.")
         if self.kind == "pivot":
-            if not self.measure or len(self.dimensions) != 2:
-                raise ValueError("Choose a saved measure and two distinct pivot dimensions, row first.")
             if self.pivot is None:
                 self.pivot = PivotOptions()
+            if not self.measure or len(self.dimensions) != self.pivot.row_levels + self.pivot.column_levels:
+                raise ValueError("Choose a saved measure and one distinct dimension per pivot level, rows first.")
         elif self.pivot is not None:
             raise ValueError("Only pivot tiles support pivot totals.")
         return self
