@@ -1,6 +1,6 @@
 import { readWorkspacePreferences, updateWorkspacePreferences } from "./workspace-navigation.js";
 import { bindCanvasFitControl } from "./loading-controls.js";
-import { HEADER_HEIGHT } from "./canvas-geometry.js";
+import { cardHeight, HEADER_HEIGHT } from "./canvas-geometry.js";
 
 export function bindCanvasControls(canvas, zoomIn, zoomOut, onChange = () => {}, signal) {
   const reveal = element => {
@@ -52,14 +52,16 @@ export function bindWorkspaceCamera({ elements, state, canvas, workspaceStorage,
     if (previous) {
       // A legacy camera has no dimensions. Keep it intact until a known resize.
       if (!previous.width || (previous.width === width && previous.height === height)) return;
-      // Only recover a header the resize displaced. A deliberate pan can leave
-      // it partly outside the canvas, and a tall card may never fit vertically.
+      // A cropped card can be a deliberate pan. For a card taller than the
+      // previous canvas, only the header could have been kept in view.
       const position = canvas.positionFor(canvas.selectedId);
       const { x, y, zoom } = canvas.view;
       const left = x + position.x * zoom;
       const top = y + position.y * zoom;
+      const fullHeight = cardHeight(canvas.selectedTable()) * zoom;
+      const visibleHeight = fullHeight > previous.height ? HEADER_HEIGHT * zoom : fullHeight;
       if (left < 0 || left + canvas.measuredCardWidth * zoom > previous.width
-          || top < 0 || top + HEADER_HEIGHT * zoom > previous.height) return;
+          || top < 0 || top + visibleHeight > previous.height) return;
     }
     canvas.locateTable(canvas.selectedId, { preserveView: true, focus: false });
   }

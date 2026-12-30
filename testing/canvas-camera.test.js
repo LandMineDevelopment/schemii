@@ -103,6 +103,34 @@ test("Locate orders, dismiss the inspector and reopen across desktop and phone s
   await expect(page.locator("#zoom-output")).toHaveText("100%");
 });
 
+test("Retry catalog restores the selected table when reopening on a phone", async t => {
+  const { page } = await workspacePage(t);
+  await page.getByRole("button", { name: "Locate orders" }).click();
+  await page.locator("#table-inspector-close").click();
+  await page.reload();
+  await page.setViewportSize(phone);
+  await page.route("**/design/snapshot", route => route.fulfill({
+    status: 503, json: { error: { message: "Temporary failure" } },
+  }), { times: 1 });
+  await page.evaluate(async () => { await import("/assets/app.js"); });
+  await page.getByRole("button", { name: "Retry catalog" }).click();
+  await expect(page.locator("#fit-button")).toBeEnabled();
+  inView(await capture(page, "retried"));
+});
+
+test("widening the viewport preserves an intentional bottom crop", async t => {
+  const { page } = await workspacePage(t);
+  await page.getByRole("button", { name: "Locate orders" }).click();
+  await page.locator("#table-inspector-close").click();
+  await page.setViewportSize(phone);
+  inView(await capture(page, "before-pan"));
+  for (let step = 0; step < 4; step++) await page.locator("#canvas").press("ArrowUp");
+  const cropped = await capture(page, "bottom-crop");
+  assert.ok(cropped.top > 0 && cropped.bottom < 0);
+  await page.setViewportSize({ ...phone, width: 410 });
+  assert.equal((await capture(page, "wider")).view, cropped.view);
+});
+
 test("same-size reopening preserves a deliberate pan and zoom, even with a cropped selection", async t => {
   const { page, reopen } = await workspacePage(t);
   await page.getByRole("button", { name: "Locate orders" }).click();

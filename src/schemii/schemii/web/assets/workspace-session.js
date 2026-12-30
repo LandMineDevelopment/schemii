@@ -118,6 +118,7 @@ export function createWorkspaceSession({
   async function loadActiveDesign({ discardPositions = false, refreshWorkspace = false } = {}) {
     if (!state.activeWorkspace || signal.aborted) return;
     const workspaceId = state.activeWorkspace.id;
+    const retryingActivation = !state.catalog && state.catalogError;
     const request = operations.beginRead();
     state.catalogError = null;
     loading(true);
@@ -154,6 +155,7 @@ export function createWorkspaceSession({
       const location = readWorkspaceNavigation(browser.location.href);
       if (!restoring() && location.workspaceId === workspaceId) {
         applyLocation(location);
+        if (retryingActivation) camera.restore(workspaceId);
         syncNavigation();
       }
     } catch (error) {
