@@ -133,18 +133,22 @@ def save(api, author, fixture, reader):
             comparison="previous_period", runningTotal=True,
         ),
     )
+    pivot = dict(
+        grouped, id="matrix", title="Units by region and date", kind="pivot", measure=units,
+        dimensions=[REGION, DAY], detailFields=DETAIL,
+    )
     request = dict(
         name="Rates",
         modelId=model["id"],
         modelRevision=revision,
-        tiles=[kpi, grouped, trend, comparison],
+        tiles=[kpi, grouped, trend, pivot, comparison],
     )
     saved = api(author, "POST", DASHBOARDS, request, 201)
     dashboard = api(author, "GET", DASHBOARDS + "/" + saved["id"])
     assert (
         dashboard["modelId"] == model["id"] and dashboard["modelRevision"] == revision
     )
-    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, units, relative]
+    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, units, units, relative]
     return model, dashboard
 
 
@@ -224,8 +228,8 @@ def preview(viewer, path, body):
         and execution["executionId"]
         and end == {"type": "end"}
     )
-    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "trend", "relative"]
-    assert len(events) == 8
+    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "trend", "matrix", "relative"]
+    assert len(events) == 2 * len(start["tiles"])
     for index, tile in enumerate(start["tiles"]):
         page, done = events[2 * index : 2 * index + 2]
         assert (
@@ -249,6 +253,10 @@ def preview(viewer, path, body):
                 "units": "units per visit", "displayFormat": "percent"
             }
             ratio(row[0], WEIGHTED)
+        elif tile["tileId"] == "matrix":
+            assert plan["pivot"]["grandTotal"] and plan["drillAvailable"]
+            assert row[:2] == ["East", "2024-02-29"]
+            assert list(map(int, row[2:])) == [1, 1, 1, 10, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 3]
         elif tile["tileId"] == "trend":
             assert plan["timeDimensionIndex"] == 0 and plan["drillAvailable"]
             assert row[0] == "2024-02-01" and float(row[1]) == float(row[-1]) == 6
@@ -270,6 +278,37 @@ def download(viewer, path, body, labels):
     header, *rows = csv.reader(response.iter_lines(), strict=True)
     assert header == labels
     return rows
+
+
+def pivot_contributors(viewer, path, body, csv_null):
+    # The preview contains only East. Grand totals and CSV cover every
+    # matching fact, including distinct West items with identical values.
+    labels = [
+        "row", "column", "value", "rowTotal", "columnTotal", "grandTotal",
+        "rowCount", "columnCount", "cellPresent", "rowIsNull", "columnIsNull",
+        "valueIsNull", "rowTotalIsNull", "columnTotalIsNull", "grandTotalIsNull",
+        "oversized", "occupiedCount",
+    ]
+    rows = download(viewer, path, body, labels)
+    assert [row[:2] for row in rows] == [
+        ["East", "2024-02-29"], ["West", "2024-03-01"], ["Zero", "2024-02-29"]
+    ]
+    for row, value, total in zip(rows, [1, 9, 0], [1, 9, 1], strict=True):
+        assert [Decimal(v.removeprefix("'")) for v in row[2:6]] == [value, value, total, 10]
+        assert list(map(int, row[6:])) == [3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 3]
+    east = [["East", "1", "2"], ["East", "0", csv_null]]
+    west = [["West", "4", "40"], ["West", "4", "40"], ["West", "1", "10"]]
+    february = east + [["Zero", "0", "0"]]
+    region, day = dict(REGION, value="East"), dict(DAY, value="2024-02-29")
+    for scope, dimensions, facts in [
+        ("cell", [region, day], east), ("row", [region], east),
+        ("column", [day], february), ("grand", [], february + west),
+    ]:
+        point = dict(pivotScope=scope, dimensions=dimensions, measureIndex=0)
+        drill = dict(body, selection=point)
+        detail = download(viewer, path, drill, ["Fact.region", "Fact.units", "Fact.visits"])
+        assert sorted(detail) == sorted(facts)
+    return drill
 
 
 def march_contributors(viewer, path, body):
@@ -373,6 +412,8 @@ def exercise(api, admin, author, viewer, fixture, reader, timings):
             empty=fixture.report_csv_null,
         )
     with stage(timings, "contributors"):
+        matrix = path + "/tiles/matrix"
+        grand = pivot_contributors(viewer, matrix, body, fixture.report_csv_null)
         trend = path + "/tiles/trend"
         march = march_contributors(viewer, trend, body)
         drill = contributors(
@@ -380,6 +421,7 @@ def exercise(api, admin, author, viewer, fixture, reader, timings):
         )
     with stage(timings, "refusals"):
         api(admin, "PATCH", "/admin/accounts/" + account["id"], access(can_drill=False))
+        api(viewer, "POST", matrix + "/export", grand, 403)
         api(viewer, "POST", trend + "/export", march, 403)
         denied = api(viewer, "POST", relative + "/export", drill, 403)
         assert denied["error"]["code"] == "report_action_forbidden"
