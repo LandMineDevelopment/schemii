@@ -1,6 +1,8 @@
 import { element } from "#common/dom.js";
 import { createIconButton, createIconElement } from "#common/ui.js";
 import { confirmAction } from "#common/confirmation.js";
+import { canAuthor, currentAccount } from "#common/accounts-session.js";
+import { dashboardLink } from "./dashboard-link.js";
 import { modelSelect, disposeSelects, modelPickerFor } from "./select.js";
 import { previewOutputs } from "./preview-state.js";
 import { openMeasureEditor } from "./measure-editor.js";
@@ -111,6 +113,36 @@ export function createMeasurePreview({ getContext, changed, onSelect }) {
     modelPickerFor(input)?.close();
   }
 
+  function dashboardAction() {
+    const action = element("button", { className: "ui-button", type: "button", text: "Use in dashboard",
+      attrs: { "aria-describedby": "dashboard-link-hint" } });
+    const icon = createIconElement("schemer");
+    icon.classList.add("ui-leading-icon");
+    action.prepend(icon);
+    const description = "Opens Schemer in a new tab. Explore filters stay here.";
+    const note = hint(description);
+    note.id = "dashboard-link-hint";
+    note.setAttribute("role", "status");
+    const section = element("div", { className: "dashboard-action", hidden: true }, [action, note]);
+    action.onclick = () => {
+      // Output edits update the field list without remounting this action.
+      try {
+        const url = dashboardLink(getContext());
+        note.textContent = description;
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+      catch (error) { note.textContent = error.message; }
+    };
+    currentAccount().then(account => {
+      if (canAuthor(account) && canAuthor(account, "schemoo")) section.hidden = false;
+    }).catch(() => {
+      section.hidden = false;
+      note.textContent = "Couldn’t check dashboard access. Select the measure again to retry.";
+      action.disabled = true;
+    });
+    return section;
+  }
+
   function render() {
     const { draft, model, definitionDirty } = getContext();
     const items = [...measureIndex(draft).values()];
@@ -154,6 +186,7 @@ export function createMeasurePreview({ getContext, changed, onSelect }) {
     } else row.append(element("span", { className: "hint", text: "Inline fields" }));
     disposeSelects(host);
     host.replaceChildren(row, addButtons(draft));
+    if (measure && !definitionDirty) host.append(dashboardAction());
     if (definitionDirty && edited && items.includes(edited)) {
       const notice = hint(`“${edited.label}” is in your draft. Save the model to keep it.`);
       notice.setAttribute("role", "status");
