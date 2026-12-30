@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sys
 from contextlib import closing
 from functools import partial
 from math import isclose
@@ -12,7 +13,7 @@ from fastapi.testclient import TestClient
 import adapter_fixtures as inputs
 from model_relationships import execution_rows, explore_rows
 from schemii.common.backends.placement import Locality
-from working_claims import application, claim_settings, stage
+from working_reviews import stage
 
 MODELS = "/schemoo/models"
 DASHBOARDS = "/schemer/dashboards"
@@ -24,7 +25,7 @@ DETAIL = [
 ]
 FILTERS = [dict(conditions=[dict(table="fact", column="item", operator="lt", value=5)])]
 WEIGHTED = 10 / 92
-STAGES = ("save", "explore", "preview", "export", "contributors", "refusals")
+STAGES = ("save", "direct", "explore", "preview", "export", "contributors", "refusals")
 
 
 def model_request(catalog):
@@ -151,7 +152,7 @@ def groups(rows, *, divisor=1, empty=None):
     ratio(west[1], (9 / 90) / divisor)
 
 
-def explore(api, author, model, pin, engine):
+def direct_query(api, author, model, pin):
     path = MODELS + "/" + model["id"]
     query = dict(expectedRevision=model["revision"])
     # The public API accepts the measure scope, without the additional report filter.
@@ -173,6 +174,11 @@ def explore(api, author, model, pin, engine):
     )
     assert direct == unfiltered
     ratio(direct[0][0], 210 / 94)
+
+
+def explore(api, author, model, pin, engine):
+    path = MODELS + "/" + model["id"]
+    query = dict(expectedRevision=model["revision"])
     selection = dict(measure=pin, reportFilters=FILTERS)
     plan, rows = explore_rows(api, author, path, dict(query, explore=selection))
     ((value,),) = rows
@@ -308,8 +314,11 @@ def exercise(api, admin, author, viewer, fixture, reader, timings):
         path = DASHBOARDS + "/" + dashboard["id"]
         body = dict(expectedRevision=dashboard["revision"])
         grouped, relative = path + "/tiles/grouped", path + "/tiles/relative"
+        pin = dashboard["tiles"][0]["measure"]
+    with stage(timings, "direct"):
+        direct_query(api, author, model, pin)
     with stage(timings, "explore"):
-        explore(api, author, model, dashboard["tiles"][0]["measure"], fixture.engine)
+        explore(api, author, model, pin, fixture.engine)
     with stage(timings, "preview"):
         components = preview(viewer, path, body)
     with stage(timings, "export"):
@@ -347,11 +356,7 @@ def exercise(api, admin, author, viewer, fixture, reader, timings):
 
 
 def check(api, origin, timings):
-    with (
-        claim_settings() as (env, root, _),
-        application(origin, env) as (admin, author, _),
-    ):
-        inputs.setup_admin(api, admin, root)
+    with inputs.authenticated_clients(api, origin) as (admin, author):
         registry = admin.app.state.services.backends
         registered = {
             item.backend
@@ -363,9 +368,10 @@ def check(api, origin, timings):
             base_url=origin, headers={"Origin": origin}, follow_redirects=False
         )
         with closing(TestClient(admin.app, **options)) as viewer:
-            viewer.portal = author.portal = admin.portal
+            viewer.portal = admin.portal
             for fixture, reader, _ in inputs.fixtures(api, admin, writers=False):
                 assert fixture.engine not in timings
+                print(f"metric provider: {fixture.engine}", file=sys.stderr, flush=True)
                 cases = timings[fixture.engine] = {}
                 exercise(api, admin, author, viewer, fixture, reader, cases)
                 assert tuple(cases) == STAGES

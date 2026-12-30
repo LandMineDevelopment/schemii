@@ -266,6 +266,19 @@ def setup_admin(api, admin, root):
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
 
 
+@contextmanager
+def authenticated_clients(api, origin):
+    """One authenticated in-memory metadata store and separate cookie jars."""
+    from fastapi.testclient import TestClient
+    from schemii.main import app
+
+    options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
+    with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
+        user.portal = admin.portal
+        setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
+        yield admin, user
+
+
 class ManagedProgress:
     """Pass only the progress cursor and monotonic origin to the restarted worker."""
 

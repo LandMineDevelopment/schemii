@@ -467,19 +467,13 @@ if __name__ == "__main__":
         if check is not None:
             check(api, ORIGIN, report["timings_ms"])
         else:
-            from schemii.main import app
-
-            options = dict(base_url=ORIGIN, headers={"Origin": ORIGIN}, follow_redirects=False)
             durable = []
-            with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
-                # A single ASGI event loop serves all clients. Each keeps its own cookies.
-                user.portal = admin.portal
-                inputs.setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
+            with inputs.authenticated_clients(api, ORIGIN) as (admin, user):
                 for fixture, reader, writer in inputs.fixtures(api, admin, writers=True):
                     engine = fixture.engine
                     assert engine not in report["timings_ms"]
                     timings = report["timings_ms"][engine] = {}
-                    exercise(app.state, admin, user, timings, fixture, reader, writer, durable.append)
+                    exercise(admin.app.state, admin, user, timings, fixture, reader, writer, durable.append)
             for check in durable:
                 check()
             assert all(None not in cases.values() for cases in report["timings_ms"].values())

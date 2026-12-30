@@ -33,6 +33,8 @@ relevant check and record its result and elapsed time.
   Use `./start.sh --prepare-adapters` to warm missing or stale images.
 - For saved calculations and contributing records, run
   `./start.sh --test-adapters --metrics` separately with the prepared images.
+  Use the paired suite’s authenticated in-memory metadata with real
+  target data. Restart and upgrade proofs stay in the dedicated suites.
   Discovery and direct execution must match Explore at 210/94 under the
   required measure scope. Adding the report filter must give 10/92 in
   Explore and the shared KPI, 1/2 in the one-row regional preview, and
@@ -41,7 +43,7 @@ relevant check and record its result and elapsed time.
   component exports check both inputs at both grains, including equal
   facts beyond the preview. Removing drill access and advancing the model
   revision must block the corresponding downloads. Require exit zero,
-  a passed `metric-roundtrip` report with `save`, `explore`, `preview`,
+  a passed `metric-roundtrip` report with `save`, `direct`, `explore`, `preview`,
   `export`, `contributors` and `refusals` timings for every provider,
   then a separate passed cleanup record. The paired case count is unchanged.
 - For PostgreSQL schema changes, use the same prepared images and run
