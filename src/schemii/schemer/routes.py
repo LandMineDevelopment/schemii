@@ -16,6 +16,7 @@ from schemii.schemoo.models import Contract, ScopeSelection
 from .access import owned_report_services, prepare_dashboard
 from .admission import run_native
 from .dashboard_routes import dashboard_errors
+from .dashboard_validation import maximum_tiles
 from .models import ReportQuery
 from .service import query_report, report_plan
 from .streaming import viewer_plan
@@ -133,7 +134,7 @@ async def stream_dashboard(dashboard_id: str, body: DashboardExecutionRequest, r
     with dashboard_errors():
         dashboard, services, permissions, planning = await run_native(
             _dashboard, request, principal.user_id, dashboard_id, body)
-        maximum = min(20, services.admin_config.console.maximum_statements_per_run)
+        maximum = maximum_tiles(services)
         if len(dashboard.tiles) > maximum:
             raise ApiProblem(422, "dashboard_tile_execution_limit",
                              f"A dashboard can run at most {maximum} tiles together.")
@@ -261,6 +262,8 @@ def dashboard_context(dashboard_id: str, request: Request,
         # author catalog can include unrelated readable tables and columns.
         context = {"model": source, "catalog": catalog.document if permissions["edit"] else {},
                    "permissions": permissions}
+        if permissions["edit"]:
+            context["maximumTiles"] = maximum_tiles(services)
         if include_dashboard:
             context["dashboard"] = dashboard
         return _deliver(services.report_access, context)

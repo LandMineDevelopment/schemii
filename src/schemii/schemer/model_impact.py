@@ -16,6 +16,7 @@ from schemii.schemoo.store import ModelConflictError, check_documents
 from .dashboard_store import DashboardNotFoundError
 from .dashboard_validation import (
     dashboard_scope,
+    maximum_tiles,
     tile_scope,
     validate_inline_measure,
     validate_output,
@@ -201,7 +202,7 @@ def _reports(services, owner, model, analysis, dashboard_id):
     reports = []
     remaining = MAX_TILES
     partial = len(owned) > MAX_DASHBOARDS or analysis.blocked
-    maximum = min(20, services.admin_config.console.maximum_statements_per_run)
+    maximum = maximum_tiles(services)
     for dashboard in owned[:MAX_DASHBOARDS]:
         if len(dashboard.tiles) > remaining:
             partial = True

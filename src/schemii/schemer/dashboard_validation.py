@@ -15,6 +15,11 @@ from .tile_measures import measure_fields
 from .time_analysis import source_type
 
 
+def maximum_tiles(services) -> int:
+    """One dashboard batch must fit within one retained execution."""
+    return min(20, services.admin_config.console.maximum_statements_per_run)
+
+
 def dashboard_scope(scope, optional_filters):
     if scope.requirement == "optional":
         return scope.id in optional_filters
