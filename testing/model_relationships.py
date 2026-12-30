@@ -200,14 +200,9 @@ def check_model(api, user, fixture, reader, sources, step=nullcontext):
         assert ("changed_relationship", source_id) in {(i["kind"], i.get("relationshipId")) for i in error["details"]["issues"]}
 
     with step("model-rows"):
-        check_rows(api, user, path, query, DETAIL, reader if Op.AI_READ in fixture.reads else None)
+        _, rows = explore_rows(api, user, path, query, reader if Op.AI_READ in fixture.reads else None)
+        assert rows == DETAIL
     return model, catalog
-
-
-def check_rows(api, user, path, query, expected, assistant_source=None):
-    plan, rows = explore_rows(api, user, path, query, assistant_source)
-    assert rows == expected
-    return plan
 
 
 def explore_rows(api, user, path, query, assistant_source=None):
@@ -259,7 +254,8 @@ def check_saved_measure(api, user, catalog):
     reopened, = api(user, "GET", previews)["previews"]
     assert reopened == updated and reopened["revision"] == saved["revision"] + 1
     assert reopened["explore"]["measure"] == pin
-    assert check_rows(api, user, path, dict(named, explore=reopened["explore"]), [[14]])["measure"]["id"] == "pages"
+    plan, rows = explore_rows(api, user, path, dict(named, explore=reopened["explore"]))
+    assert rows == [[14]] and plan["measure"]["id"] == "pages"
     return path, query
 
 
@@ -267,8 +263,9 @@ def check_number_scope(api, user, catalog):
     path, query = check_saved_measure(api, user, catalog)
     large = 9007199254740993
     for root in ("link", "src"):
-        check_rows(api, user, path, query("7", root), [[7, 7], [7, 7]])
-    plan = check_rows(api, user, path, query(str(large)), [])
+        assert explore_rows(api, user, path, query("7", root))[1] == [[7, 7], [7, 7]]
+    plan, rows = explore_rows(api, user, path, query(str(large)))
+    assert rows == []
     assert plan["activeScopes"] == ["books"] and str(large) in plan["sql"]
     assert plan["parameterValues"]["books"]["book"] == large
     for value, expected in ((large, large), (f"{large}.0", large), ("9.007199254740993e15", large), ("0.1", 0.1)):
