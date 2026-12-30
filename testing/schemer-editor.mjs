@@ -224,7 +224,8 @@ await offlineReport(response, async page => {
   dashboard.selections = structuredClone(prompt);
   dashboard.tiles.length = 1;
   const filters = [{ mode: 'rows', conditions: [{ ...field('status'), operator: 'eq', value: 'paid' }] }];
-  Object.assign(dashboard.tiles[0], { timeAnalysis: { ...date, granularity: 'month', comparison: 'none', timezone: 'UTC' },
+  const timeAnalysis = { ...date, granularity: 'month', comparison: 'previous_period', timezone: 'UTC', weekStart: 'monday', runningTotal: true };
+  Object.assign(dashboard.tiles[0], { timeAnalysis: structuredClone(timeAnalysis),
     reportFilters: structuredClone(filters), detailFields: [field('spend')] });
   dashboard.tiles[0].dimensions.push({ ...date, aggregate: 'none' }, { ...field('id'), aggregate: 'none' });
   await page.reload();
@@ -240,7 +241,8 @@ await offlineReport(response, async page => {
   await button('Use measure').click();
   await expect(page.locator('.tile-editor [role=alert]')).toContainText('incompatible dimensions');
   await expect(page.locator('.tile-measure')).toContainText('Minimum order');
-  await expect(page.locator('[data-field-list=measures], .time-analysis-settings')).toHaveCount(0);
+  await expect(page.locator('[data-field-list=measures]')).toHaveCount(0);
+  await expect(page.locator('.time-analysis-settings')).toBeVisible();
   await button('Remove Dimensions 3').press('Enter');
   await expect(page.locator('.tile-editor [role=alert]')).toBeEmpty();
   await expect(page.locator('.tile-editor-body')).toContainText('3 of 64 distinct');
@@ -255,7 +257,7 @@ await offlineReport(response, async page => {
   assert.deepEqual(pinned.measures, []);
   assert.deepEqual(pinned.dimensions.map(item => item.column), ['status', 'ordered_at']);
   assert.deepEqual(pinned.reportFilters, filters);
-  assert.equal(pinned.timeAnalysis, undefined);
+  assert.deepEqual(pinned.timeAnalysis, timeAnalysis);
   assert.deepEqual(dashboard.selections, prompt);
 
   await button('Add tile').click();
@@ -315,6 +317,7 @@ await offlineReport(response, async page => {
   await finishSave();
   assert.equal(updates.length, before + 1);
   assert.equal(dashboard.modelRevision, 3);
+  assert.deepEqual(dashboard.tiles[0].timeAnalysis, timeAnalysis);
   assert.deepEqual(dashboard.selections, prompt);
   assert.deepEqual(dashboard.tiles[1].comparison, { kind: 'target', favorable: 'higher', value: '1250.50' });
   for (const tile of dashboard.tiles) assert.deepEqual(tile.measure, { id: 'sales', modelRevision: 3 });
@@ -330,6 +333,7 @@ await offlineReport(response, async page => {
   await finishSave();
   const conversion = updates.at(-1);
   assert.equal(conversion.tiles[0].measure, null);
+  assert.deepEqual(conversion.tiles[0].timeAnalysis, timeAnalysis);
   assert.equal(conversion.tiles[0].id, pinned.id);
   assert.equal(conversion.removedMeasureTileIds, undefined);
   const removing = dashboard.tiles[1].id;
@@ -362,7 +366,9 @@ await offlineReport(response, async page => {
     'Inline fields', 'Recognized sales', 'Orders', 'Order value share · Percent of total', 'Sales per order · Ratio',
   ]);
   await choose('Saved measure', 'Sales per order');
+  await expect(page.locator('.ui-confirmation')).toContainText('calendar grouping');
   await button('Use measure').click();
+  await expect(page.locator('.time-analysis-settings')).toHaveCount(0);
   await expect(picker).toBeFocused();
   await expect(page.locator('.tile-measure')).toContainText('Recognized sales ÷ Orders');
   await expect(page.locator('.field-output .error')).toHaveText('· Incompatible');

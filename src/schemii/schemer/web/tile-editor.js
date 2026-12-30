@@ -37,13 +37,15 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   async function changeType(value) {
     const removeMeasure = value === 'detail' && current.measure;
     const removeComparison = value !== 'kpi' && current.comparison;
-    if (removeMeasure || removeComparison) {
+    const removeTrend = value === 'kpi' && current.timeAnalysis;
+    if (removeMeasure || removeComparison || removeTrend) {
       // A modal's close event runs after focus returns. Finish restoring the
       // picker before a quick save can lock the previous set of controls.
       save.disabled = true;
       const accepted = await confirmAction({
-        title: removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
-        message: removeMeasure ? 'This removes the saved measure and grouping from this tile.' : 'Only KPIs can show a comparison.',
+        title: removeTrend ? 'Switch to a KPI?' : removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
+        message: removeTrend ? 'This removes the dimensions, calendar grouping and period calculations from this tile.'
+          : removeMeasure ? 'This removes the saved measure and grouping from this tile.' : 'Only KPIs can show a comparison.',
         details: [removeMeasure && 'The saved measure stays in the model. Drill columns become detail columns.',
           removeComparison && 'Switching views removes the ' + current.comparison.kind + ' and its favorable direction.'].filter(Boolean).join(' '),
         confirmLabel: removeMeasure ? 'Switch to detail' : 'Switch view', busyLabel: 'Switching…', destructive: false, onConfirm() {},
@@ -87,15 +89,17 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   // The model and catalog are fixed for this editor, even when changing a
   // tile field or tab re-renders the controls.
   const choicesByMode = new Map();
-  function fieldList(title, key, measure = false, allowed, limit = 64) {
+  function fieldList(title, key, measure = false, selected) {
     const host = element('section', { className: 'field-section', dataset: { fieldList: key } });
     host.append(element('h3', { text: title }));
+    const allowed = selected && new Set(selected.dimensions?.map(fieldKey));
     const mode = !measure ? 'raw' : current.kind === 'kpi' ? 'kpi' : 'measure';
     if (!choicesByMode.has(mode)) choicesByMode.set(mode, fieldChoices(model, catalog, mode));
     const stale = key === 'dimensions' && current.measure && !allowed;
     const choices = stale ? [] : allowed ? choicesByMode.get(mode).filter(field => allowed.has(fieldKey(field))) : choicesByMode.get(mode);
     const select = modelSelect(`Add ${title.toLowerCase()}`, choices.map((field, index) => [String(index), field.label]), '', value => {
       const field = choices[Number(value)]; if (!field) return;
+      const limit = selected ? dimensionLimit(selected, current.timeAnalysis) : 64;
       if (current[key].length >= limit) {
         invalid = true;
         error.textContent = allowed ? `This measure allows up to ${limit} dimensions.` : 'Choose no more than 64 output columns.';
@@ -118,13 +122,19 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
       input.placeholder = stale ? 'Choose a measure first' : 'No compatible dimensions';
     }
     host.append(select);
-    if (!current.measure && key === 'dimensions' && timeDimensions(current, model, catalog).length > 1) host.append(element('p', { className: 'hint', text: 'Group one date dimension by a calendar period. Choosing another date returns the previous date to exact values.' }));
+    const dates = key === 'dimensions' ? timeDimensions(current, model, catalog, selected) : [];
+    if (dates.length > 1) host.append(element('p', { className: 'hint', text: 'Group one date dimension by a calendar period. Choosing another date returns the previous date to exact values.' }));
+    if (selected && current.timeAnalysis && !dates.some(field => fieldKey(field) === fieldKey(current.timeAnalysis))) {
+      const clear = element('button', { type: 'button', className: 'ui-button', text: 'Remove date grouping' });
+      clear.onclick = () => { current.timeAnalysis = null; render(key, -1); };
+      host.append(clear);
+    }
     current[key].forEach((field, index) => {
       const row = element('div', { className: 'field-output', attrs: { tabindex: -1 } });
       row.append(element('span', { text: fieldLabel(modelDraft, catalog, field) }));
       if (exposed && !exposed.has(fieldKey(field))) row.firstChild.append(element('strong', { className: 'error', text: ' · Unavailable' }));
       else if (allowed && !allowed.has(fieldKey(field))) row.firstChild.append(element('strong', { className: 'error', text: ' · Incompatible' }));
-      const dateDimension = !current.measure && key === 'dimensions' && timeDimensions({ dimensions: [field] }, model, catalog).length > 0;
+      const dateDimension = dates.includes(field);
       const grouped = current.timeAnalysis?.table === field.table && current.timeAnalysis?.column === field.column;
       if (dateDimension) {
         const grouping = modelSelect(`Dimension ${index + 1} group by`, [['none', 'Exact date / time'], ['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']], grouped ? current.timeAnalysis.granularity : 'none', value => {
@@ -154,18 +164,18 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
       }));
       row.append(actions);
       host.append(row);
-      if (dateDimension && grouped) host.append(renderTimeAnalysis(current));
+      if (dateDimension && grouped) host.append(renderTimeAnalysis(current, selected, () => {
+        if (invalid || (selected && current.dimensions.length > dimensionLimit(selected, current.timeAnalysis))) validate();
+      }));
     });
     return host;
   }
   function render(focusList, focusIndex) {
     const selected = savedMeasure(current, model);
-    const allowed = selected && new Set(selected.dimensions?.map(fieldKey));
     const stale = current.measure && !selected;
     const count = drillSourceCount(current, selected);
-    const limit = selected ? dimensionLimit(selected) : 64;
-    if (exposed || invalid || count > 64 || stale || current.dimensions.length > limit
-      || (allowed && (!allowed.size || current.dimensions.some(field => !allowed.has(fieldKey(field)))))
+    if (exposed || invalid || count > 64 || stale
+      || (selected && (current.timeAnalysis || !selected.dimensions?.length || current.dimensions.length))
       || (current.kind === 'kpi' && current.measures.length && !isKpiMeasure(current))) validate();
     disposeSelects(body); body.replaceChildren();
     tabbar.replaceChildren();
@@ -185,7 +195,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
           focusPicker(body.querySelector('.tile-measure') || body.querySelector('[data-field-list=measures]'));
         }, canOpenModel);
         if (picker) body.append(picker);
-        if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, allowed, limit));
+        if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, selected));
         if (!current.measure) body.append(fieldList('Measures', 'measures', true));
         if (current.kind === 'kpi') body.append(comparisonEditor(current, refreshValidation));
         if (!stale) body.append(element('p', { className: 'hint', text: current.detailFields.length
@@ -229,7 +239,6 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     if (pending) return;
     if (validate()) return;
     const edited = { ...current, title: current.title.trim() };
-    if (edited.measure) delete edited.timeAnalysis;
     if (step < total) {
       dialog.addEventListener('close', () => onNext(edited), { once: true });
       dialog.close();

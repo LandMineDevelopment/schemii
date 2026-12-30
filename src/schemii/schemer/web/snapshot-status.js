@@ -1,5 +1,6 @@
 import { resultCount } from './scroll-results.js';
 import { comparisonNote } from './time-analysis.js';
+import { resultMeasureCount } from './dashboard-state.js';
 import { staleReport } from './result-cache.js';
 
 // The server reports when it started a snapshot, not when the underlying
@@ -58,7 +59,7 @@ export function tileSnapshot(tile, cache, data, chartTruncated = false) {
       : ['Waiting', 'Running', 'Refreshing'].includes(state) ? 'loading' : 'attention',
     status: lines.join(' · '),
     stamp: hasResult ? label + ' · ' + (time || 'Snapshot time unavailable') : '',
-    comparison: hasResult ? comparisonNote(tile, data.rows) : '',
+    comparison: hasResult && tile.timeAnalysis ? comparisonNote(tile, data.rows, resultMeasureCount(tile, data)) : '',
   };
 }
 

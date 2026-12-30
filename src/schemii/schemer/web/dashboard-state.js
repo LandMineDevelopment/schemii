@@ -1,4 +1,4 @@
-import { timeAnalysisErrors } from './time-analysis.js';
+import { computedKinds, matchesSavedTrend, timeAnalysisErrors, timeBindingIssue } from './time-analysis.js';
 import { availableFields } from './report-state.js';
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { aggregateChoices, isNumericColumn, resolveField } from '#model/model-columns.js';
@@ -30,7 +30,7 @@ export function drillSourceCount(tile, measure) {
   return new Set(sources.map(fieldKey)).size;
 }
 // Reserve the widest intermediate projection, including group and total values.
-export const dimensionLimit = measure => 64 - (measure?.width ?? 1);
+export const dimensionLimit = (measure, time) => 64 - (measure?.width ?? 1) - computedKinds(time).length;
 function incompatibleDimensions(tile, measure) {
   const allowed = new Set(measure.dimensions?.map(fieldKey));
   return tile.dimensions.some(field => !allowed.has(fieldKey(field)) || (field.aggregate && field.aggregate !== 'none'));
@@ -76,8 +76,10 @@ export function resultMeasureCount(tile, { plan, columns }) {
   if (tile.kind === 'detail' || plan?.drill) return 0;
   if (tile.measures?.length) return tile.measure || plan?.measure || plan?.drillComponents !== undefined ? 0 : tile.measures.length;
   const labels = plan?.outputLabels, index = tile.dimensions.length;
-  if (tile.timeAnalysis || !Array.isArray(labels) || labels.length !== index + 1
-    || columns.length !== labels.length || !labels.every(label => typeof label === 'string' && label.trim())) return 0;
+  const kinds = computedKinds(tile.timeAnalysis);
+  if (!Array.isArray(labels) || labels.length !== index + 1 + kinds.length || labels.length > 64
+    || columns.length !== labels.length || !labels.every(label => typeof label === 'string' && label.trim())
+    || !matchesSavedTrend(tile, plan, kinds)) return 0;
   if (plan.measure && (plan.measure.id !== tile.measure?.id || plan.measure.modelRevision !== tile.measure?.modelRevision
     || plan.measure.outputIndex !== index)) return 0;
   return validDrillComponents(plan) ? 1 : 0;
@@ -88,8 +90,9 @@ export function isKpiMeasure(tile, count = measureCount(tile)) {
 }
 export function needsTileRepair(tile, model) {
   const measure = savedMeasure(tile, model);
-  return (tile.measure && (!measure || incompatibleDimensions(tile, measure) || tile.dimensions.length > dimensionLimit(measure)))
-    || (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
+  if (tile.measure && (!measure || incompatibleDimensions(tile, measure) || timeBindingIssue(tile, measure)
+    || tile.dimensions.length > dimensionLimit(measure, tile.timeAnalysis))) return true;
+  return (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
 }
 export function newTile() {
   return { id: crypto.randomUUID(), title: '', kind: 'bar', dimensions: [], measures: [], detailFields: [], reportFilters: [], limit: 100 };
@@ -110,8 +113,8 @@ export function tileErrors(tile, model, catalog) {
         errors.push('Choose a numeric measure for this chart or switch to an aggregation report.');
       }
     }
-    if (tile.kind === 'detail' || tile.measures?.length || tile.timeAnalysis) {
-      errors.push('Saved measures cannot be combined with detail reports, inline measures or time analysis.');
+    if (tile.kind === 'detail' || tile.measures?.length) {
+      errors.push('Saved measures cannot be combined with detail reports or inline measures.');
     }
   }
   if (tile.kind === 'detail' && !tile.detailFields?.length) errors.push('Choose at least one detail column.');
@@ -130,10 +133,14 @@ export function tileErrors(tile, model, catalog) {
     ? 'This measure has no compatible dimensions. Choose a KPI or an aggregation report.'
     : 'Choose at least one dimension for this chart.');
   if (tile.kind === 'donut' && count > 1) errors.push('Choose one measure for this view.');
+  const limit = dimensionLimit(measure, tile.timeAnalysis);
   if (tile.dimensions.length + count > 64 || tile.detailFields?.length > 64) errors.push('Choose no more than 64 output columns.');
-  else if (measure && tile.dimensions.length > dimensionLimit(measure)) errors.push(`This calculation allows up to ${dimensionLimit(measure)} dimensions.`);
+  else if (measure && tile.dimensions.length > limit) errors.push(tile.timeAnalysis
+    ? `Use up to ${limit} dimensions with these date options to stay within 64 output columns.`
+    : `This calculation allows up to ${limit} dimensions.`);
   else if (drillSourceCount(tile, measure) > 64) errors.push('Tile and drill columns together can use at most 64 distinct source fields.');
-  return tile.measure ? errors : [...errors, ...timeAnalysisErrors(tile, model, catalog)];
+  if (!tile.measure || measure) errors.push(...timeAnalysisErrors(tile, model, catalog, measure));
+  return errors;
 }
 export function dashboardUpdate(dashboard, patch = {}) {
   return { name: dashboard.name, modelId: dashboard.modelId, modelRevision: dashboard.modelRevision,
