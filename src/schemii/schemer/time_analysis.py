@@ -229,15 +229,13 @@ def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) 
             prior = column(index, "previous")
             # Promote both inputs before subtraction to avoid integer overflow.
             difference = exp.Sub(this=numeric(column(index)), expression=numeric(prior))
-            change = exp.Div(
-                this=exp.Mul(
+            # Only the final quotient of aggregates may be recurring.
+            change = plan.dialect.measure_ratio(
+                exp.Mul(
                     this=exp.Literal.number("100.0"),
                     expression=exp.Paren(this=difference.copy()),
                 ),
-                expression=exp.Nullif(
-                    this=numeric(prior), expression=exp.Literal.number(0)
-                ),
-                typed=True,
+                prior,
             )
             title = (
                 "Previous period"

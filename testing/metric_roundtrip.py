@@ -251,7 +251,7 @@ def preview(viewer, path, body):
             ratio(row[0], WEIGHTED)
         elif tile["tileId"] == "trend":
             assert plan["timeDimensionIndex"] == 0 and plan["drillAvailable"]
-            assert row[0] == "2024-02-01" and float(row[1]) == float(row[-1]) == 1
+            assert row[0] == "2024-02-01" and float(row[1]) == float(row[-1]) == 6
             assert row[2:5] == [None, None, None]
         else:
             assert "kpiPresentation" not in plan
@@ -280,11 +280,13 @@ def march_contributors(viewer, path, body):
     feb, mar = download(viewer, path, body, labels)
     assert feb[0] == "2024-02-01" and mar[0] == "2024-03-01"
     # Managed CSV protects numeric-looking text, including exact decimals.
-    assert [Decimal(value.removeprefix("'")) for value in mar[1:]] == [9, 1, 8, 800, 10]
+    current, previous, change, percent, total = [value.removeprefix("'") for value in mar[1:]]
+    assert list(map(Decimal, [current, previous, change, total])) == [4, 6, -2, 10]
+    ratio(percent, -100 / 3)
     point = dict(dimensions=[dict(DAY, value=mar[0])], measureIndex=0)
     drill = dict(body, selection=point)
     rows = download(viewer, path, drill, ["Fact.region", "Fact.units", "Fact.visits"])
-    assert sorted(rows) == [["West", "1", "10"], ["West", "4", "40"], ["West", "4", "40"]]
+    assert rows == [["West", "4", "40"]]
     return drill
 
 
