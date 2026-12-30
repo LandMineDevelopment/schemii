@@ -69,19 +69,19 @@ function newCondition(draft, catalog) {
   const first = fields(draft, catalog)[0];
   return { table: first?.table || "", column: first?.column || "", operator: "eq", value: "" };
 }
-function domainControls(domain, { draft, catalog, prefix, refresh, inputId }) {
+function domainControls(domain, { draft, catalog, inputLabel, refresh, inputId }) {
   const host = element("div", { className: "mf-wide" });
   const sources = draft.nodes.filter(n => !n.derivation).map(n => ({ id: n.id, table: n.table, label: n.label || n.table }));
   const choices = sources.flatMap(n => (catalog.tables.find(t => t.name === n.table)?.columns || []).map(c => [JSON.stringify([n.id,n.table,c.name]), `${n.label} · ${c.name}`]));
   for (const t of catalog.tables.filter(t => !sources.some(n => n.id === t.name && n.table === t.name))) for (const c of t.columns) choices.push([JSON.stringify([null,t.name,c.name]), `${t.name} · ${c.name} (source table)`]);
   const selectedNode = domain.nodeId ?? sources.find(n => n.id === domain.table && n.table === domain.table)?.id ?? null;
-  host.append(labeled("Domain value column", validationKey(select(`${prefix} domain value column`, choices, JSON.stringify([selectedNode,domain.table,domain.column]), value => {
+  host.append(labeled("Domain value column", validationKey(select(`Domain value column for ${inputLabel}`, choices, JSON.stringify([selectedNode,domain.table,domain.column]), value => {
     const [nodeId, table, column] = JSON.parse(value);
     domain.nodeId = nodeId; domain.table = table; domain.column = column; domain.labelColumn = ""; refresh();
   }), `input:${inputId}:domain`), "parameters"));
   const physical = domain.nodeId != null ? draft.nodes.find(n => n.id === domain.nodeId)?.table : domain.table;
   const labelChoices = (catalog.tables.find(t => t.name === physical)?.columns || []).map(c => [c.name,c.name]);
-  host.append(labeled("Display label (optional)", validationKey(select(`${prefix} domain label column`, [["", "Show the value"], ...labelChoices], domain.labelColumn || "", value => { domain.labelColumn=value; refresh(); }), `input:${inputId}:domain-label`)));
+  host.append(labeled("Display label (optional)", validationKey(select(`Display label for ${inputLabel}`, [["", "Show the value"], ...labelChoices], domain.labelColumn || "", value => { domain.labelColumn=value; refresh(); }), `input:${inputId}:domain-label`)));
   return host;
 }
 
@@ -214,10 +214,11 @@ export function renderFilterDefinition(host, options) {
   const refresh = () => { renderFilterDefinition(host, options); onChange({ structure: true }); };
   disposeSelects(host);
   host.replaceChildren();
-  for (const scope of draft.scopes) {
+  for (const [scopeIndex, scope] of draft.scopes.entries()) {
+    const filter = draft.scopes.length > 1 ? `Model filter ${scopeIndex + 1}` : "Model filter";
     const content = element("div", { className: "mf-content" });
     content.append(element("div", { className: "mf-heading" }, [
-      labeled("Name", validationKey(input(`Scope ${scope.id} name`, scope.label, value => { scope.label = value; onChange(); }), `scope:${scope.id}:name`)),
+      labeled("Name", validationKey(input(`${filter} name`, scope.label, value => { scope.label = value; onChange(); }), `scope:${scope.id}:name`)),
     ]));
     content.append(labeled("Evaluation reach", select(`Evaluation reach for ${scope.label}`, [["required", "Always evaluate"], ["conditional", "When its source participates"]], scope.kind, value => { scope.rowBehavior ||= scope.kind === "required" ? "require_matching" : "keep_unmatched"; scope.kind = value; refresh(); }), "scopes"));
     content.append(note(scope.kind === "required" ? "Includes the related source even when none of its columns are selected." : "Evaluates only when a query uses or traverses a bound source. It does not force that source into the query."));
@@ -231,7 +232,9 @@ export function renderFilterDefinition(host, options) {
     content.append(labeled("Matching rows", select(`Matching rows for ${scope.label}`, [["keep_unmatched", "Keep unmatched parent rows"], ["require_matching", "Require matching rows"]], rowBehavior, value => { scope.rowBehavior = value; refresh(); })));
     content.append(note(rowBehavior === "keep_unmatched" ? "Filters the bound source before joining. Parent rows remain when related records do not match; their related columns are empty. A filter on the starting source still removes its nonmatching rows." : "Removes returned rows that do not satisfy the filter, including unmatched parents. Requirement above independently controls whether the filter is always used or offered to a dashboard."));
     for (const [alternativeIndex, alternative] of scope.alternatives.entries()) {
-      const prefix = `${scope.label || "Scope"} / ${alternative.label || "Alternative"}`;
+      const option = scope.alternatives.length > 1 ? `option ${alternativeIndex + 1}` : "";
+      const prefix = option ? `${filter}, ${option}` : filter;
+      const validationPrefix = `condition:${scope.id}:${alternative.id}`;
       const alternativeBody = element("div", { className: "mf-content" });
       if (scope.alternatives.length > 1) alternativeBody.append(element("div", { className: "mf-heading" }, [
         labeled("Option name", validationKey(input(`${prefix} name`, alternative.label, value => { alternative.label = value; onChange(); }), `option:${alternative.id}:name`), "alternatives"),
@@ -243,26 +246,29 @@ export function renderFilterDefinition(host, options) {
       ]));
       const inputBody = element("div", { className: "mf-inputs" });
       inputBody.append(helpHeading("Report inputs", "parameters"), note("Values supplied by the report user. Bind each input to the source columns it filters."));
-      for (const parameter of alternative.inputs) {
+      for (const [inputIndex, parameter] of alternative.inputs.entries()) {
+        const inputNumber = [inputIndex + 1, option, draft.scopes.length > 1 && filter].filter(Boolean).join(", ");
+        const inputLabel = `input ${inputNumber}`;
         const parameterRow = element("div", { className: "mf-input-definition" });
         const multiple = listParameter(alternative, parameter);
         const bound = alternative.conditions.filter(c => c.parameterId === parameter.id);
         const firstBinding = alternative.conditions.find(c => c.parameterId === parameter.id && c.column);
         const defaultDomain = parameter.domain || (parameter.type === "source" && firstBinding ? sourceDomain(firstBinding, draft) : null);
+        const defaultLabel = `${multiple ? "Default values" : "Default"} for ${inputLabel}`;
         const defaultControl = defaultDomain && options.onLoadDomain
-          ? domainSelect({ label: `${prefix} input ${parameter.id} default`, value: parameter.defaultValue === "" ? null : parameter.defaultValue, multiple,
+          ? domainSelect({ label: defaultLabel, value: parameter.defaultValue === "" ? null : parameter.defaultValue, multiple,
             loadOptions: search => options.onLoadDomain({ draft, domain: defaultDomain, search }),
             onChange: value => { parameter.defaultValue = value; onChange(); } })
-          : literalControl(`${prefix} input ${parameter.id} default`, parameter.defaultValue, value => { parameter.defaultValue = value; onChange(); }, multiple, parameter.type === "date" ? "YYYY-MM-DD, today, or today - 365" : "Required at run time if blank");
-        parameterRow.append(labeled("Input name", validationKey(input(`${prefix} input ${parameter.id} name`, parameter.label, value => { parameter.label = value; onChange(); }), `input:${parameter.id}:name`)),
-          labeled("Type", select(`${prefix} input ${parameter.id} type`, [["source", "Choose from source"], ["text", "Text"], ["uuid", "UUID"], ["integer", "Integer (whole number)"], ["number", "Number (decimal)"], ["boolean", "Boolean (true / false)"], ["date", "Date"]], parameter.type, value => { parameter.type = value; refresh(); })),
+          : literalControl(defaultLabel, parameter.defaultValue, value => { parameter.defaultValue = value; onChange(); }, multiple, parameter.type === "date" ? "YYYY-MM-DD, today, or today - 365" : "Required at run time if blank");
+        parameterRow.append(labeled("Input name", validationKey(input(`Input name ${inputNumber}`, parameter.label, value => { parameter.label = value; onChange(); }), `input:${parameter.id}:name`)),
+          labeled("Type", select(`Type for ${inputLabel}`, [["source", "Choose from source"], ["text", "Text"], ["uuid", "UUID"], ["integer", "Integer (whole number)"], ["number", "Number (decimal)"], ["boolean", "Boolean (true / false)"], ["date", "Date"]], parameter.type, value => { parameter.type = value; refresh(); })),
           labeled(multiple ? "Default values (optional)" : "Default (optional)", defaultControl, "parameters"),
-          action("delete", `Delete input ${parameter.label}`, () => {
+          action("delete", `Delete ${inputLabel}`, () => {
             alternative.inputs = alternative.inputs.filter(x => x !== parameter);
             for (const condition of alternative.conditions) if (condition.parameterId === parameter.id) { delete condition.parameterId; condition.value = ""; }
             refresh();
           }));
-        const multiToggle = element("input", { attrs: { type: "checkbox", "aria-label": `Allow multiple values for ${parameter.label}` } });
+        const multiToggle = element("input", { attrs: { type: "checkbox", "aria-label": `Allow multiple values for ${inputLabel}` } });
         multiToggle.checked = multiple;
         multiToggle.disabled = !bound.length || bound.some(c => !["eq", "ne", "in", "not_in"].includes(c.operator));
         multiToggle.onchange = () => {
@@ -278,7 +284,7 @@ export function renderFilterDefinition(host, options) {
         parameterRow.insertBefore(element("label", { className: "mf-checkbox" }, [multiToggle, "Allow multiple values"]), defaultsLabel);
         parameterRow.insertBefore(note(multiToggle.disabled ? "Bind a source using Equals, Does not equal, IN or NOT IN to enable multiple values. Range comparisons accept one value per input." : "Uses IN / NOT IN for every bound source. Defaults and report selections use the same single- or multi-value mode. Switching to single clears selections containing more than one value."), defaultsLabel);
         if (multiple) parameterRow.append(note("This input accepts multiple values because it is bound with IN / NOT IN. All its source bindings must accept lists."));
-        const domainToggle = element("input", { attrs: { type: "checkbox", "aria-label": `Use searchable domain values for ${parameter.label}` } });
+        const domainToggle = element("input", { attrs: { type: "checkbox", "aria-label": `Use searchable domain values for ${inputLabel}` } });
         domainToggle.checked = !!parameter.domain;
         domainToggle.onchange = () => {
           if (domainToggle.checked) {
@@ -291,18 +297,18 @@ export function renderFilterDefinition(host, options) {
         };
         parameterRow.append(labeled("Use searchable domain values", domainToggle, "parameters"));
         if (parameter.domain) {
-          parameterRow.append(domainControls(parameter.domain, { draft, catalog, prefix: `${prefix} input ${parameter.id}`, refresh, inputId: parameter.id }));
+          parameterRow.append(domainControls(parameter.domain, { draft, catalog, inputLabel, refresh, inputId: parameter.id }));
           parameterRow.append(note(`Report users search this list and select ${multiple ? "one or more values" : "one value"}. The same list is used for defaults. A display label can show a readable name while the filter receives the ID.`));
         }
         if (parameter.type === "source") parameterRow.append(note("Users choose a distinct value from the first bound source column. For a required parent organization, use Required scope and bind org_hier.parent_id with Equals. Leave the default blank to require a choice."));
         parameterRow.append(note(bound.length ? `Bound to ${bound.length} condition${bound.length === 1 ? "" : "s"}: ${bound.map(c => c.table ? `${draft.nodes.find(n => n.id === c.table)?.label || c.table}.${c.column}` : "Awaiting source selection").join(", ")}` : "Not bound to a source yet. Use Bind source below."));
-        const bind = element("button", { className: "ui-button", text: "Bind source", attrs: { type: "button", "aria-label": `Bind source to ${parameter.label}`, "data-ui-tooltip": "Add a source-column condition that uses this parameter's value." } });
+        const bind = element("button", { className: "ui-button", text: "Bind source", attrs: { type: "button", "aria-label": `Bind source to ${inputLabel}`, "data-ui-tooltip": "Add a source-column condition that uses this parameter's value." } });
         validationKey(bind, `input:${parameter.id}:binding`);
         bind.onclick = () => {
           alternative.conditions.push({ table: "", column: "", operator: multiple ? "in" : "eq", parameterId: parameter.id });
           refresh();
-          const controls = [...host.querySelectorAll('[role="combobox"]')];
-          const target = controls.find(c => c.getAttribute("aria-label") === `${prefix} condition ${alternative.conditions.length} field`);
+          const key = `${validationPrefix}:${alternative.conditions.length - 1}:field`;
+          const target = host.querySelector(`[data-validation-key="${CSS.escape(key)}"] [role="combobox"]`);
           target?.scrollIntoView({ block: "nearest" }); target?.focus({ preventScroll: true });
         };
         parameterRow.append(bind);
@@ -312,7 +318,7 @@ export function renderFilterDefinition(host, options) {
         alternative.inputs.push({ id: id(), label: "Parameter", type: "text", defaultValue: "" }); refresh();
       }));
       if (alternative.inputs.length) alternativeBody.append(inputBody);
-      alternativeBody.append(helpHeading("Source conditions", "bindings"), note("All conditions below must match. Null checks need no value; other comparisons use a fixed value, another column on the same source, or a report input."), conditionsEditor(alternative.conditions, { draft, catalog, onChange, refresh, inputs: alternative.inputs, prefix, validationPrefix:`condition:${scope.id}:${alternative.id}`, onLoadDomain: options.onLoadDomain }));
+      alternativeBody.append(helpHeading("Source conditions", "bindings"), note("All conditions below must match. Null checks need no value; other comparisons use a fixed value, another column on the same source, or a report input."), conditionsEditor(alternative.conditions, { draft, catalog, onChange, refresh, inputs: alternative.inputs, prefix, validationPrefix, onLoadDomain: options.onLoadDomain }));
       if (!alternative.inputs.length) alternativeBody.append(section("Add report inputs (optional)", [inputBody], false));
       content.append(scope.alternatives.length > 1 ? section(`${alternativeIndex ? "OR · " : ""}${alternative.label || "Alternative"}`, [alternativeBody]) : alternativeBody);
     }
