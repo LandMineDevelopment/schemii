@@ -618,7 +618,7 @@ export class CatalogCanvas {
     return true;
   }
 
-  locateTable(id, { preserveView = false } = {}) {
+  locateTable(id, { preserveView = false, focus = true } = {}) {
     const position = this.positions.get(id);
     const table = this.tableById.get(id);
     if (!position || !table) return;
@@ -630,14 +630,14 @@ export class CatalogCanvas {
     if (preserveView && this.view.zoom <= fitZoom) {
       this.revealElement(card);
     } else {
-      const zoom = Math.min(1, fitZoom);
+      const zoom = Math.max(this.viewport.minZoom, Math.min(preserveView ? this.view.zoom : 1, fitZoom));
       this.view = {
         x: (width - this.measuredCardWidth * zoom) / 2 - position.x * zoom,
         y: Math.max(16, (height - cardHeight(table) * zoom) / 2) - position.y * zoom,
         zoom,
       };
     }
-    card?.focus({ preventScroll: true });
+    if (focus) card?.focus({ preventScroll: true });
   }
 
   focusTable(table) {
