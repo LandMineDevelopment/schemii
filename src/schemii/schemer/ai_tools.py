@@ -85,7 +85,7 @@ ACTIONS = {
     "plan_tile": _descriptor("Plan saved tile", "/dashboards/{dashboard_id}/tiles/{tile_id}/plan", "POST", group="Queries",
         description="Inspect a selected tile's compiled read query without running it."),
     "execute_tile": _descriptor("Analyze tile rows", "/dashboards/{dashboard_id}/tiles/{tile_id}/executions", "POST", group="Queries", rows=True,
-        description="Run one saved tile as the current user and return a bounded temporary row sample."),
+        description="Share a temporary sample of displayed rows for explanation or run a saved tile for current rows."),
     "drill_tile": _descriptor("Inspect contributing rows", "/dashboards/{dashboard_id}/tiles/{tile_id}/executions", "POST", group="Queries", rows=True,
         description="Run a saved tile's configured detail drill for one selected chart point. Requires the dashboard's drill grant."),
     "parameter_values": _descriptor("Browse exposed filter values", "/dashboards/{dashboard_id}/parameter-values", "POST", group="Queries", rows=True,

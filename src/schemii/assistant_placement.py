@@ -142,7 +142,8 @@ def resolve_assistant(sources, cursor, actor, session, intent, *, author, model)
         return Action(plan, f"{path}/{verb}", versions, method="GET" if reading else "POST")
     if (
         product not in {"schemoo", "schemer"}
-        or verb not in {"messages", "approval", "open"}
+        or (verb not in {"messages", "approval", "open"}
+            and (product, verb) != ("schemer", "explain"))
         or (verb == "approval") != bool(item)
     ):
         raise PermissionError
@@ -190,7 +191,10 @@ def resolve_assistant(sources, cursor, actor, session, intent, *, author, model)
         # A detached conversation can do metadata-only work. File operations
         # still require their own complete placement before tool dispatch.
         return None
-    versions = (chat, int(row["revision"]), item or "", *source)
+    # A displayed result never has an approval row. Pin the exact role that
+    # supplied its placement instead of accepting any grant for that profile.
+    decision = plan.role_id if verb == "explain" else item
+    versions = (chat, int(row["revision"]), decision or "", *source)
     if verb == "open":
         return Action(plan, path, versions, method="GET")
     return Action(plan, f"{path}/{verb}", versions)
