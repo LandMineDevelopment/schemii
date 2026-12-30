@@ -119,6 +119,8 @@ export class ResultCache {
   accept(frame) {
     if (this.closed) return;
     if (frame.type === 'start') { this.started = true; this.plan = frame.plan || {}; this.snapshotAt = frame.snapshotAt; }
+    // The start frame carries plans, before the server reserves an execution.
+    if (frame.type === 'execution' || frame.type === 'rows') this.executing = true;
     if (frame.type === 'rows' && !this.limitReached) {
       if (frame.rows.length) this.dropPreview();
       if (!this.columns.length) this.columns = frame.columns.map((column, index) => ({ ...column, name: this.plan?.outputLabels?.[index] || column.name }));
@@ -149,7 +151,7 @@ export class ResultCache {
     this.loading = this.hasMore = this.complete = false;
     if (lostAccess(error) || staleReport(error)) this.clearRows();
     else if (error.status >= 400 && error.status < 500) this.dropPreview();
-    this.error = error.message + (this.rows.length ? ' Partial result. Refresh to run again.' : '');
+    this.error = error.message + (this.rows.length ? ' Partial result.' : '');
   }
   clearRows() {
     this.dropPreview();
@@ -180,7 +182,14 @@ export class ResultCache {
     return this.snapshot();
   }
   async page(index) { await this.loadMore(); const offset = index * this.pageSize; return { ...this.snapshot(), rows: this.rows.slice(offset, offset + this.pageSize), pageOffset: offset }; }
-  snapshot() { return { refresh: this.refresh, complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
+  snapshot() {
+    return {
+      refresh: this.refresh, complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows,
+      elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, reading: this.loading && !!this.executing,
+      limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt,
+      warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error,
+    };
+  }
   async close(groupStop) {
     if (this.closed) return;
     this.closed = true;
@@ -221,7 +230,9 @@ export class DashboardResultGroup {
       for (const tile of frame.tiles) this.listeners.get(tile.tileId)?.({ ...frame, plan: tile.plan });
       for (const error of frame.tileErrors || []) this.listeners.get(error.tileId)?.({ ...error, type: 'error' });
     } else if (frame.tileId) this.listeners.get(frame.tileId)?.(frame);
-    else if (frame.type === 'error') for (const callback of this.listeners.values()) callback(frame);
+    else if (frame.type === 'error' || frame.type === 'execution') {
+      for (const callback of this.listeners.values()) callback(frame);
+    }
   }
   async close() {
     this.listeners.clear();

@@ -1,6 +1,7 @@
 import { sourceChanged, verifyReportContext, refreshedSelections, staleModelMessage, viewerRequestSelections } from './dashboard-refresh.js';
 import { DashboardStreams } from './dashboard-streams.js';
 import { createTileGrid } from './tile-grid.js';
+import { bindReadControls } from './read-status.js';
 import { lostAccess, retryDelay } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
@@ -37,14 +38,14 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     verifyContext: context => verifyReportContext(currentView(), context),
     acceptSave, renderTiles, adoptModel,
   });
+  const reads = bindReadControls($('dashboard-status'), $('refresh-dashboard'), $('stop-dashboard'));
   const streams = new DashboardStreams({
     changed: id => { grid.schedule(id); filters.scheduleCoverage(id); },
-    running: running => { $('stop-dashboard').hidden = !running; },
-    denied: revoke,
-    busy: reportBusy, verify: verifyScope,
+    running: reads.running,
+    denied: revoke, busy: reportBusy, verify: verifyScope,
   });
   const grid = createTileGrid($('tile-grid'), streams, {
-    ...editor.tiles, sql: showTileSql, expand, retry: runTile,
+    ...editor.tiles, sql: showTileSql, expand, retry: runTile, describe: tiles => reads.describe(tiles, permissions.edit),
   });
 
   const filters = createDashboardFilters({
@@ -120,7 +121,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     holdCapacity(error);
     if (selection) return;
     const origin = dashboard;
-    retryMessage('Reports are busy. Your filters are unchanged.', () => {
+    retryMessage(`Reports are busy. No query started. Retry to read ${id ? 'this tile' : 'the dashboard'}.`, () => {
       if (dashboard !== origin || saving || filters.dirty) return;
       message('');
       if (!id) void refreshDashboard();
@@ -193,7 +194,6 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     $('dashboard-name').textContent = dashboard.name;
     $('dashboard-source').textContent = model ? `${model.name} · ${model.connectionName || model.database}.${model.namespace}` : 'Model unavailable';
     $('dashboard-source').title = model?.connectionName ? `${model.database}.${model.namespace}` : '';
-    $('dashboard-status').textContent = `${dashboard.tiles.length} ${dashboard.tiles.length === 1 ? 'tile' : 'tiles'} · ${permissions.edit ? 'Editing' : 'View only'}`;
   }
   function modelNeedsUpdate() { return !!model && model.revision !== dashboard?.modelRevision; }
   function renderModelUpdate() {
@@ -245,7 +245,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     filters.scheduleCoverage();
     const placeholder = filters.dirty ? 'Apply your filters to load this tile.'
       : modelNeedsUpdate() ? 'Waiting for a model update.'
-      : filters.incomplete ? 'Check the dashboard filters to load this tile.' : 'Open or refresh to load this tile.';
+      : filters.incomplete ? 'Check the dashboard filters to load this tile.' : 'Refresh the dashboard to load this tile.';
     grid.reconcile(dashboard.tiles, permissions.edit, permissions.edit ? dashboard.modelId : null, placeholder);
     if (runId && !streams.main.has(runId)) void runTile(dashboard.tiles.find(tile => tile.id === runId));
   }
@@ -275,13 +275,11 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     return streams.all(currentView());
   }
   function expand(tile) {
-    if (!readyToRun()) return;
-    if (!streams.main.has(tile.id)) {
-      void runTile(tile);
-      if (!streams.main.has(tile.id)) return;
-    }
-    openExpanded({ tile, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export === true,
-      verifyExport: permissions.edit ? verifyExport : null, canDrill: permissions.drill === true, canViewSql: permissions.edit === true, cache: streams.main.get(tile.id),
+    const cache = streams.main.get(tile.id);
+    if (!cache || cache.refresh || !readyToRun()) return;
+    openExpanded({ tile, cache, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export === true,
+      verifyExport: permissions.edit ? verifyExport : null, canDrill: permissions.drill === true, canViewSql: permissions.edit === true,
+      refreshLabel: permissions.edit ? 'Refresh tile' : 'Refresh dashboard', onStop: stopDashboard,
       planDetail: (selection, current) => showTileSql(tile, selection, current),
       createDrillCache: (selection, refresh) => streams.drill(tile, selection, refresh),
       hideDrill: cache => streams.hideDrill(cache), retryAt: () => retryAt, onRefresh: () => void runTile(tile) });
@@ -360,7 +358,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     const origin = dashboard, previousModel = model, wasViewer = !permissions.edit;
     if (refresh) {
       stopRuns({ keepCache: true }); streams.refresh('refreshing');
-      setSaving(true);
+      setSaving(true); reads.running(true);
       $('tile-grid').inert = $('slicers').inert = true;
     } else {
       clearView();
@@ -402,13 +400,18 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       if (contextRequest === controller) {
         contextRequest = null;
         $('tile-grid').inert = $('slicers').inert = false;
-        if (refresh) setSaving(false);
+        if (refresh) { setSaving(false); reads.running(streams.active.size > 0); }
       }
     }
   }
 
+  function stopDashboard() {
+    if (!contextRequest) return stopRuns({ keepCache: true });
+    contextRequest.abort(); streams.refresh('canceled');
+    retryMessage('Refresh canceled before reading results.', refreshDashboard);
+  }
   $('refresh-dashboard').addEventListener('click', refreshDashboard, { signal });
-  $('stop-dashboard').addEventListener('click', () => stopRuns({ keepCache: true }), { signal });
+  $('stop-dashboard').addEventListener('click', stopDashboard, { signal });
   $('apply-slicers').addEventListener('click', async () => {
     if (saving || Date.now() < retryAt || !dashboard || !model || !filters.draft) return;
     if (filters.invalid()) return;
@@ -443,12 +446,10 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   }, { signal });
   function visibilityChanged() {
     if (document.hidden) {
-      if (contextRequest) {
+      if (contextRequest && dashboard) stopDashboard();
+      else if (contextRequest) {
         contextRequest.abort();
-        if (dashboard) {
-          streams.refresh('canceled');
-          retryMessage('Refresh canceled while this tab was hidden.', refreshDashboard);
-        } else deferredOpen = { id: contextRequest.dashboardId, options: contextRequest.options };
+        deferredOpen = { id: contextRequest.dashboardId, options: contextRequest.options };
       }
       if (streams.active.size || streams.drills.size) stopRuns({ keepCache: true });
       planRequest?.abort(); return;

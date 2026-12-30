@@ -76,7 +76,7 @@ button:disabled { cursor: default; }
 .dashboard-identity { min-width: 0; overflow-wrap: anywhere; }
 .dashboard-identity h1 { text-wrap: balance; }
 .dashboard-byline { flex-wrap: wrap; margin-top: 6px; gap: 3px 16px; color: var(--muted); font-size: 12px; }
-#dashboard-status { color: var(--faint); }
+#dashboard-status { color: var(--muted); font-variant-numeric: tabular-nums; }
 .dashboard-tools { flex: none; margin-left: auto; }
 @media (min-width: 761px) {
   /* Let the title determine when the toolbar wraps. The byline can wrap independently. */
@@ -123,7 +123,8 @@ button:disabled { cursor: default; }
 .analytics-tile[data-kind=kpi]:not(:only-child) { flex: 0 0 calc((100% - 32px) / 3); }
 .analytics-tile[data-kind=kpi] .tile-header { flex-wrap: wrap; }
 .analytics-tile[data-kind=kpi] .tile-actions { margin-left: auto; }
-.analytics-tile:hover, .analytics-tile:focus-within { border-color: var(--control-line); }
+.analytics-tile[tabindex="-1"] { cursor: default; }
+.analytics-tile[tabindex="0"]:hover, .analytics-tile:focus-within { border-color: var(--control-line); }
 .tile-header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .tile-title { gap: 11px; }
 .tile-title > svg { width: 20px; height: 20px; color: var(--accent); }
@@ -135,6 +136,7 @@ button:disabled { cursor: default; }
 .tile-body:has(.data-grid-viewport), .expanded-chart-body:has(.data-grid-viewport) { padding: 0; }
 .tile-footer { border-top: 1px solid var(--line); padding: 9px 16px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .tile-status { min-width: 0; overflow-wrap: anywhere; }
+.tile-footer .report-retry { flex: none; margin-left: auto; }
 .tile-status > span { display: block; }
 .tile-status > span + span { color: var(--text); text-wrap: balance; }
 [data-state=attention] .tile-status { color: var(--warning); }

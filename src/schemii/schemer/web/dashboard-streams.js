@@ -92,7 +92,7 @@ export class DashboardStreams {
       } else if (cache.loading) {
         cache.clearRows();
         void cache.close(cache.group === this.group ? groupStop : null);
-      } else if (!cache.complete || cache.error || cache.limitReached) {
+      } else if (!cache.complete || cache.refresh || cache.error || cache.limitReached) {
         this.remove(tile.id);
       } else {
         void cache.close();
@@ -134,8 +134,11 @@ export class DashboardStreams {
       this.stop();
       this.view = view;
     }
-    const replacing = this.main.has(tile.id);
-    const cache = this.create(tile, null, group, replacing);
+    const existing = this.main.get(tile.id);
+    // Coalesce only an identical in-flight individual request. A new batch
+    // or a refresh after completion must still get its own authorized read.
+    if (!group && existing?.loading && !existing.group) return existing.pending;
+    const cache = this.create(tile, null, group, !!existing);
     this.remove(tile.id, cache);
     this.main.set(tile.id, cache);
     this.active.add(cache);
