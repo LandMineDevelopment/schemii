@@ -445,10 +445,11 @@ if __name__ == "__main__":
     }
     evidence = [__file__, bulk.__file__]
     if sys.argv[1:] == ["--metrics"]:
+        import metric_pivots
         import metric_roundtrip
 
         suites[("--metrics",)] = ("metric-roundtrip", metric_roundtrip.check)
-        evidence.append(metric_roundtrip.__file__)
+        evidence.extend((metric_roundtrip.__file__, metric_pivots.__file__))
     if sys.argv[1:] == ["--ddl"]:
         import ddl_roundtrip
         import ddl_transfer

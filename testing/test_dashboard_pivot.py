@@ -87,8 +87,8 @@ class DashboardPivotTest(PivotFixture):
             )
         self.assertNotIn("PivotOptions", str(ai_tools.tool_definitions()))
 
-    def test_refuses_non_additive_measure_calculation_unapproved_axis_and_fanout(self):
-        for aggregate in ("sum", "count", "avg", "count_distinct", "min", "max"):
+    def test_refuses_unsupported_measure_calculation_unapproved_axis_and_fanout(self):
+        for aggregate in ("sum", "count", "min", "max"):
             self.rules["measures"].append(
                 dict(
                     self.measure,
@@ -102,16 +102,7 @@ class DashboardPivotTest(PivotFixture):
             calculation("ratio", "sold", "count"),
         ]
         self.publish()
-        for key in (
-            "sum",
-            "count",
-            "avg",
-            "count_distinct",
-            "min",
-            "max",
-            "share",
-            "ratio",
-        ):
+        for key in ("sum", "count", "min", "max", "share", "ratio"):
             with self.subTest(key=key), self.assertRaises(ApiProblem) as error:
                 self.dashboard(dict(PIVOT, measure=dict(id=key, modelRevision=1)))
             self.assertEqual(error.exception.code, "invalid_pivot_measure")
@@ -157,8 +148,44 @@ class DashboardPivotTest(PivotFixture):
             ("invalid_pivot_measure", "repair", "/measure"),
             [(issue.code, issue.kind, issue.path) for issue in issues],
         )
+        repair = next(i for i in issues if i.code == "invalid_pivot_measure")
+        self.assertIn("average, distinct count", repair.message)
         self.assertFalse(any(issue.kind == "repin" for issue in issues))
         self.assertEqual(self.services.dashboards.get("author", saved.id), saved)
+
+    def test_saved_average_and_text_distinct_keep_independent_plans(self):
+        self.measure.update(aggregate="avg", additivity="non_additive")
+        self.rules["measures"].append(
+            dict(
+                self.measure,
+                id="notes",
+                label="Distinct notes",
+                input=dict(NOTE, family="text"),
+                aggregate="count_distinct",
+                displayFormat="auto",
+            )
+        )
+        counts = dict(PIVOT, id="other", measure=dict(id="notes", modelRevision=1))
+        for engine in ("postgresql", "sqlite"):
+            with self.subTest(engine=engine):
+                self.publish(engine)
+                saved = self.dashboard(PIVOT, counts)
+                reopened = self.services.dashboards.get("author", saved.id)
+                planning = DashboardPlanning(self.services, "author", reopened)
+                average = self.plan(reopened, planning=planning)
+                _, distinct = tile_plan(
+                    self.services, "author", reopened, "other", planning=planning
+                )
+                self.assertEqual(average.document["measure"]["aggregate"], "avg")
+                self.assertEqual(
+                    distinct.document["pivot"]["measureLabel"], "Distinct notes"
+                )
+                self.assertEqual(
+                    distinct.statement.sql.upper().count("COUNT(DISTINCT "), 4
+                )
+                self.assertEqual(
+                    average.statement.parameters, distinct.statement.parameters
+                )
 
     def test_each_dialect_honors_the_same_bind_budget(self):
         def filtered(count):

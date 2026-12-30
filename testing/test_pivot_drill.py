@@ -211,6 +211,16 @@ class PivotDrillTest(PivotFixture):
                 self.assertFalse(drift.exception.details)
 
     def test_plan_run_export_share_scoped_query_and_require_both_grants(self):
+        for operation, additivity, total in (
+            ("sum", "additive", 22),
+            ("avg", "non_additive", 22 / 5),
+            ("count_distinct", "non_additive", 4),
+        ):
+            with self.subTest(operation=operation):
+                self.measure.update(aggregate=operation, additivity=additivity)
+                self.check_stream_and_export(total)
+
+    def check_stream_and_export(self, total):
         db = self.facts()
         saved = self.dashboard(DRILLABLE)
         access = self.services.report_access = Mock(
@@ -280,7 +290,9 @@ class PivotDrillTest(PivotFixture):
                 if selection:
                     self.assertEqual(plan["pivotScope"], "column")
                     self.assertEqual(rows, [["1", "5"], ["2", "5"], ["5", "4"]])
+                    if self.measure["aggregate"] == "count_distinct":
+                        self.assertIn("repeated rows", plan["warnings"][0])
                 else:
                     self.assertEqual(len(rows), 5)
-                    self.assertEqual({row[5] for row in rows}, {"22"})
-                    self.assertEqual(frames[2]["rows"][0][5], 22)
+                    self.assertEqual({row[5] for row in rows}, {str(total)})
+                    self.assertEqual(frames[2]["rows"][0][5], total)

@@ -30,6 +30,7 @@ from .impact_models import (
     ModelImpact,
     TileImpact,
 )
+from .pivot import PIVOT_MEASURE_GUIDANCE
 from .service import check_delivery
 from .tile_measures import validation_selections
 from .tile_queries import tile_report_query
@@ -74,11 +75,7 @@ def _tile(analysis, dashboard, tile, prompts, shared):
                     "invalid_drill", "/detailFields", "Choose compatible drill fields."
                 )
             elif error.code == "invalid_pivot_measure":
-                review.add(
-                    "invalid_pivot_measure",
-                    "/measure",
-                    "Choose an additive saved sum or count for this pivot.",
-                )
+                review.add("invalid_pivot_measure", "/measure", PIVOT_MEASURE_GUIDANCE)
             elif error.code == "invalid_kpi":
                 review.add(
                     "invalid_kpi",

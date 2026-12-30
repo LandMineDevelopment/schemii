@@ -4,7 +4,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, model_serializer, model_validator
 from schemii.schemoo.models import Contract, MeasureReference, SelectedField, ScopeSelection, ReportFilter
-from .pivot import PivotOptions
+from .pivot import PIVOT_MEASURE_GUIDANCE, PivotOptions
 
 KPI_GUIDANCE = "For a KPI, aggregate one source field. To show each group, switch to an aggregation report."
 DRILL_LIMIT = "Tile and drill columns together can use at most 64 distinct source fields."
@@ -121,7 +121,7 @@ class DashboardTile(_Tile):
     kind: Literal[_InlineKind, "pivot"]
     pivot: PivotOptions | None = Field(
         default=None,
-        description="Pivot totals. Select dimensions in row, column order and one saved additive sum or count.",
+        description="Pivot totals. Select dimensions in row, column order. " + PIVOT_MEASURE_GUIDANCE,
     )
     measure: MeasureReference | None = Field(
         default=None,

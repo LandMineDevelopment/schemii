@@ -56,17 +56,20 @@ def _operation(operation):
     return calculate
 
 
-def _measure_ratio(left, right):
+def _aggregate_quotient(quotient: Fraction) -> int | float:
     """Only the final quotient of aggregates may use binary64 approximation."""
-    if left is None or right is None or right == 0:
-        return None
-    quotient = _fraction(left) / _fraction(right)
     if quotient.denominator == 1:
         return _result(quotient)
     real = _number(float(quotient))
     if real == 0:
         raise ValueError("The measure ratio is too small to represent")
     return real
+
+
+def _measure_ratio(left, right):
+    if left is None or right is None or right == 0:
+        return None
+    return _aggregate_quotient(_fraction(left) / _fraction(right))
 
 
 class _Sum:
@@ -94,7 +97,7 @@ class _Sum:
 
 class _Average(_Sum):
     def finalize(self):
-        return _result(self.total / self.count) if self.count else None
+        return _aggregate_quotient(self.total / self.count) if self.count else None
 
 
 _SCALARS: dict[str, tuple[int, Callable]] = {

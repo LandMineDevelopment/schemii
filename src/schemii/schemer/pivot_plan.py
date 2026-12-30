@@ -6,7 +6,21 @@ from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.files import SnapshotReadError
 from schemii.schemoo.query import GeneratedQuery, QueryPlan, aggregate
 
-from .pivot import MAX_CELLS, MAX_COLUMNS, MAX_ROWS, PIVOT_COLUMNS, PivotOptions
+from .pivot import (
+    MAX_CELLS,
+    MAX_COLUMNS,
+    MAX_ROWS,
+    PIVOT_COLUMNS,
+    PIVOT_MEASURE_GUIDANCE,
+    PivotOptions,
+)
+
+_PIVOT_MEASURES = {
+    ("sum", "additive"),
+    ("count", "additive"),
+    ("avg", "non_additive"),
+    ("count_distinct", "non_additive"),
+}
 
 
 def _group(keys: tuple[str, ...], operation: str, enabled: bool = True) -> exp.Select:
@@ -143,26 +157,25 @@ def plan_pivot(planner, tile, explore, *, bounded: bool) -> GeneratedQuery:
     if (
         not named
         or named.calculations
-        or named.fact["additivity"] != "additive"
-        or named.fact["aggregate"] not in {"sum", "count"}
+        or (named.fact["aggregate"], named.fact["additivity"]) not in _PIVOT_MEASURES
     ):
-        raise ApiProblem(
-            422,
-            "invalid_pivot_measure",
-            "Choose an additive saved sum or count for this pivot.",
-        )
+        raise ApiProblem(422, "invalid_pivot_measure", PIVOT_MEASURE_GUIDANCE)
 
     # The named-measure compiler has proved this grain and prevented fanout.
     # Keep its aliases, joins, EXISTS filters, placeholders and scope evidence.
     facts = plan.select
     row, column, measure = facts.expressions
+    operand = measure.this.this
+    if isinstance(operand, exp.Distinct):
+        # DISTINCT belongs to each COUNT, never to the shared fact projection.
+        (operand,) = operand.expressions
     facts.set("group", None)
     facts.set(
         "expressions",
         [
             row.this.as_("r"),
             column.this.as_("c"),
-            measure.this.this.as_("v"),
+            operand.as_("v"),
         ],
     )
     plan.select = _matrix(facts, named.fact["aggregate"], tile.pivot)
