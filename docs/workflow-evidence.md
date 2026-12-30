@@ -46,8 +46,12 @@ step. Stop if the deployed commit or a dirty source cannot be reconciled.
    and cleanup ownership in the private lane manifest. Use its `lifecycle`
    scenarios with the case IDs below. Limit the product and viewport for each
    assignment. An unavailable engine or missing grant is a blocked step.
-3. Use `./test.sh plan`, `doctor`, `prepare --controller t3 --fixtures FILE`,
-   `status`, `run` and `claim` as documented. Register only prepared accounts.
+3. Use `./test.sh plan` and `doctor` as documented. Prepare each assignment with
+   `./test.sh prepare --controller t3 --fixtures FILE --tracks lifecycle --products PRODUCT --viewports VIEWPORT`
+   and the documented account and run options. Replace the placeholders with
+   the reviewed manifest, one product and one viewport for this task. The
+   default harness track skips the lifecycle resource and access checks.
+   Continue with `status`, `run` and `claim`. Register only prepared accounts.
    Dispatch to the reported ready lanes. Each worker uses only its session file,
    `begin`, harness `action`, image `inspect` and `checkpoint`. Retain actual
    data checks separately from inspected visual results. A download alone
