@@ -309,13 +309,47 @@ class DesignHandoff(TestCase):
                 with self.assertRaises(DesignValidationError) as error:
                     DIALECT.export_design(content, "sql")
                 if content is sequence:
-                    self.assertEqual(set(error.exception.details), {"object", "operation"})
+                    self.assertEqual(
+                        set(error.exception.details), {"object", "operation"}
+                    )
                 document = handoff(content)
                 self.assertEqual(document["blockers"][0]["code"], code)
                 self.assertEqual(document["creationOrder"], [])
                 self.assertTrue(document["dictionary"]["tables"])
                 self.assertNotIn("private", json.dumps(document))
                 self.assertEqual(document["checksum"], checksum(document))
+
+    def test_creation_requires_local_routines_before_their_callers(self):
+        routine = function(
+            "CREATE FUNCTION make_sku() RETURNS integer LANGUAGE SQL AS 'SELECT 1'"
+        )
+        for call in ("make_sku()", "books.make_sku()"):
+            with self.subTest(call=call):
+                design = table_design("integer", column={"defaultExpression": call})
+                design.functions = [routine]
+                with self.assertRaises(DesignValidationError) as error:
+                    DIALECT.export_design(design, "sql", namespace="books")
+                self.assertEqual(
+                    error.exception.details["code"], "unsupported_dependency"
+                )
+                if call == "make_sku()":
+                    document = handoff(design)
+                    self.assertEqual(document["creationOrder"], [])
+                    self.assertEqual(
+                        document["blockers"][0]["code"], "unsupported_dependency"
+                    )
+                    self.assertTrue(document["dictionary"]["tables"])
+
+        # Views follow routines. Quoted SQL text is data, not a parsed call.
+        design = table_design()
+        design.functions = [routine]
+        design.views = [
+            view(1, "v", "SELECT make_sku() AS sku"),
+            view(2, "literal", "SELECT 'make_sku()' AS label"),
+        ]
+        order = {s["name"]: s["requires"] for s in handoff(design)["creationOrder"]}
+        self.assertEqual(order["v"], [2])
+        self.assertEqual(order["literal"], [])
 
     def test_empty_is_distinct_from_blocked_and_other_design_dialects_still_load(self):
         document = handoff(SchemiiDesignContent(), revision=0)

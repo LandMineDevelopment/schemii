@@ -46,6 +46,7 @@ def _steps(facts: Dependencies, order: list[str]) -> tuple[CreationStep, ...]:
 
     for key, uses in facts.objects.items():
         owner = inline.get(key, key)
+        required[owner].update(uses.routines)
         required[owner].update(types[name] for name in uses.types if name in types)
         required[owner].update(
             relations[name] for name in uses.relations if name in relations

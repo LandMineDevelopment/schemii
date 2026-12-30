@@ -68,6 +68,7 @@ class ObjectDependencies:
     path: str
     types: set[str] = field(default_factory=set)
     relations: set[str] = field(default_factory=set)
+    routines: set[str] = field(default_factory=set)
     external: set[str] = field(default_factory=set)
     unsupported: str | None = None
     ambiguous: str | None = None
@@ -105,6 +106,10 @@ class Dependencies:
         self.reads: dict[str, QueryReads] = {}
         self.objects: dict[str, ObjectDependencies] = {}
         self.parameters: dict[str, tuple] = {}
+        self._routines: dict[str, set[str]] = {}
+        for routine in content.functions:
+            if routine.kind == "function":
+                self._routines.setdefault(routine.name, set()).add(routine.id)
         self.local_trigger_calls: set[str] = set()
         self._trigger_functions = {
             f.name for f in content.functions if not f.identity_arguments
@@ -144,6 +149,11 @@ class Dependencies:
         self, owner: str, path: str, refs: SourceReferences
     ) -> ObjectDependencies:
         uses = self.objects.setdefault(owner, ObjectDependencies(path))
+        # Without target type resolution require the entire local overload
+        # set. Never infer calls from quoted function bodies or literal values.
+        for parts in refs.routine_calls:
+            if len(parts) == 1 or parts[:-1] == (self.namespace,):
+                uses.routines.update(self._routines.get(parts[-1], ()))
         bare = refs.bare_calls & self.names.calls
         bare.update(p[0] for p in refs.types if len(p) == 1 and p[0] in self.names.types)
         if bare:

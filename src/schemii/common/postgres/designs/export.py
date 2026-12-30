@@ -47,12 +47,33 @@ def _require_standalone_default(path: str, default: str | None) -> None:
         )
 
 
+def _check_routine_order(dependencies: Dependencies) -> None:
+    """Standalone creation has no preinstalled local routines to rely on."""
+    content = dependencies.content
+    positions = {f.id: i for i, f in enumerate(content.functions)}
+    # Views and triggers follow all routines. Domains, inline expressions
+    # and indexes precede them. Routine declarations keep authored order.
+    after = {v.id for v in content.views} | {t.id for t in content.triggers}
+    for owner, uses in dependencies.objects.items():
+        if not uses.routines or owner in after:
+            continue
+        for callee in sorted(uses.routines):
+            if positions[callee] >= positions.get(owner, -1):
+                name = content.functions[positions[callee]].name
+                raise DesignValidationError(
+                    f"Cannot create {uses.path}. It calls {name} before that "
+                    "function is available. Export JSON to preserve the design.",
+                    details={"object": uses.path, "code": "unsupported_dependency"},
+                )
+
+
 def creation_sql(
     dependencies: Dependencies, include_drops: bool, *, order: list[str] | None = None
 ) -> str:
     content = dependencies.content
     namespace = dependencies.namespace
     dependencies.prepare_sql()
+    _check_routine_order(dependencies)
     tables, columns = table_maps(content)
     statements: list[Statement] = []
 
