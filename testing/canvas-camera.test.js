@@ -131,6 +131,20 @@ test("widening the viewport preserves an intentional bottom crop", async t => {
   assert.equal((await capture(page, "wider")).view, cropped.view);
 });
 
+test("a deliberate crop behind the inspector survives resize and reopen", async t => {
+  const { page, reopen } = await workspacePage(t);
+  await page.getByRole("button", { name: "Locate orders" }).click();
+  await reopen(phone);
+  inView(await capture(page, "open-inspector"));
+  await page.locator("#canvas").press("ArrowUp");
+  const cropped = await capture(page, "behind-inspector");
+  assert.ok(cropped.top > 0 && cropped.bottom < 0);
+  await page.setViewportSize({ ...phone, width: 410 });
+  assert.equal((await capture(page, "wider-inspector")).view, cropped.view);
+  await reopen(phone);
+  assert.equal((await capture(page, "restored-inspector")).view, cropped.view);
+});
+
 test("same-size reopening preserves a deliberate pan and zoom, even with a cropped selection", async t => {
   const { page, reopen } = await workspacePage(t);
   await page.getByRole("button", { name: "Locate orders" }).click();

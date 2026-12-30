@@ -43,15 +43,19 @@ export function bindWorkspaceCamera({ elements, state, canvas, workspaceStorage,
 
   function resize() {
     if (!state.catalog || state.activeLayer !== "tables") return;
-    const { clientWidth: width, clientHeight: height } = elements.canvas;
-    if (!width || !height) return;
+    // Match locateTable's usable area: the inspector overlays the bottom
+    // on phones and the right edge on larger screens.
+    const { right = 0, bottom = 0 } = canvas.getViewportInsets();
+    const width = elements.canvas.clientWidth - right;
+    const height = elements.canvas.clientHeight - bottom;
+    if (width <= 0 || height <= 0) return;
     canvas.refreshGeometry();
     const previous = size;
     size = { width, height };
     if (!canvas.selectedId || canvas.drag || canvas.pan || canvas.viewport.pinch) return;
     if (previous) {
       // A legacy camera has no dimensions. Keep it intact until a known resize.
-      if (!previous.width || (previous.width === width && previous.height === height)) return;
+      if (!previous.width || (previous.width <= width && previous.height <= height)) return;
       // A cropped card can be a deliberate pan. For a card taller than the
       // previous canvas, only the header could have been kept in view.
       const position = canvas.positionFor(canvas.selectedId);
@@ -84,6 +88,7 @@ export function bindWorkspaceCamera({ elements, state, canvas, workspaceStorage,
   }
   const observer = new ResizeObserver(resize);
   observer.observe(elements.canvas);
+  observer.observe(elements.inspector);
   window.addEventListener("pagehide", () => {
     canvas.viewport.cancelInteractions();
     persist();
