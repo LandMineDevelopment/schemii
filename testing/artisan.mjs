@@ -231,19 +231,25 @@ async function populated(page, view) {
   await expect(locate(".admin-content .account-message")).toContainText("Role saved.");
 
   await page.goto("/");
-  await locate(".workspace-welcome [data-open]").click();
-  await expect(locate("#open-snapshots")).toBeVisible();
-  const sources = locate("#workspace-sources");
-  const readOnly = sources.getByRole("button", { name: /^Archive.*sqlite.*Read-only/i });
-  const working = sources.getByRole("button", { name: /^Notes.*sqlite.*Working copy/i });
-  for (const width of [390, 1440]) {
-    await page.setViewportSize(viewport(width));
-    await readOnly.press("Tab");
-    await settleLayout(page);
-    await expect(working).toBeFocused();
-    assert.deepEqual(await page.evaluate(inspect), [], `${width}: workspace sources`);
+  await locate(".workspace-welcome [data-open]").waitFor();
+  await button("Connections").press("Enter");
+  async function checkSources(selector) {
+    const sources = locate(selector);
+    const readOnly = sources.getByRole("button", { name: /^Archive, sqlite, Read-only .*Gen 1 .*Open snapshot diagram$/i });
+    const working = sources.getByRole("button", { name: /^Notes, sqlite, Working copy .*Open diagram$/i });
+    await expect(sources.getByRole("button", { name: /^Browse rows in Notes, sqlite, Working copy .*Read only$/i })).toBeVisible();
+    await expect(sources.getByRole("button", { name: /^(Test|Edit|Delete) / })).toHaveCount(0);
+    for (const width of [390, 1440]) {
+      await page.setViewportSize(viewport(width));
+      await readOnly.press("Tab");
+      await settleLayout(page);
+      await expect(working).toBeFocused();
+      assert.deepEqual(await page.evaluate(inspect), [], `${width}: ${selector}`);
+    }
+    return { readOnly, working };
   }
-  await working.press("Enter");
+  const manager = await checkSources("#connections-list");
+  await manager.working.press("Enter");
   await locate("#snapshot-open-design").click();
   await locate("#snapshot-design-editor").fill("CREATE TABLE notes (\n  id INTEGER PRIMARY KEY,\n  title TEXT NOT NULL,\n  body TEXT\n)");
   await locate("#snapshot-design-save").click();
@@ -257,7 +263,14 @@ async function populated(page, view) {
   await expect(locate("#snapshot-open-design")).toBeFocused();
   await importRows();
   await locate("#snapshot-back").click();
-  await locate("#snapshot-list").getByRole("button", { name: /^Inspect Archive.*Snapshot · Generation 1$/ }).click();
+  const saved = locate("#workspaces-list").getByRole("button", { name: /^Open saved diagram Notes, sqlite · Working copy/i });
+  await expect(saved).toBeVisible();
+  await saved.press("Enter");
+  await expect(locate("#snapshot-title")).toHaveText("Notes");
+  await locate("#snapshot-back").click();
+  await expect(saved).toBeVisible();
+  const picker = await checkSources("#workspace-sources");
+  await picker.readOnly.press("Enter");
   await locate("#snapshot-query").click();
   await page.getByRole("textbox", { name: "Query · main" })
     .fill("SELECT title FROM notes WHERE id = (SELECT max(id) FROM notes)");

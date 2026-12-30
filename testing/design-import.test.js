@@ -70,7 +70,7 @@ async function mount(t, viewport = desktop) {
     window.opened = [];
     const picker = window.picker = createWorkspacePicker({
       api, state, signal: new AbortController().signal, openDialog: createDialogFocusController().open,
-      openConnections() {}, loadConnections() {}, snapshots: { refresh() {} }, working: { refresh() {} },
+      openConnections() {}, loadConnections() {}, snapshots: { refresh() {} }, working: { actions() {} },
       navigationIssue: () => window.block,
       flushLayoutBeforeTransition: async () => {
         if (window.duringFlush) window.block = "Table draft pending";

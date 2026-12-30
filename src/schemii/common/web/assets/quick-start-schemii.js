@@ -4,7 +4,7 @@ const target = name => name ? ` data-quick-start-target="${name}"` : "";
 const icon = (name, label, action = "") => `<span class="qs-s-icon" data-qs-icon="${name}" title="${label}"${target(action)}>${ICONS[name]}</span>`;
 const field = (label, value, action = "", className = "") => `<span class="qs-s-field ${className}"${target(action)}><small>${label}</small><b>${value}</b></span>`;
 const button = (label, action = "", primary = false) => `<span class="qs-s-button${primary ? " primary" : ""}"${target(action)}>${label}</span>`;
-const top = (workspace, action = "") => `<header class="qs-s-top"><span class="qs-s-brand"><span class="qs-s-brand-mark"><i></i><i></i><i></i></span><strong>Schemii</strong></span><span class="qs-s-workspace">${workspace}</span><span class="qs-s-top-actions">${icon("database", "PostgreSQL connections", action === "connection" ? "connections" : "")}${icon("workspaces", "Workspaces", action === "workspace" ? "workspaces" : "")}${icon("add", "New workspace")}${icon("refresh", "Refresh live catalog")}${icon("save", "Save layout")}</span></header>`;
+const top = (workspace, action = "") => `<header class="qs-s-top"><span class="qs-s-brand"><span class="qs-s-brand-mark"><i></i><i></i><i></i></span><strong>Schemii</strong></span><span class="qs-s-workspace">${workspace}</span><span class="qs-s-top-actions">${icon("database", "Connections", action === "connection" ? "connections" : "")}${icon("workspaces", "Workspaces", action === "workspace" ? "workspaces" : "")}${icon("add", "New workspace")}${icon("refresh", "Refresh live catalog")}${icon("save", "Save layout")}</span></header>`;
 const layers = (active = "Tables", actions = []) => `<nav class="qs-s-layers">${["Tables", "Views", "SQL"].map((label, index) => `<span class="${active === label ? "active " + label.toLowerCase() : ""}"${target(actions[index])}>${ICONS[label === "Tables" ? "tables" : label === "Views" ? "views" : "sql"]}${label}</span>`).join("")}</nav>`;
 const rail = items => items.length ? `<aside class="qs-s-rail">${items.map(([iconName, label, action]) => icon(iconName, label, action)).join("")}</aside>` : "";
 const shell = ({ workspace = "No workspace open", action, layer = "Tables", layerActions, tools = [], body = "", overlay = "", className = "" }) => `<div class="qs-s-app ${className}">${top(workspace, action)}<div class="qs-s-main">${layers(layer, layerActions)}${rail(tools)}<div class="qs-s-canvas">${body}</div>${overlay}</div></div>`;
@@ -15,7 +15,7 @@ const bookstoreWorkspace = "schemii_test.bookstore";
 const connectionScene = shell({
   action: "connection",
   body: `<div class="qs-s-empty"><strong>Open a workspace</strong><span>Start a design, import a schema or open a managed file.</span></div>`,
-  overlay: `<div class="qs-s-connect-manager">${miniDialog("PostgreSQL", "Connections", `<div class="qs-s-manager-head"><span class="qs-s-count-empty">0 connections</span><span class="qs-s-count-saved">1 connection</span>${button("New connection", "new-connection", true)}</div><div class="qs-s-connection-item"><strong>Mercury Books</strong><span>schemii@postgres:5432/schemii_test</span>${button("Test", "test-connection")}<em>Saved</em></div>`, "", "qs-s-connections-dialog")}</div>
+  overlay: `<div class="qs-s-connect-manager">${miniDialog("Saved sources", "Connections", `<div class="qs-s-manager-head"><span class="qs-s-count-empty">0 connections</span><span class="qs-s-count-saved">1 connection</span>${button("New connection", "new-connection", true)}</div><div class="qs-s-connection-item"><strong>Mercury Books</strong><span>POSTGRESQL · postgres:5432 · schemii_test</span>${button("Test", "test-connection")}<em>Saved</em></div>`, "", "qs-s-connections-dialog")}</div>
     <div class="qs-s-connect-editor">${miniDialog("PostgreSQL target", "New connection", `${field("Connection name", '<span class="qs-s-placeholder">e.g. Production</span><span class="qs-s-filled">Mercury Books</span>', "connection-name")}${field("Host", "postgres")}${field("Port", "5432")}${field("Database", "schemii_test")}${field("Username", "schemii")}${field("Password", "••••••••")}${field("SSL mode", "Disable")}${field("Connect timeout (seconds)", "10")}`, button("Save connection", "save-connection", true), "qs-s-editor-dialog")}</div>`,
   className: "qs-s-connect",
 });
@@ -81,7 +81,7 @@ export const guide = {
       scene: connectionScene,
       states: ["manager", "editor", "named", "saved", "tested"],
       actions: [
-        { target: "connections", label: "PostgreSQL connections", caption: "Open Connections from the top bar.", state: "manager" },
+        { target: "connections", label: "Connections", caption: "Open Connections from the top bar.", state: "manager" },
         { target: "new-connection", label: "New connection", caption: "Create a reusable PostgreSQL target.", state: "editor" },
         { target: "connection-name", label: "Connection name", caption: "Enter the connection details, including its database and credentials.", state: "named" },
         { target: "save-connection", label: "Save connection", caption: "Save the connection profile on this server.", state: "saved" },
@@ -94,7 +94,7 @@ export const guide = {
     {
       title: "Create the right workspace",
       text: "In Workspaces, find New workspace and choose a saved connection by name and engine. For this PostgreSQL example, choose Mercury Books, select bookstore under Schema and choose Open schema.",
-      tip: "Choose a snapshot or working copy to open its diagram. Use File diagrams to reopen saved diagrams and Working copies to browse rows. Choose Local design to start without a database.",
+      tip: "Choose a snapshot or working copy to open its diagram. Reopen a diagram from Saved designs, or choose Browse rows on a working copy. Choose Local design to start without a database.",
       scene: workspaceScene,
       states: ["library", "connection", "namespace", "opened"],
       actions: [

@@ -1,14 +1,14 @@
 import { element, formatTimestamp, replace } from "#common/dom.js";
 import { snapshotApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { diagramInventory, grantedDiagram, linkedProfile, matchesDiagram, sourceLabels, validDiagram, validDiagramProfile } from "./workspace-state.js";
+import { diagramInventory, grantedDiagram, linkedProfile, matchesDiagram, validDiagram, validDiagramProfile } from "./workspace-state.js";
 import { bindWorkingReview, reviewWorkingDesign } from "./snapshot-review.js";
 import { bindWorkingChanges, workspaceReview } from "./working-changes.js";
 import { createSnapshotDiagram } from "./snapshot-diagram.js";
 import { bindSnapshotDesign, createSnapshotDesign } from "./snapshot-design.js";
 import { bindSnapshotReads } from "./snapshot-reads.js";
-import { createIconButton } from "#common/ui.js";
-import { sourceCaption } from "./workspace-sources.js";
+import { createIconButton, createIconElement } from "#common/ui.js";
+import { sourceCaption, sourceDescriptions } from "./workspace-sources.js";
 
 const comparisonLabels = new Map([
   ["current", "Saved schema matches the current source."],
@@ -227,10 +227,7 @@ const progress = {
 export function snapshotStatus(state) {
   if (state.busy) return progress[state.busy];
   if (state.blocked || (!state.view && state.notice)) return state.notice;
-  if (!state.view && !state.profiles.length && !state.workspaces.length) return "No diagrams available.";
-  if (!state.view) return state.profiles.length
-    ? "Open a saved diagram or inspect a profile to save its schema."
-    : "No live profiles available. Open a saved diagram or reload to reconnect.";
+  if (!state.view) return "Return to Workspaces to choose a source or open a saved diagram.";
   const warnings = state.view.catalog.warnings?.length;
   const status = comparisonLabels.get(state.comparison) || (!state.live
     ? comparisonLabels.get("unavailable") : "Saved diagram · Current schema not checked.");
@@ -242,61 +239,48 @@ export function snapshotStatus(state) {
   ].filter(Boolean).join(" ");
 }
 
-function renderList(list, state, session, askConfirmation) {
-  replace(list);
-  for (const [label, entries] of [["Saved diagrams", state.workspaces], ["Available profiles", state.profiles]]) {
-    if (!entries.length) continue;
-    const display = sourceLabels(entries);
-    list.append(element("h3", { className: "ui-eyebrow", text: label }));
-    for (const entry of entries) {
-      const revoked = entry.access === "revoked";
-      const saved = state.workspaces === entries;
-      const card = element("article", { className: "manager-card" });
-      const copy = element("div");
-      const actions = element("div", { className: "manager-actions ui-action-group end wrap" });
-      const title = revoked ? "Access revoked" : display(entry);
-      const mode = revoked ? "" : sourceCaption(entry);
-      copy.append(element("strong", { text: title }), element("small", {
-        text: revoked ? `Saved diagram · ${entry.id}`
-          : [mode, saved ? formatTimestamp(entry.updatedAt) : entry.namespace,
-            saved && entry.fingerprint.slice(0, 12)].filter(Boolean).join(" · "),
-      }));
-      if (!revoked) {
-        const command = saved ? "Open" : "Inspect";
-        const open = element("button", { type: "button", className: "ui-button compact", text: command,
-          attrs: { "aria-label": `${command} ${title}, ${mode}` } });
-        open.addEventListener("click", () => session.open(entry));
-        actions.append(open);
-      }
-      if (saved) {
-        const remove = createIconButton({ icon: "delete", className: "compact danger",
-          label: revoked ? `Delete revoked diagram ${entry.id}` : `Delete saved diagram ${title}`, tooltip: null });
-        const pending = workspaceReview(state.actorId, entry);
-        remove.disabled = Boolean(pending);
-        if (pending) copy.append(element("small", { text: pending.reviewId && !revoked
-          ? "Pending change · Open the diagram and choose Check outcome." : pending.warning }));
-        remove.addEventListener("click", () => askConfirmation({
-          title: revoked ? "Delete revoked diagram?" : "Delete saved diagram?",
-          message: `${revoked ? entry.id : [title, mode, entry.fingerprint.slice(0, 12)].join(" · ")}. This removes your saved catalog, layout and personal design. The source database stays intact.`,
-          label: "Delete diagram", callback: () => session.remove(entry),
-        }));
-        actions.append(remove);
-      }
-      card.append(copy, actions);
-      list.append(card);
+export function savedDiagramRows(state, open, remove, confirm) {
+  const labels = sourceDescriptions(state.workspaces.filter(grantedDiagram));
+  return state.workspaces.map(entry => {
+    const revoked = entry.access === "revoked";
+    const label = labels.get(entry.id);
+    const title = revoked ? "Access revoked" : label.name;
+    const source = revoked ? entry.id : `${label.engine} · ${label.source} · ${entry.fingerprint.slice(0, 12)}`;
+    const summary = element("div", { className: "workspace-summary" }, [
+      element("strong", { text: title }), element("span", { text: source }),
+      element("small", { text: revoked ? "Saved diagram" : `Saved diagram · ${formatTimestamp(entry.updatedAt)}` }),
+    ]);
+    const actions = element("div", { className: "workspace-actions" });
+    const target = `${title}, ${source}`;
+    if (!revoked) {
+      const button = element("button", { type: "button", className: "ui-button compact", text: "Open",
+        attrs: { "aria-label": `Open saved diagram ${target}`, "aria-haspopup": "dialog" } });
+      button.addEventListener("click", () => open(entry));
+      actions.append(button);
     }
-  }
-  if (!state.busy && !list.childElementCount && !state.notice) {
-    list.append(element("p", { text: "No saved diagrams or granted profiles are available." }));
-  }
+    const discard = createIconButton({ icon: "delete", className: "compact danger",
+      label: revoked ? `Delete revoked diagram ${entry.id}` : `Delete saved diagram ${target}`, tooltip: "Delete diagram" });
+    const pending = workspaceReview(state.actorId, entry);
+    discard.disabled = Boolean(pending);
+    if (pending) summary.append(element("small", { text: pending.reviewId && !revoked
+      ? "Pending change · Open the diagram and choose Check outcome." : pending.warning }));
+    discard.addEventListener("click", () => confirm({
+      title: revoked ? "Delete revoked diagram?" : "Delete saved diagram?",
+      message: `${target}. This removes your saved catalog, layout and personal design. The source database stays intact.`,
+      label: "Delete diagram", callback: () => remove(entry),
+    }));
+    actions.append(discard);
+    const icon = createIconElement("database");
+    icon.classList.add("ui-leading-icon");
+    const card = element("article", { className: "workspace-row connected" }, [icon, summary, actions]);
+    return { id: entry.id, card, text: `${target} Saved diagram` };
+  });
 }
 
-export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant }) {
+export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant, onInventory }) {
   const get = id => document.getElementById(`snapshot-${id}`);
   const manager = document.getElementById("workspaces-dialog");
-  const entry = document.getElementById("open-snapshots");
   const dialog = get("dialog");
-  const list = get("list");
   const query = get("query");
   let diagram = null;
   let clearConfirmation = null;
@@ -334,7 +318,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
     const visible = view && !blocked && busy !== "verify";
     const designing = Boolean(state.designOpen && visible && !document.hidden);
     const drafts = state.design?.drafts.size;
-    if (!view && clearConfirmation) {
+    if (!view && clearConfirmation && (dialog.open || !state.workspaces.length)) {
       clearConfirmation();
       document.getElementById("confirm-dialog").close();
     }
@@ -347,7 +331,11 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
     } else if (origin && !visible) reads.pause();
     const data = Boolean(origin && visible);
     const resuming = data && get("data").hidden && get("data-title").textContent;
-    entry.hidden = session.ended || (!dialog.open && !state.profiles.length && !state.workspaces.length && !state.notice);
+    if (!dialog.open || session.ended) {
+      const entries = manager.open && !session.ended && !busy
+        ? savedDiagramRows(state, showSaved, session.remove, confirmSnapshot) : [];
+      onInventory({ entries, busy: Boolean(busy), message: busy ? progress[busy] : state.notice });
+    }
     dialog.classList.toggle("has-diagram", Boolean(view));
     get("title").textContent = visible ? view.workspace.name : "Database diagrams";
     get("generation").textContent = visible ? sourceCaption(view.workspace) : "Managed files";
@@ -355,7 +343,7 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
     get("reload").hidden = Boolean(view && state.live) && !blocked;
     get("reload").disabled = Boolean(busy);
     get("back").hidden = !view;
-    get("back").title = data || state.designOpen ? "Back to diagram" : "Back to diagrams";
+    get("back").title = data || state.designOpen ? "Back to diagram" : "Back to workspaces";
     get("back").setAttribute("aria-label", get("back").title);
     get("back").disabled = get("close").disabled = busy === "save" || busy === "designSave" || busy === "remove";
     get("toolbar").hidden = data || designing;
@@ -375,10 +363,6 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
     design.render({ ...state, notice }, designing);
     review(state, designing);
     changes.render();
-    list.hidden = Boolean(view);
-    list.inert = Boolean(busy);
-    if (dialog.open && !session.ended && !view && !blocked) renderList(list, state, session, confirmSnapshot);
-    else replace(list);
     if (visible && !diagram) diagram = createSnapshotDiagram(session.move, showData);
     if (!view || (visible && !state.designOpen)) diagram?.show(view);
     diagram?.setLive(browse);
@@ -449,20 +433,19 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
 
   window.addEventListener("schemii:sessionchange", endSession);
   window.addEventListener("schemii:logout", endSession);
-  function show(profile) {
-    if (dialog.open || session.ended) return;
+  function showSaved(entry) {
+    if (!manager.open || dialog.open || document.hidden || session.ended
+        || session.state.busy || !session.state.workspaces.includes(entry)) return;
     openDialog(dialog);
-    if (profile) session.inspect(profile);
-    else render(session.state);
+    session.open(entry);
   }
-  entry.addEventListener("click", () => show());
-  get("reload").addEventListener("click", session.verify);
+  get("reload").addEventListener("click", () => session.state.view ? session.verify() : close());
   get("open-design").addEventListener("click", () => {
     if (dialog.open && !document.hidden && !origin) session.openDesign();
   });
   query.addEventListener("click", () => showData(query));
   get("back").addEventListener("click", () => {
-    if (get("data").hidden && !session.state.designOpen) leave(session.refresh);
+    if (get("data").hidden && !session.state.designOpen) close();
     else returnToDiagram();
   });
   get("close").addEventListener("click", close);
@@ -475,10 +458,11 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
     if (!manager.open || document.hidden) session.close();
-    else if (!session.state.workspaces.length && !session.state.profiles.length) session.refresh();
-    else replace(list);
+    else session.refresh();
   });
-  manager.addEventListener("close", () => { if (!manager.open && !dialog.open) session.close(); });
+  manager.addEventListener("close", () => {
+    if (!manager.open && !dialog.open && session.state.busy !== "remove") session.close();
+  });
   document.addEventListener("visibilitychange", () => {
     if (!dialog.open) return;
     if (document.hidden) {
@@ -492,8 +476,13 @@ export function bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAss
     session.close();
   });
   return {
-    refresh(sources) { if (!dialog.open) return session.refresh(sources); },
-    inspect: show, close: dismiss,
+    refresh(sources) { if (!dialog.open && session.state.busy !== "remove") return session.refresh(sources); },
+    inspect(profile) {
+      if (dialog.open || session.ended || session.state.busy === "remove") return;
+      openDialog(dialog);
+      session.inspect(profile);
+    },
+    close: dismiss,
     get isOpen() { return dialog.open; },
     get hasDraft() { return session.state.dirty || reads.hasDraft || changes.dirty || Boolean(session.state.design?.drafts.size); },
   };

@@ -285,7 +285,10 @@ const tableBrowser = createTableBrowser({
 });
 
 const working = bindWorkingData({ openDialog, askConfirmation });
-const snapshots = bindSnapshotWorkspaces({ openDialog, askConfirmation, workingAssistant: assistant.working });
+const snapshots = bindSnapshotWorkspaces({
+  openDialog, askConfirmation, workingAssistant: assistant.working,
+  onInventory: inventory => picker.renderDiagrams(inventory),
+});
 const picker = createWorkspacePicker({
   api, signal, state, openDialog, askConfirmation, showToast, errorToast, snapshots, working,
   openWorkspace, flushLayoutBeforeTransition, navigationIssue: () => session.navigationIssue(),
@@ -297,7 +300,8 @@ const connections = createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation, showToast, errorToast,
   flushLayoutBeforeTransition, invalidateActiveCatalog: () => session.invalidateActiveCatalog(),
   loadActiveDesign, openWorkspace, deleteWorkspaceRecord: picker.deleteWorkspaceRecord,
-  renderWorkspaceConnectionOptions: picker.renderWorkspaceConnectionOptions, renderSqlTarget: sqlConsole.renderSqlTarget,
+  working, openWorkspaces: picker.openWorkspaces, renderWorkspaceConnectionOptions: picker.renderWorkspaceConnectionOptions,
+  renderSqlTarget: sqlConsole.renderSqlTarget,
 });
 const impact = createDesignImpactController({
   api, state, elements, tableEditor, openDialog, askConfirmation,

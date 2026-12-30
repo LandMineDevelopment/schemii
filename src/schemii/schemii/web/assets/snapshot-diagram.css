@@ -20,9 +20,6 @@
   border-bottom: 1px solid var(--line);
 }
 #snapshot-status { flex: 1; color: var(--muted); font-size: var(--ui-type-label); line-height: 1.45; }
-#snapshot-list h3 { margin: 12px 0; color: var(--muted); }
-#snapshot-list h3:not(:first-child) { margin-top: 24px; }
-#snapshot-list small { overflow-wrap: anywhere; }
 #snapshot-diagram { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
 #snapshot-diagram[data-right-pane-state="expanded"] { --inspector-inset: var(--inspector-width); }
 #snapshot-diagram .canvas-hint { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -61,7 +58,6 @@
   #snapshot-status { order: 1; flex-basis: 100%; max-height: 4.5em; overflow-y: auto; }
   #snapshot-diagram .diagram-controls { gap: 2px; padding-inline: 4px; }
   #snapshot-explore, #snapshot-overview { padding-inline: 6px; }
-  #snapshot-list .manager-card { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 360px) {
   #snapshot-explore .ui-leading-icon, #snapshot-overview .ui-leading-icon { display: none; }

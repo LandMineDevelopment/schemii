@@ -49,12 +49,15 @@ function workspaceSource({ profile, database, namespace, mode, available, action
     canBrowse, allowRowUpdates: canBrowse && permits("update_row"), canCheckOutcome: canCheckOutcome === true };
 }
 
+// Pending save receipts remain checkable even when a working copy is offline.
+export function hasWorkingData(item) {
+  return item.mode === "read_write" && typeof item.actorId === "string" && Boolean(item.actorId)
+    && (item.canBrowse || item.canCheckOutcome);
+}
+
 export function workspaceDiscovery({ actorId, connections: descriptions }) {
   const connections = descriptions.map(item => workspaceSource(item, actorId)).filter(Boolean);
-  // Pending save receipts remain checkable even when a working copy is offline.
-  const working = typeof actorId === "string" && actorId
-    ? connections.filter(item => item.mode === "read_write" && (item.canBrowse || item.canCheckOutcome)) : [];
-  return { actorId, connections, working };
+  return { actorId, connections, working: connections.filter(hasWorkingData) };
 }
 
 export function sourceCaption({ backend, mode, generation }) {
