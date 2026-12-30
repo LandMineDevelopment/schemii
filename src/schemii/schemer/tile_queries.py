@@ -209,7 +209,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if selection is not None and not drill_available:
         _problem(DRILL_LIMIT if sources else "Choose drill-through detail columns in the tile editor first.")
     components = drill_components(original.named_measure, grouped=bool(tile.dimensions)) if drill_available else []
-    time_kind = time_source(tile, catalog, model.definition)
+    time_kind = time_source(tile, catalog, model.definition, original.named_measure)
     if selection is None:
         original.metadata["drillAvailable"] = drill_available
         if components:

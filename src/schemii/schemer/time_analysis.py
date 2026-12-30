@@ -8,6 +8,7 @@ from sqlglot import exp
 from schemii.common.api.errors import ApiProblem
 from schemii.common.backends.adapter import AnalyticsDialect
 from schemii.schemer.dashboard_models import DashboardTile, TimeAnalysis
+from schemii.schemoo.calculations import NUMERIC_FAMILIES, ResolvedMeasure
 from schemii.schemoo.catalog import ModelCatalog
 from schemii.schemoo.models import ModelDefinition
 from schemii.schemoo.query import GeneratedQuery, bind
@@ -49,49 +50,69 @@ def source_type(
             )
         return source_type(catalog, definition, node.derivation.source, column)
     details = catalog.columns[node.table][column]
-    family = (
-        "numeric"
-        if details.family in {"integer", "numeric", "float"}
-        else details.family
-    )
+    family = "numeric" if details.family in NUMERIC_FAMILIES else details.family
     return family, details.data_type
+
+
+def _invalid_time(message: str) -> ApiProblem:
+    return ApiProblem(422, "invalid_time_analysis", message)
 
 
 def time_source(
     tile: DashboardTile,
     catalog: ModelCatalog,
     definition: ModelDefinition,
+    named: ResolvedMeasure | None = None,
 ) -> str | None:
     analysis = tile.time_analysis
     if not analysis:
         return None
     family, kind = source_type(catalog, definition, analysis.table, analysis.column)
     if family not in {"date", "timestamp"}:
-        raise ApiProblem(
-            422,
-            "invalid_time_analysis",
-            "Time analysis requires a date or timestamp dimension.",
-        )
-    if analysis.comparison != "none" or analysis.running_total:
+        raise _invalid_time("Time analysis requires a date or timestamp dimension.")
+    if tile.measure:
+        # The planner has proved the pinned fact, live input type, permitted
+        # dimensions and non-multiplying paths against this readable catalog.
+        if not named or named.calculations:
+            raise _invalid_time(
+                "Choose a saved base measure. Calculations cannot be grouped by calendar period."
+            )
+        fact = named.fact
+        if fact["input"]["family"] not in NUMERIC_FAMILIES:
+            raise _invalid_time(
+                "Calendar grouping requires a saved measure with a numeric input."
+            )
+        time = fact.get("timeField")
+        if time and (time["table"], time["column"]) != (
+            analysis.table,
+            analysis.column,
+        ):
+            raise _invalid_time("Choose the time field designated by this measure.")
+        if analysis.running_total and fact["additivity"] != "additive":
+            raise _invalid_time(
+                "Running totals require a sum or count marked additive."
+            )
+    elif analysis.comparison != "none" or analysis.running_total:
         for field in tile.measures:
             family, _ = source_type(catalog, definition, field.table, field.column)
             if (
                 field.aggregate not in {"count", "count_distinct"}
                 and family != "numeric"
             ):
-                raise ApiProblem(
-                    422,
-                    "invalid_time_analysis",
-                    "Comparisons and running totals require numeric measures.",
+                raise _invalid_time(
+                    "Comparisons and running totals require numeric measures."
                 )
     return kind
 
 
 def validate_time_analysis(
-    tile: DashboardTile, catalog: ModelCatalog, definition: ModelDefinition
+    tile: DashboardTile,
+    catalog: ModelCatalog,
+    definition: ModelDefinition,
+    named: ResolvedMeasure | None = None,
 ) -> None:
     """Reject unsupported calendar settings when saving, before a user runs the tile."""
-    kind = time_source(tile, catalog, definition)
+    kind = time_source(tile, catalog, definition, named)
     if kind is not None and tile.time_analysis is not None:
         analysis = tile.time_analysis
         bucket_expression(
@@ -114,7 +135,7 @@ def bucket_expression(
             week_start=analysis.week_start,
         )
     except ValueError as error:
-        raise ApiProblem(422, "invalid_time_analysis", str(error)) from error
+        raise _invalid_time(str(error)) from error
 
 
 def bucket_value(
@@ -145,9 +166,7 @@ def bucket_value(
 def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) -> None:
     analysis = tile.time_analysis
     if analysis is None:
-        raise ApiProblem(
-            422, "invalid_time_analysis", "Choose a time field for this analysis."
-        )
+        raise _invalid_time("Choose a time field for this analysis.")
     time_index = next(
         i
         for i, field in enumerate(tile.dimensions)
@@ -200,7 +219,7 @@ def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) 
         )
     metadata: list[dict[str, Any]] = []
     numeric = plan.dialect.exact_numeric
-    for i in range(len(tile.measures)):
+    for i in range(tile.measure_count):
         index = len(tile.dimensions) + i
         calculations: list[tuple[str, str, exp.Expression]] = []
         if analysis.comparison != "none":
@@ -257,6 +276,10 @@ def compile_time_analysis(tile: DashboardTile, plan: GeneratedQuery, kind: str) 
         [value.as_(label, quoted=True) for value, label in zip(projection, labels)],
     )
     plan.select = result
+    if plan.named_measure:
+        plan.metadata["grain"] = f"Grouped by calendar {analysis.granularity}" + (
+            " and the other displayed dimensions" if partitions else ""
+        )
     plan.metadata.update(
         timeAnalysis=analysis.model_dump(mode="json", by_alias=True),
         computedOutputs=metadata,

@@ -105,7 +105,8 @@ def validate_dashboard(services, owner, body):
         if tile.measure:
             selections = validation_selections(prompts, body, tile)
             explore = tile_report_query(body, tile, selections).explore
-            validate_output(saved, tile, explore, model.definition)
+            original = validate_output(saved, tile, explore, model.definition)
+            validate_time_analysis(tile, catalog, model.definition, original.named_measure)
             continue
         if tile.measures:
             explore = ExploreState(root=definition.root, fields=tile.dimensions + tile.measures,
