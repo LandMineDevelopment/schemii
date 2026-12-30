@@ -3,10 +3,11 @@ import { confirmAction } from '#common/confirmation.js';
 import { fieldLabel } from '#model/model-columns.js';
 import { modelSelect } from '#model/select.js';
 import { visibleMeasures } from './dashboard-state.js';
+import { modelLink } from './metric-handoff.js';
 
 // The saved definition stays in the author context. The tile owns only the
 // reference, even while the model has moved on and the author is repairing it.
-export function measurePicker(tile, model, catalog, selected, render) {
+export function measurePicker(tile, model, catalog, selected, render, canOpenModel) {
   const available = visibleMeasures(model);
   if (!available.length && !tile.measure) return null;
   const labels = available.map(item => item.label);
@@ -52,6 +53,7 @@ export function measurePicker(tile, model, catalog, selected, render) {
       note('This tile applies its required filters even when they are off elsewhere. Offer them in the dashboard filters so viewers can enter values.');
     }
   }
+  if (canOpenModel && tile.measure) section.append(element('p', { className: 'hint' }, [modelLink(model.id)]));
   return section;
 
   async function choose(id) {

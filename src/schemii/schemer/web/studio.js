@@ -8,17 +8,22 @@ import { currentAccount, canAccessProduct, canAuthor } from '#common/accounts-se
 import { initializeUi } from '#common/ui.js';
 import { installProductNavigation } from '#common/product-navigation.js';
 import { createProductAssistant } from '#common/model-assistant.js';
+import { parseTileLink } from '#model/dashboard-link.js';
+import { reviewMetric } from './metric-handoff.js';
 
 const $ = id => document.getElementById(id), API = '/api/v1/schemer/dashboards';
 const session = new AbortController();
 const message = text => { $('notice').textContent = text; };
-let library = [], libraryRequest, author = false, modelAuthor = false;
+let library = [], libraryRequest, author = false, modelAuthor = false, editor;
 
 const sessionActions = { API, signal: session.signal, message, revoke };
 const viewer = createDashboardViewer({
   ...sessionActions, renderAccess, changed, cleared,
   access: () => ({ author, modelAuthor }),
-  bindEditor: report => bindDashboardEditor({ ...sessionActions, report, created, removed }),
+  bindEditor(report) {
+    editor = bindDashboardEditor({ ...sessionActions, report, created, removed, canOpenModel: () => modelAuthor });
+    return editor;
+  },
 });
 const { openDashboard, clearView, retryMessage } = viewer;
 
@@ -28,6 +33,8 @@ function renderAccess() {
   for (const id of ['create-dashboard', 'welcome-create']) $(id).hidden = !author || !modelAuthor;
   for (const id of ['rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'add-tile', 'manage-dashboard-filters', 'update-dashboard-model', 'review-dashboard-model']) $(id).hidden = !permissions.edit;
   document.querySelector('.model-link').hidden = !modelAuthor;
+  $('review-dashboard-model').target = '_blank';
+  $('review-dashboard-model').rel = 'noopener';
   if (!author) {
     $('empty-dashboard').querySelector('small').textContent = 'YOUR REPORT LIBRARY';
     $('empty-dashboard').querySelector('h1').textContent = 'Reports shared with you';
@@ -83,11 +90,11 @@ function changed(next, opened = false) {
   else if (opened) library.push(summaryOf(next));
   renderLibrary();
 }
-function created(saved) {
+function created(saved, onOpen) {
   if (libraryRequest) void readLibrary();
   library.push(summaryOf(saved));
   renderLibrary(saved.id);
-  return openDashboard(saved.id, false, saved.name);
+  return openDashboard(saved.id, false, { savedName: saved.name, onOpen });
 }
 async function removed(item) {
   clearView();
@@ -160,11 +167,42 @@ async function readLibrary(selectFirst = false) {
     retryMessage(error.busy ? 'Dashboard library is busy.' : 'Could not load dashboards.', () => readLibrary(selectFirst), host);
   } finally { if (libraryRequest === controller) libraryRequest = null; }
 }
+async function startFromExplore(account, hash) {
+  // Consume this request once. A reload or a library navigation must never
+  // replay it or pick the first dashboard as a fallback.
+  const ambiguous = location.search;
+  history.replaceState(null, '', '/schemer');
+  void readLibrary();
+  let choice;
+  try {
+    const link = parseTileLink(ambiguous ? '' : hash);
+    choice = await reviewMetric(link, account, session.signal);
+  } catch (error) { message(error.message); return; }
+  if (session.signal.aborted) return;
+  if (!choice) return message('Tile setup canceled. Your Explore draft stays in Schemoo.');
+  if (viewer.dashboard || viewer.opening || viewer.dirty || viewer.saving || document.querySelector('dialog[open]')) {
+    return message('Finish your current changes, then start again from Explore.');
+  }
+  if (!choice.dashboardId) return editor.createWithMetric(choice);
+  await openDashboard(choice.dashboardId, false, { onOpen: () => editor.startMetric(choice) });
+}
+
+// Following a fragment in an already open tab must not replace its draft.
+window.addEventListener('hashchange', () => {
+  if (!location.hash.startsWith('#tile')) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  message('Open the tile link in a new tab to keep your current dashboard changes.');
+}, { signal: session.signal });
+
 async function initialize() {
   try {
     const account = await currentAccount();
     if (session.signal.aborted) return;
     author = canAuthor(account); modelAuthor = canAccessProduct(account, 'schemoo'); renderAccess();
+    if (location.hash.startsWith('#tile')) {
+      await startFromExplore(account, location.hash);
+      return;
+    }
     const selected = new URLSearchParams(location.search).get('dashboard');
     // A deep link is authoritative. Its paired read need not wait for the list.
     if (selected) void openDashboard(selected);

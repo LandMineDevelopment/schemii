@@ -8,7 +8,7 @@ from schemii.schemoo.models import ExploreState, ModelScope, ScopeSelection
 from schemii.schemoo.prototype import resolve_parameter
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
-from .dashboard_validation import dashboard_scope, selected_option, tile_selections, validate_inline_measure, validate_output
+from .dashboard_validation import dashboard_scope, maximum_tiles, selected_option, tile_selections, validate_inline_measure, validate_output
 from .impact_models import ImpactRequest, ModelImpact
 from .model_impact import review_model
 from .time_analysis import validate_time_analysis
@@ -67,7 +67,7 @@ def _validate_selections(scopes: dict[str, ModelScope], selections: dict[str, Sc
 
 
 def validate_dashboard(services, owner, body):
-    maximum = min(20, services.admin_config.console.maximum_statements_per_run)
+    maximum = maximum_tiles(services)
     if len(body.tiles) > maximum:
         raise ApiProblem(422, "dashboard_tile_execution_limit",
                          f"A dashboard can contain at most {maximum} tiles in one retained execution.",

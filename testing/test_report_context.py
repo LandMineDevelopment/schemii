@@ -12,6 +12,7 @@ class ReportContextTest(unittest.TestCase):
         self,
     ):
         services, principal = Mock(), Mock(user_id="author")
+        services.admin_config.console.maximum_statements_per_run = 3
         profile = services.connections.get.return_value
         profile.id = "sqlite_" + "1" * 32
         profile.name = "Archive"
@@ -37,6 +38,7 @@ class ReportContextTest(unittest.TestCase):
                 patch.object(routes, "viewer_scopes", return_value=[]),
             ):
                 context = routes.dashboard_context("notes", Mock(), principal)
+                self.assertEqual(context.get("maximumTiles"), 3 if edit else None)
                 self.assertEqual(
                     context["model"].get("connectionName"), "Archive" if edit else None
                 )

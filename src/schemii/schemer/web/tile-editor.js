@@ -16,7 +16,7 @@ function icon(name, label, onClick, disabled = false) {
   const button = createIconButton({ icon: name, label, className: 'ui-button' }); button.onclick = onClick; button.disabled = disabled; return button;
 }
 export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, step = 1, total = 1, onNext,
-  saveLabel = 'Apply & run', exposed, focusAfterSave }) {
+  saveLabel = 'Apply & run', exposed, focusAfterSave, canOpenModel }) {
   const current = structuredClone(tile);
   current.selections ||= {};
   current.detailFields ||= [];
@@ -183,7 +183,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
         const picker = measurePicker(current, model, catalog, selected, () => {
           render();
           focusPicker(body.querySelector('.tile-measure') || body.querySelector('[data-field-list=measures]'));
-        });
+        }, canOpenModel);
         if (picker) body.append(picker);
         if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, allowed, limit));
         if (!current.measure) body.append(fieldList('Measures', 'measures', true));

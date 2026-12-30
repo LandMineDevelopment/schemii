@@ -25,6 +25,9 @@
 .measure-choice { display: flex; align-items: center; gap: 6px; margin: 8px 0; }
 .measure-choice > :first-child { flex: 1; min-width: 0; }
 #measure-preview p { margin: 5px 0; }
+.dashboard-action { margin: 0 0 12px; }
+.dashboard-action button { width: 100%; min-height: 40px; }
+.dashboard-action svg { width: 16px; height: 16px; }
 .measure-plan {
   margin-bottom: 10px;
   border-left: 3px solid var(--preview-path);

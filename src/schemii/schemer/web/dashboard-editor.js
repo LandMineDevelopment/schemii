@@ -2,12 +2,14 @@ import { lockForSave } from './save-dialog.js';
 import { lostAccess } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
+import { currentAccount } from '#common/accounts-session.js';
 import { createIconButton } from '#common/ui.js';
 import { confirmAction } from '#common/confirmation.js';
 import { modelSelect, disposeSelects } from '#model/select.js';
 import { newTile, dashboardUpdate, modelRevisionPatch, needsTileRepair } from './dashboard-state.js';
 import { openDashboardRepair, reviewingDashboard } from './dashboard-repair.js';
 import { openTileEditor } from './tile-editor.js';
+import { checkAuthor, metricTile } from './metric-handoff.js';
 
 const $ = id => document.getElementById(id);
 function closeButton(label, close) {
@@ -21,7 +23,7 @@ function requiredSelections(source, values = {}) {
     .map(s => [s.id, structuredClone(values[s.id])]));
 }
 
-export function bindDashboardEditor({ API, signal, report, message, revoke, created, removed }) {
+export function bindDashboardEditor({ API, signal, report, message, revoke, created, removed, canOpenModel }) {
   const { checkLeave, beginSave, modelNeedsUpdate, stopRuns, runAll, renderTiles } = report;
 
   async function persistDashboard(original, patch, signal) {
@@ -66,12 +68,44 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     });
   }
 
-  function needsUpdate() {
+  function needsUpdate(afterReview = '') {
     if (!modelNeedsUpdate()) return false;
     const button = $('update-dashboard-model');
-    message(`Choose “${button.textContent}” to repair tiles and update the dashboard together.`);
+    message(`Choose “${button.textContent}” to repair tiles and update the dashboard together.${afterReview}`);
     button.focus();
     return true;
+  }
+  function hasRoom() {
+    const limit = report.maximumTiles;
+    if (report.dashboard.tiles.length < limit) return true;
+    message(Number.isInteger(limit) ? `This dashboard is full (${limit} ${limit === 1 ? "tile" : "tiles"} maximum). Choose another dashboard or remove a tile.`
+      : 'Reload the dashboard to check its tile limit.');
+    return false;
+  }
+  async function startMetric({ ownerId, link }) {
+    const { dashboard, model, catalog, editVersion } = report;
+    const current = () => !signal.aborted && dashboard === report.dashboard && model === report.model;
+    // Opening the destination may have waited for tab visibility or a manual Retry.
+    try {
+      checkAuthor(await currentAccount(), ownerId);
+    } catch (error) {
+      if (current()) message(error.message);
+      return;
+    }
+    if (!current()) return;
+    if (editVersion !== report.editVersion) return message('Finish your filter changes, then start again from Explore.');
+    if (!report.editable || dashboard?.ownerId !== ownerId || !canOpenModel()) {
+      return message('You need edit access to this dashboard and its model to start a tile.');
+    }
+    if (report.saving || document.querySelector('dialog[open]')) return message('Finish editing, then start again from Explore.');
+    if (dashboard.modelId !== link.modelId) return message('This dashboard uses a different model. Start again from Explore.');
+    if (needsUpdate(' Then start the tile again from Explore.')) return;
+    if (!hasRoom()) return;
+    try {
+      const tile = metricTile(link, model, catalog);
+      $('add-tile').focus();
+      editTile(tile);
+    } catch (error) { message(error.message); }
   }
   function editTile(tile) {
     const { model, dashboard } = report;
@@ -95,6 +129,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
       if (signal.aborted || dashboard !== report.dashboard || model !== report.model) return;
       openTileEditor({
         tile: queue[index], model, catalog: report.catalog, onLoadDomain: report.loadDomainOptions,
+        canOpenModel: canOpenModel(),
         step: index + 1, total: queue.length, ...options,
         onNext: edited => {
           edits.push(edited);
@@ -117,7 +152,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     } catch (error) { if (report.dashboard) message(error.message); }
   }
   async function duplicateTile(tile) {
-    if (report.saving || !report.editable || needsUpdate()) return;
+    if (report.saving || !report.editable || needsUpdate() || !hasRoom()) return;
     try {
       const copied = { ...structuredClone(tile), id: crypto.randomUUID(), title: `${tile.title.slice(0, 120)} copy` };
       if (await update({ tiles: [...report.dashboard.tiles, copied] }) !== report.dashboard) return;
@@ -140,11 +175,11 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     });
   }
 
-  async function dashboardDialog(mode = 'create') {
+  async function dashboardDialog(mode = 'create', metric) {
     if (report.saving || !checkLeave()) return;
     if (mode !== 'create' && needsUpdate()) return;
     let modelList;
-    if (mode === 'create') {
+    if (mode === 'create' && !metric) {
       const saving = beginSave();
       try {
         modelList = (await requestJson('/api/v1/schemoo/models', { signal: saving.signal })).models;
@@ -155,7 +190,7 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
     }
     const title = mode === 'rename' ? 'Rename dashboard' : mode === 'duplicate' ? 'Duplicate dashboard' : 'Create dashboard';
     const dialog = element('dialog', { className: 'ui-dialog dashboard-dialog', attrs: { 'aria-label': title } });
-    let modelId = mode === 'create' ? '' : report.dashboard.modelId;
+    let modelId = mode === 'create' ? metric?.link.modelId || '' : report.dashboard.modelId;
     const name = element('input', { attrs: { 'aria-label': 'Dashboard name', maxlength: 128, placeholder: 'e.g. Workforce overview' } }); name.value = mode === 'rename' ? report.dashboard.name : mode === 'duplicate' ? `${report.dashboard.name.slice(0, 120)} copy` : '';
     const error = element('p', { className: 'error-message', attrs: { role: 'alert' } });
     const body = element('div', { className: 'dialog-form' }, [element('label', { className: 'stack' }, ['Dashboard name', name])]);
@@ -169,7 +204,10 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
       return !invalid;
     }
     name.oninput = () => { if (invalid) validate(); };
-    if (mode === 'create') body.append(modelSelect('Schemoo model', modelList.map(m => [m.id, m.name]), '', value => {
+    if (metric) body.append(element('p', { className: 'hint',
+      text: `Creates an empty dashboard for ${metric.modelName} v${metric.link.measure.modelRevision}. Configure your tile next. Set dashboard filters separately.`,
+      attrs: { style: 'overflow-wrap: anywhere' } }));
+    else if (mode === 'create') body.append(modelSelect('Schemoo model', modelList.map(m => [m.id, m.name]), '', value => {
       modelId = value;
       if (invalid) validate();
     }), element('p', { className: 'hint', text: 'Every tile uses this model. Required filters become shared dashboard slicers.' }));
@@ -187,20 +225,28 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
         } else {
           const source = mode === 'duplicate' ? report.model : await requestJson(`/api/v1/schemoo/models/${modelId}`, { signal });
           if (signal.aborted || !dialog.open) return;
+          if (metric) {
+            metricTile(metric.link, source);
+            checkAuthor(await currentAccount(), metric.ownerId);
+            if (signal.aborted || !dialog.open) return;
+          }
           saved = await requestJson(API, { method: 'POST', body: { name: name.value.trim(), modelId, modelRevision: source.revision,
             optionalFilters: mode === 'duplicate' ? report.dashboard.optionalFilters || [] : [],
-            selections: mode === 'duplicate' ? report.dashboard.selections : requiredSelections(source, source.explore?.selections),
+            selections: mode === 'duplicate' ? report.dashboard.selections : metric ? {} : requiredSelections(source, source.explore?.selections),
             tiles: mode === 'duplicate' ? report.dashboard.tiles : [] } });
           if (signal.aborted || !dialog.open) return;
         }
-        dialog.close();
-        if (mode !== 'rename') await created(saved);
+        dialog.close('saved');
+        if (mode !== 'rename') await created(saved, metric ? () => startMetric(metric) : undefined);
       } catch (failure) { error.textContent = failure.message; }
       finally { pending = false; unlock(); }
     };
     dialog.append(element('header', { className: 'ui-dialog__head' }, [element('h2', { text: title }), closeButton('Close dashboard dialog', () => { if (!pending) dialog.close(); })]), body, element('footer', { className: 'ui-dialog__actions' }, [error, submit]));
     dialog.oncancel = event => { if (pending) event.preventDefault(); };
-    dialog.onclose = () => { disposeSelects(dialog); dialog.remove(); };
+    dialog.onclose = () => {
+      disposeSelects(dialog); dialog.remove();
+      if (metric && dialog.returnValue !== 'saved' && !signal.aborted) message('Dashboard creation canceled. Start again from Explore.');
+    };
     document.body.append(dialog); dialog.showModal(); name.focus();
   }
 
@@ -268,8 +314,10 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
   $('rename-dashboard').addEventListener('click', () => dashboardDialog('rename'), { signal });
   $('duplicate-dashboard').addEventListener('click', () => dashboardDialog('duplicate'), { signal });
   $('delete-dashboard').addEventListener('click', deleteDashboard, { signal });
-  $('add-tile').addEventListener('click', () => editTile(newTile()), { signal });
+  $('add-tile').addEventListener('click', () => { if (report.dashboard && hasRoom()) editTile(newTile()); }, { signal });
   $('manage-dashboard-filters').addEventListener('click', manageDashboardFilters, { signal });
   $('update-dashboard-model').addEventListener('click', updateDashboardModel, { signal });
-  return { update, get reviewing() { return reviewingDashboard(); }, tiles: { edit: editTile, move: moveTile, duplicate: duplicateTile, remove: deleteTile } };
+  return { update, startMetric, createWithMetric: metric => dashboardDialog('create', metric),
+    get reviewing() { return reviewingDashboard(); },
+    tiles: { edit: editTile, move: moveTile, duplicate: duplicateTile, remove: deleteTile } };
 }

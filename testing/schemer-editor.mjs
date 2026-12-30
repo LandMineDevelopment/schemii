@@ -41,7 +41,7 @@ async function response(route, path) {
   }
   if (path.endsWith('/context')) {
     if (blocked) return route.fulfill({ status: viewer ? 404 : 503, json: { error: { message: 'Cannot load.' } } });
-    return ok({ dashboard: path.endsWith('/b/context') ? created : dashboard, model, catalog,
+    return ok({ maximumTiles: 20, dashboard: path.endsWith('/b/context') ? created : dashboard, model, catalog,
       permissions: { edit: !viewer, drill: false, export: false } });
   }
   if (path.endsWith('/executions/stream')) return route.fulfill({ body: '{"type":"start","tiles":[]}' });
