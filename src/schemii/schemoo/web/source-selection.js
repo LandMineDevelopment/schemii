@@ -12,10 +12,10 @@ const count = (n, unit) => `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
 
 // The library owns the inspection and write. This step owns only the choices
 // from that one snapshot. Searching and moving between levels retain them.
-export function sourceSelection({ catalog, name, source, onBack, onCreate }) {
+export function sourceSelection({ catalog, name, source, initialSelection, onBack, onCreate }) {
   const available = inspectSelection(catalog);
-  const selection = new Map();
-  if (!available.problem) {
+  const selection = initialSelection ?? new Map();
+  if (!initialSelection && !available.problem) {
     for (const table of available.tables) selection.set(table.name, allFields(table));
   }
   const host = element("section", { className: "source-selection", attrs: { "aria-label": "Choose tables and fields" } });
@@ -54,7 +54,7 @@ export function sourceSelection({ catalog, name, source, onBack, onCreate }) {
   }
 
   function goBack() {
-    if (!table) return onBack();
+    if (!table) return onBack(selection);
     table = null;
     search.value = previous.query;
     render(previous.limit, previous.matches);
