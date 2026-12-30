@@ -15,13 +15,15 @@ def _group(keys: tuple[str, ...], operation: str, enabled: bool = True) -> exp.S
     if enabled:
         query.select(aggregate(exp.column("v"), operation).as_("metric"), copy=False)
     if keys:
+        query.select(exp.Literal.number(1).as_("present"), copy=False)
         query.group_by(*columns, copy=False)
     return query
 
 
 def _count(relation: str, name: str) -> exp.Subquery:
-    # COUNT(DISTINCT axis) would silently drop the NULL group.
-    count = exp.Count(this=exp.Star()).as_(name)
+    # An explicit presence column counts NULL groups without requiring a
+    # table-only read of a derived relation under column-level authorization.
+    count = exp.Count(this=exp.column("present")).as_(name)
     return exp.select(count).from_(exp.table_(relation)).subquery(name + "_count")
 
 
@@ -32,7 +34,7 @@ def _occupied(options: PivotOptions) -> exp.Select:
         exp.column("r", table="row_groups"),
         exp.column("c", table="col_groups"),
         exp.column("metric", table="cells").as_("v"),
-        exp.Literal.number(1).as_("present"),
+        exp.column("present", table="cells"),
     ).from_(exp.table_("cells"))
     for relation, key, enabled in (
         ("row_groups", "r", options.row_totals),

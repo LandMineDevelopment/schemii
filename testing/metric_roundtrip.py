@@ -229,6 +229,12 @@ def preview(viewer, path, body):
         and end == {"type": "end"}
     )
     assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "trend", "matrix", "relative"]
+    for event in events:
+        if event["type"] == "error":
+            code = event.get("code")
+            if code in {"invalid_pivot_result", "pivot_too_large", "snapshot_denied", "snapshot_limit"}:
+                print("Metric preview refused:", code, file=sys.stderr, flush=True)
+            raise AssertionError("Expected all five previews")
     assert len(events) == 2 * len(start["tiles"])
     for index, tile in enumerate(start["tiles"]):
         page, done = events[2 * index : 2 * index + 2]
