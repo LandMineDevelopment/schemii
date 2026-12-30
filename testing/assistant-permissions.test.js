@@ -117,9 +117,10 @@ async function exercise(page, product, width) {
   const first = dialog.locator(".permission-row select").first();
   const count = product === "schemer" ? "7 of 7 actions configured" : "7 of 8 actions configured";
   const capture = async name => {
-    if (!process.env.SCHEMII_PERMISSION_EVIDENCE) return;
-    mkdirSync(".schemii/permissions", { recursive: true, mode: 0o700 });
-    await page.screenshot({ path: `.schemii/permissions/${product}-${width}-${name}.png`, animations: "disabled" });
+    const directory = process.env.SCHEMII_SCREENSHOTS;
+    if (!directory) return;
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    await page.screenshot({ path: `${directory}/${product}-${width}-${name}.png`, animations: "disabled" });
   };
   async function openPermissions(pointer = false) {
     if (pointer) await permissions.click();
