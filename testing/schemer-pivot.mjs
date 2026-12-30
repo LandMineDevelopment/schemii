@@ -78,7 +78,8 @@ async function routeReport(route, path) {
   const { plan, rows } = selection ? { plan: { drill: true, pivotScope: mode === 'wrongScope' ? 'grand' : selection.pivotScope, outputLabels: ['Order ID'] }, rows: [[18]] } : projection(tile);
   const frames = [{ type: 'start', snapshotAt: '2026-10-08T14:00:00Z', tiles: [{ tileId, plan }] }];
   if (mode === 'oversize') {
-    frames.push({ type: 'error', tileId, message: 'Too many pivot columns. Narrow your filters.' });
+    frames.push({ type: 'error', tileId, code: 'pivot_too_large',
+      message: 'Filter this pivot to at most 100 rows, 32 columns and 1000 cells.' });
   } else {
     frames.push({ type: 'rows', tileId, columns: plan.outputLabels.map(name => ({ name })), rows },
       { type: 'complete', tileId, rowCount: rows.length, limitReached: !selection && mode === 'partial' });
@@ -267,9 +268,10 @@ await offlineReport(routeReport, async page => {
   await press('Close expanded tile');
   mode = 'oversize';
   await press('Refresh dashboard');
-  await expect(card).toContainText('Refresh failed · stale preview');
+  await expect(card).toContainText('Filter this pivot to at most 100 rows, 32 columns and 1000 cells.');
+  await expect(card.locator('table')).toHaveCount(0);
   await card.press('Enter');
-  await expect(dialog).toContainText('Narrow your filters');
+  await expect(dialog).toContainText('Filter this pivot to at most 100 rows, 32 columns and 1000 cells.');
   await expect(grid).toHaveCount(0);
   await press('Close expanded tile');
   mode = 'empty';

@@ -164,7 +164,7 @@ export class ResultCache {
   fail(error) {
     this.failure = error;
     this.loading = this.hasMore = this.complete = false;
-    if (lostAccess(error) || staleReport(error) || error.code === 'invalid_pivot_result') this.clearRows();
+    if (lostAccess(error) || staleReport(error) || ['invalid_pivot_result', 'pivot_too_large'].includes(error.code)) this.clearRows();
     else if (error.status >= 400 && error.status < 500) this.dropPreview();
     this.error = error.message + (this.rows.length ? ' Partial result.' : '');
   }
