@@ -228,7 +228,7 @@ def _dashboard_summary(bundle, *, with_fields=False):
     elif dashboard.optional_filters or with_fields:
         model = load_model(bundle.services, bundle.owner, dashboard.model_id, dashboard.model_revision)
         scopes = model.definition.scopes
-    if file_target(bundle.binding) or bundle.dashboard.has_named_measures:
+    if file_target(bundle.binding) or bundle.dashboard.has_named_measures or bundle.dashboard.has_comparisons:
         result = context(bundle, bundle.owner, dashboard.id)
     else:
         result = {"dashboard": _json(dashboard), "permissions": bundle.permissions}
@@ -410,7 +410,7 @@ def _execute(current, owner, dashboard_id, parsed):
     if name == "update_dashboard":
         if not current.permissions["edit"]:
             raise ApiProblem(403, "report_action_forbidden", "Only this dashboard's author can edit it.")
-        if current.dashboard.has_named_measures:
+        if current.dashboard.has_named_measures or current.dashboard.has_comparisons:
             raise ApiProblem(422, "report_action_forbidden", "Open the dashboard to edit this report.")
         args = DashboardUpdate.model_validate(args.model_dump())
         if args.model_id != current.dashboard.model_id:

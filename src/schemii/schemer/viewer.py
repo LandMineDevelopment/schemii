@@ -9,8 +9,9 @@ import secrets
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.catalog import source_issues, source_token
 from schemii.schemoo.api_errors import api_errors
-from schemii.schemoo.service import document, load_model, model_catalog
-from .tile_queries import DashboardPlanning
+from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
+from .tile_measures import measure_fields, validation_selections
+from .tile_queries import DashboardPlanning, plan_tile_output, tile_report_query
 
 
 # A refresh hint, never an authorization token. A restart safely resets local choices.
@@ -209,7 +210,8 @@ def readable_fields(definition, catalog):
 def viewer_dashboard(services, actor, dashboard):
     """Use one current grant-scoped catalog for both the dashboard and assistant controls."""
     model = load_model(services, actor, dashboard.model_id)
-    catalog = model_catalog(services, actor, model, fresh=True, require_readable=dashboard.has_named_measures)
+    catalog = model_catalog(services, actor, model, fresh=True,
+                            require_readable=dashboard.has_named_measures or dashboard.has_comparisons)
     return project_viewer_dashboard(model, dashboard, catalog)
 
 
@@ -229,6 +231,26 @@ def project_viewer_dashboard(model, dashboard, catalog):
             allowed is None or (field.table, field.column) in allowed
         )
 
+    # A reference is report content. Prove its KPI against this viewer's
+    # catalog, including hidden saved-measure inputs, before exposing it.
+    planner = None
+    if dashboard.has_comparisons and model.revision == dashboard.model_revision:
+        planner = QueryPlanner(catalog, model.definition, model.catalog_fingerprint, model_revision=model.revision)
+
+    def comparison(tile):
+        if not tile.comparison or not planner:
+            return None
+        try:
+            selections = validation_selections(scopes, dashboard, tile)
+            explore = tile_report_query(dashboard, tile, selections).explore
+            plan = plan_tile_output(planner, tile, explore, bounded=True)
+            measure_fields(plan, tile, catalog, model.definition)
+        except ApiProblem as error:
+            if error.status_code != 422:
+                raise
+            return None  # Leave per-tile diagnostics to the authorized execution.
+        return tile.comparison
+
     # Keep tile IDs and titles for per-tile errors even when all fields are unavailable.
     tiles = [
         tile.model_copy(
@@ -237,6 +259,7 @@ def project_viewer_dashboard(model, dashboard, catalog):
                 "selections": {},
                 "dimensions": [field for field in tile.dimensions if readable(field)],
                 "measure": None,
+                "comparison": comparison(tile),
                 "measures": [field for field in tile.measures if readable(field)],
                 "detail_fields": [
                     field for field in tile.detail_fields if readable(field)

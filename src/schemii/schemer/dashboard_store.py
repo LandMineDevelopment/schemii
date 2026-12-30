@@ -48,14 +48,19 @@ def _update(current, request):
         raise DashboardConflictError(current.revision)
     if current.model_id != request.model_id:
         raise ValueError("A dashboard cannot switch models. Create a new dashboard instead.")
-    pinned = {tile.id for tile in current.tiles if tile.measure}
-    removed = pinned.difference(tile.id for tile in request.tiles)
-    if sorted(removed) != sorted(request.removed_measure_tile_ids):
-        raise DashboardConflictError(current.revision, "Reload the dashboard and explicitly confirm removed measure tiles.")
-    if any(tile.id in pinned and "measure" not in tile.model_fields_set for tile in request.tiles):
-        raise DashboardConflictError(current.revision, "Reload the dashboard and explicitly select or clear each saved measure.")
+    # Check the original field presence before serialization drops explicit nulls.
+    incoming = {tile.id: tile.model_fields_set for tile in request.tiles}
+    for field, label, removed in (
+        ("measure", "measure", request.removed_measure_tile_ids),
+        ("comparison", "KPI comparison", request.removed_comparison_tile_ids),
+    ):
+        configured = {tile.id for tile in current.tiles if getattr(tile, field) is not None}
+        if sorted(configured - incoming.keys()) != sorted(removed):
+            raise DashboardConflictError(current.revision, f"Reload the dashboard and explicitly confirm removed {label} tiles.")
+        if any(field not in incoming[key] for key in configured & incoming.keys()):
+            raise DashboardConflictError(current.revision, f"Reload the dashboard and explicitly select or clear each saved {label}.")
     return Dashboard.model_validate({**current.model_dump(),
-        **request.model_dump(exclude={"expected_revision", "removed_measure_tile_ids"}),
+        **request.model_dump(exclude={"expected_revision", "removed_measure_tile_ids", "removed_comparison_tile_ids"}),
         "revision": current.revision + 1, "updated_at": datetime.now(timezone.utc)})
 
 

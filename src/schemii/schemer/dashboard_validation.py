@@ -21,10 +21,10 @@ def tile_scope(scope):
     )
 
 
-def validate_output(planner, tile, explore):
+def validate_output(planner, tile, explore, definition):
     """Compile a grouped output and its contributor fields at the same grain."""
     original = plan_tile_output(planner, tile, explore, bounded=True)
-    measures = measure_fields(original, tile)
+    measures = measure_fields(original, tile, planner.catalog, definition)
     if tile.kind != "detail" and tile.detail_fields:
         plan_drill_fields(planner, explore, original, tile.drill_sources(measures))
     return original

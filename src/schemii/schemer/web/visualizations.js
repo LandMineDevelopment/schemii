@@ -6,6 +6,7 @@ import { chartPreview } from './chart-preview.js';
 import { timeSeries } from './time-analysis.js';
 import { completeDrillRoles, isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
+import { compareKpi, comparisonSummary } from './kpi-comparison.js';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
 const numeric = value => value !== null && value !== '' && Number.isFinite(Number(value));
@@ -67,10 +68,14 @@ function chartNavigation(viewport) {
 
 function kpiMessage(tile, result, count) {
   if (result.error) return result.error;
+  if (result.failure || result.stale) return 'The KPI is out of date. Refresh to try again.';
   if (result.limitReached || result.visualTruncated) return 'The preview was truncated. Refresh to get a complete KPI.';
   if (result.loading || result.hasMore) return 'Waiting for the complete KPI…';
   if (!result.complete) return 'The KPI is incomplete. Refresh to try again.';
   if (result.plan?.scalar !== true || !isKpiMeasure(tile, count)) return kpiGuidance;
+  if (tile.comparison && Boolean(tile.measure) !== Boolean(result.plan.measure)) {
+    return 'The result does not match this KPI. Refresh the dashboard.';
+  }
   if (!result.rows.length) return '';
   if (result.rows.length > 1 || result.cachedRows > 1 || result.columns.length > 1 || result.rows[0]?.length > 1) {
     return 'This result contains more than one value. Use an aggregation report to see all groups.';
@@ -171,11 +176,15 @@ function drawPlot(host, tile, result, view, options, series) {
   }
   const chartMark = chartNavigation(compact ? null : host);
   if (tile.kind === 'kpi') {
+    const raw = result.rows[0][0], name = result.columns[0].name;
+    const comparison = tile.comparison && compareKpi(raw, tile.comparison);
     // Text extrema and exact decimal strings must retain their original digits.
-    const raw = result.rows[0][0];
-    const text = typeof raw === 'number' ? format(raw) : label(raw);
-    const value = element('div', { className: 'kpi-value' }, [element('strong', { text }), element('span', { text: result.columns[0].name })]);
-    chartMark(value, 'View contributing records', drill(result.rows[0], 0)); host.append(value); return;
+    const text = tile.comparison ? comparison?.actual ?? (raw === null ? 'NULL' : 'Unavailable')
+      : typeof raw === 'number' ? format(raw) : label(raw);
+    const value = element('div', { className: 'kpi-value' }, [element('strong', { text }), element('span', { text: name })]);
+    chartMark(value, tile.comparison ? `View contributing records for ${name}, ${text}` : 'View contributing records', drill(result.rows[0], 0));
+    host.append(tile.comparison ? comparisonSummary(value, tile.comparison, comparison) : value);
+    return;
   }
   if (tile.timeAnalysis && options.length > 1) {
     const select = element('select', { attrs: { 'aria-label': 'Displayed time measure' } });

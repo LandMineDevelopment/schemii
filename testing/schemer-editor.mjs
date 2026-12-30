@@ -31,8 +31,11 @@ async function response(route, path) {
     const payload = route.request().postDataJSON();
     updates.push(payload);
     await new Promise(resolve => { held = resolve; });
-    const { removedMeasureTileIds, ...saved } = structuredClone(payload);
-    for (const tile of saved.tiles) if (tile.measure === null) delete tile.measure;
+    const { removedMeasureTileIds, removedComparisonTileIds, ...saved } = structuredClone(payload);
+    for (const tile of saved.tiles) {
+      if (tile.measure === null) delete tile.measure;
+      if (tile.comparison === null) delete tile.comparison;
+    }
     Object.assign(dashboard, saved, { revision: dashboard.revision + 1 });
     return ok(dashboard);
   }
@@ -57,7 +60,7 @@ await offlineReport(response, async page => {
   async function finishSave() {
     const busy = page.locator('dialog[aria-busy=true]');
     await expect(busy).toBeVisible();
-    await expect(busy.locator('input:enabled, button:enabled')).toHaveCount(0);
+    await expect(busy.locator('input:enabled, button:enabled, select:enabled')).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(busy).toContainText('Saving…');
     await expect.poll(() => typeof held).toBe('function');
@@ -171,6 +174,36 @@ await offlineReport(response, async page => {
   assert.deepEqual(dashboard.tiles, repaired);
   await expect(update).toBeHidden();
 
+  const kind = page.getByRole('combobox', { name: 'Compare with' });
+  const direction = page.getByRole('combobox', { name: 'Favorable direction' });
+  const value = page.getByLabel('Baseline value');
+  const alert = page.locator('.tile-editor [role=alert]');
+  await button('Edit Spend').press('Enter');
+  await kind.selectOption('baseline');
+  await value.fill('1,000');
+  await button('Apply & run').press('Enter');
+  await expect(alert).toContainText('decimal');
+  assert.equal(held, null);
+  await value.fill('-9007199254740993.250');
+  await expect(alert).toContainText('higher or lower');
+  await direction.selectOption('lower');
+  await expect(alert).toBeEmpty();
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  assert.deepEqual(dashboard.tiles[1].comparison, { kind: 'baseline', favorable: 'lower', value: '-9007199254740993.250' });
+  await button('Edit Spend').press('Enter');
+  await choose('Analytics view', 'Aggregation report');
+  await expect(page.locator('.tile-editor .ui-dialog__actions .primary')).toBeDisabled();
+  await page.locator('.ui-confirmation').getByText('Cancel').click();
+  await expect(page.getByRole('combobox', { name: 'Analytics view' })).toHaveValue('KPI');
+  await expect(value).toHaveValue('-9007199254740993.250');
+  await kind.selectOption('');
+  await expect(direction).toHaveCount(0);
+  await button('Apply & run').press('Enter');
+  await finishSave();
+  assert.equal(updates.at(-1).tiles[1].comparison, null);
+  assert.equal(dashboard.tiles[1].comparison, undefined);
+
   await button('Rename dashboard').click();
   await page.getByLabel('Dashboard name').fill('Current dashboard');
   await button('Save name').click();
@@ -229,6 +262,10 @@ await offlineReport(response, async page => {
   await page.getByLabel('Tile title').fill('Total sales');
   await choose('Analytics view', 'KPI');
   await choose('Saved measure', 'Net sales');
+  await kind.selectOption('target');
+  await page.getByLabel('Target value').fill('1250.50');
+  await direction.selectOption('higher');
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/comparison-editor-desktop.png' });
   await button('Apply & run').press('Enter');
   await finishSave();
   assert.deepEqual(dashboard.tiles[0], pinned);
@@ -268,12 +305,18 @@ await offlineReport(response, async page => {
   await expect(page.locator('.tile-editor [role=alert]')).toContainText('Choose a saved measure again');
   assert.equal(updates.length, before);
   await choose('Saved measure', 'Recognized sales');
+  await expect(page.getByLabel('Target value')).toHaveValue('1250.50');
+  await expect(direction).toHaveValue('higher');
+  await page.locator('.kpi-settings').scrollIntoViewIfNeeded();
+  assert.ok(await page.locator('.tile-editor-body').evaluate(el => el.scrollWidth <= el.clientWidth));
+  if (process.argv[2]) await page.screenshot({ path: process.argv[2] + '/comparison-editor-phone.png' });
   await apply.press('Enter');
   await review.getByRole('button', { name: 'Update to v3' }).press('Enter');
   await finishSave();
   assert.equal(updates.length, before + 1);
   assert.equal(dashboard.modelRevision, 3);
   assert.deepEqual(dashboard.selections, prompt);
+  assert.deepEqual(dashboard.tiles[1].comparison, { kind: 'target', favorable: 'higher', value: '1250.50' });
   for (const tile of dashboard.tiles) assert.deepEqual(tile.measure, { id: 'sales', modelRevision: 3 });
 
   await button('Edit Status').press('Enter');
@@ -299,6 +342,7 @@ await offlineReport(response, async page => {
   await expect(page.locator('.ui-confirmation')).toHaveCount(0);
   assert.equal(updates.length, before + 3);
   assert.deepEqual(updates.at(-1).removedMeasureTileIds, [removing]);
+  assert.deepEqual(updates.at(-1).removedComparisonTileIds, [removing]);
   assert.deepEqual(updates.at(-1).tiles.map(tile => tile.id), [pinned.id]);
   await page.setViewportSize({ width: 1440, height: 900 });
   console.log('Saved measures, prompts, date compatibility, guarded reselection, clear and atomic removal passed.');

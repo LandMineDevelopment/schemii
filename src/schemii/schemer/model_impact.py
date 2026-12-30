@@ -66,7 +66,7 @@ def _tile(analysis, dashboard, tile, prompts, shared):
         )
     if review.can_plan and prompts is not None:
         try:
-            original = validate_output(analysis.planner, tile, query)
+            original = validate_output(analysis.planner, tile, query, analysis.definition)
         except ApiProblem as error:
             if error.code == "invalid_tile_drill":
                 review.add(

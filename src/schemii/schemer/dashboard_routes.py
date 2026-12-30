@@ -12,7 +12,7 @@ from .dashboard_validation import dashboard_scope, tile_scope, validate_inline_m
 from .impact_models import ImpactRequest, ModelImpact
 from .model_impact import review_model
 from .time_analysis import validate_time_analysis
-from .tile_measures import validation_selections
+from .tile_measures import measure_fields, validation_selections
 from .tile_queries import plan_tile_output, tile_report_query
 from .viewer import viewer_dashboard, viewer_scopes
 from .access import available_dashboards, owned_report_services, prepare_dashboard
@@ -90,7 +90,8 @@ def validate_dashboard(services, owner, body):
     if not body.tiles:
         return
     named = body.has_named_measures
-    catalog = model_catalog(services, owner, model, fresh=named, require_readable=named)
+    readable = named or body.has_comparisons
+    catalog = model_catalog(services, owner, model, fresh=readable, require_readable=readable)
     # Legacy inline tiles may refer to unfinished model scopes. A saved
     # measure must prove its actual membership and grain before publication.
     definition = model.definition.model_copy(update={"scopes": []})
@@ -106,12 +107,13 @@ def validate_dashboard(services, owner, body):
         if tile.measure:
             selections = validation_selections(prompts, body, tile)
             explore = tile_report_query(body, tile, selections).explore
-            validate_output(saved, tile, explore)
+            validate_output(saved, tile, explore, model.definition)
             continue
         if tile.measures:
             explore = ExploreState(root=definition.root, fields=tile.dimensions + tile.measures,
                                    reportFilters=tile.report_filters, limit=tile.limit)
-            plan_tile_output(planner, tile, explore, bounded=True)
+            original = plan_tile_output(planner, tile, explore, bounded=True)
+            measure_fields(original, tile, catalog, definition)
         if tile.detail_fields:
             planner.plan(ExploreState(root=definition.root, fields=tile.detail_fields,
                                       reportFilters=tile.report_filters, limit=tile.limit))

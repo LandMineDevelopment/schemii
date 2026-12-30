@@ -4,8 +4,9 @@ from dataclasses import dataclass
 
 from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.calculation_queries import calculation_operands
-from schemii.schemoo.calculations import NUMERIC_FAMILIES, ResolvedMeasure
+from schemii.schemoo.calculations import ResolvedMeasure
 from schemii.schemoo.models import ScopeSelection, SelectedField
+from .time_analysis import source_type
 
 _PROMPT_OPERANDS: dict[str, str | int | bool] = {
     "integer": 0,
@@ -26,19 +27,19 @@ def _field(measure: dict) -> SelectedField:
     )
 
 
-def measure_fields(plan, tile):
-    """Only approved input fields participate in the drill column budget."""
+def measure_fields(plan, tile, catalog, definition):
+    """Check the output type and return only approved inputs for the drill budget."""
     named = plan.named_measure
-    if not named:
-        return tile.measures
-    if (
-        tile.kind in {"bar", "line", "donut"}
-        and not named.calculations
-        and named.fact["aggregate"] in {"min", "max"}
-        and named.fact["input"]["family"] not in NUMERIC_FAMILIES
-    ):
-        raise ApiProblem(422, "invalid_dashboard", "Charts require numeric measures.")
-    return [_field(measure) for measure in named.components]
+    fields = [_field(measure) for measure in named.components] if named else tile.measures
+    if named and named.calculations:
+        return fields  # Calculations always produce a number or NULL.
+    if tile.comparison or (named and tile.kind in {"bar", "line", "donut"}):
+        field = fields[0]
+        if (field.aggregate not in {"count", "count_distinct"}
+                and source_type(catalog, definition, field.table, field.column)[0] != "numeric"):
+            message = "KPI comparisons require a numeric measure." if tile.comparison else "Charts require numeric measures."
+            raise ApiProblem(422, "invalid_dashboard", message)
+    return fields
 
 
 @dataclass(frozen=True)
