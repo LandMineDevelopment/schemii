@@ -4,6 +4,7 @@ import csv
 import json
 import sys
 from contextlib import closing
+from decimal import Decimal
 from functools import partial
 from math import isclose
 from secrets import token_urlsafe
@@ -278,7 +279,8 @@ def march_contributors(viewer, path, body):
               "Units · Change (%)", "Units · Running total"]
     feb, mar = download(viewer, path, body, labels)
     assert feb[0] == "2024-02-01" and mar[0] == "2024-03-01"
-    assert list(map(float, mar[1:])) == [9, 1, 8, 800, 10]
+    # Managed CSV protects numeric-looking text, including exact decimals.
+    assert [Decimal(value.removeprefix("'")) for value in mar[1:]] == [9, 1, 8, 800, 10]
     point = dict(dimensions=[dict(DAY, value=mar[0])], measureIndex=0)
     drill = dict(body, selection=point)
     rows = download(viewer, path, drill, ["Fact.region", "Fact.units", "Fact.visits"])
