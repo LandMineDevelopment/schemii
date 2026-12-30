@@ -19,32 +19,69 @@ from ..rendering import (
 from ..statements import Statement, checked_script
 
 
+class StandaloneDefaultError(DesignValidationError):
+    """Keep the handoff reason separate from the public SQL export diagnostic."""
+
+    def __init__(self, path: str, reason: str, message: str) -> None:
+        self.reason = reason
+        super().__init__(message, details={"object": path, "operation": "sql_export"})
+
+
 def _require_standalone_default(path: str, default: str | None) -> None:
     if default is None:
         return
     try:
         sequence = uses_sequence(default)
     except ValueError as error:
-        raise DesignValidationError(
+        raise StandaloneDefaultError(
+            path, "unverified_default",
             f"Cannot export standalone SQL for {path}. The default could not be "
             "parsed to verify its sequence prerequisites.",
-            details={"object": path, "operation": "sql_export"},
         ) from error
     if sequence:
-        raise DesignValidationError(
+        raise StandaloneDefaultError(
+            path, "external_sequence",
             f"Cannot export standalone SQL for {path}. The nextval default needs "
             "an external sequence whose definition and ownership are not in the design. "
             "Export JSON to keep the original default.",
-            details={"object": path, "operation": "sql_export"},
         )
 
 
-def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
+def _check_routine_order(dependencies: Dependencies) -> None:
+    """Standalone creation has no preinstalled local routines to rely on."""
+    content = dependencies.content
+    positions = {f.id: i for i, f in enumerate(content.functions)}
+    # Views and triggers follow all routines. Domains, inline expressions
+    # and indexes precede them. Routine declarations keep authored order.
+    after = {v.id for v in content.views} | {t.id for t in content.triggers}
+    for owner, uses in dependencies.objects.items():
+        if not uses.routines or owner in after:
+            continue
+        for callee in sorted(uses.routines):
+            if positions[callee] >= positions.get(owner, -1):
+                name = content.functions[positions[callee]].name
+                raise DesignValidationError(
+                    f"Cannot create {uses.path}. It calls {name} before that "
+                    "function is available. Export JSON to preserve the design.",
+                    details={"object": uses.path, "code": "unsupported_dependency"},
+                )
+
+
+def creation_sql(
+    dependencies: Dependencies, include_drops: bool, *, order: list[str] | None = None
+) -> str:
     content = dependencies.content
     namespace = dependencies.namespace
     dependencies.prepare_sql()
+    _check_routine_order(dependencies)
     tables, columns = table_maps(content)
     statements: list[Statement] = []
+
+    def create(owner: str, statement: Statement) -> None:
+        statements.append(statement)
+        if order is not None:
+            order.append(owner)
+
     types = sorted(content.types, key=lambda item: dependencies.type_order[item.name])
     ordered_tables = sorted(
         content.tables, key=lambda item: dependencies.table_order[item.name]
@@ -118,7 +155,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
 
     for design_type in types:
         _require_standalone_default(design_type.name, design_type.default_expression)
-        statements.append(
+        create(
+            design_type.id,
             Statement(
                 "type",
                 f"types.{design_type.name}",
@@ -131,7 +169,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             _require_standalone_default(
                 f"{table.name}.{column.name}", column.default_expression
             )
-        statements.append(
+        create(
+            table.id,
             Statement(
                 "table",
                 f"tables.{table.name}",
@@ -142,7 +181,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
         )
 
     for relationship in content.relationships:
-        statements.append(
+        create(
+            relationship.id,
             Statement(
                 "relationship",
                 f"relationships.{relationship.name}",
@@ -152,7 +192,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
 
     for table in ordered_tables:
         for index in table.indexes:
-            statements.append(
+            create(
+                index.id,
                 Statement(
                     "index",
                     f"tables.{table.name}.indexes.{index.name}",
@@ -163,7 +204,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             )
 
     for routine in content.functions:
-        statements.append(
+        create(
+            routine.id,
             Statement(
                 routine.kind,
                 f"functions.{routine.name}",
@@ -171,7 +213,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             )
         )
     for view in views:
-        statements.append(
+        create(
+            view.id,
             Statement(
                 view.kind,
                 f"views.{view.name}",
@@ -179,7 +222,8 @@ def creation_sql(dependencies: Dependencies, include_drops: bool) -> str:
             )
         )
     for trigger in content.triggers:
-        statements.append(
+        create(
+            trigger.id,
             Statement(
                 "trigger",
                 f"triggers.{trigger.relation_name}.{trigger.name}",

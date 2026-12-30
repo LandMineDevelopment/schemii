@@ -21,7 +21,7 @@ from schemii.common.api.models import ApiModel
 from .adapter import Dialect
 from .budgets import ReadBudget
 from .registry import analysis_dialect
-from .schema import SchemaModel
+from .schema import SchemaModel, TypeFamily
 
 
 DesignIdentifier = Annotated[str, Field(min_length=1, max_length=63)]
@@ -388,6 +388,31 @@ DesignEdits = SchemiiDesignContent | tuple[DefinitionEdit, ...]
 class DesignImport:
     document: DesignDocument
     issues: tuple[ImportIssue, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CreationStep:
+    """A design-local lookup key and one-based positions in creation order."""
+
+    object_id: str
+    requires: tuple[int, ...]
+    external: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CreationPlan:
+    column_families: dict[str, TypeFamily]
+    steps: tuple[CreationStep, ...] = ()
+    blocker: str | None = None
+
+
+@runtime_checkable
+class CreationDialect(Protocol):
+    """Optional evidence for an offline, structured design handoff."""
+
+    def creation_plan(
+        self, document: SchemiiDesignContent, *, namespace: str | None = None
+    ) -> CreationPlan: ...
 
 
 @runtime_checkable

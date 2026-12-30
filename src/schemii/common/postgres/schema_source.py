@@ -230,6 +230,7 @@ def expression_column_names(
         references.types.update(columns.types)
         references.relations.update(columns.relations)
         references.inputs.update(columns.inputs)
+        references.routine_calls.update(columns.routine_calls)
         references.unary_calls.update(columns.unary_calls)
         references.bare_calls.update(columns.bare_calls)
     return columns.names

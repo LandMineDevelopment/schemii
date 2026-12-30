@@ -100,6 +100,7 @@ class SourceReferences(Visitor):
         self.types: set[tuple[str, ...]] = set()
         self.relations: set[tuple[str, ...]] = set()
         self.inputs: set[tuple[tuple[str, ...], str | None]] = set()
+        self.routine_calls: set[tuple[str, ...]] = set()
         self.unary_calls: set[tuple[str, ...]] = set()
         self.bare_calls: set[str] = set()
 
@@ -144,10 +145,11 @@ class SourceReferences(Visitor):
     def visit_FuncCall(self, ancestors, node):
         if len(node.funcname) == 1:
             self.bare_calls.add(node.funcname[0].sval)
+        parts = tuple(part.sval for part in node.funcname)
+        self.routine_calls.add(parts)
         args = node.args or ()
         if not args:
             return
-        parts = tuple(part.sval for part in node.funcname)
         name = parts[-1] if parts[:-1] in ((), ("pg_catalog",)) else None
         if len(args) == 1:
             self.unary_calls.add(parts)
