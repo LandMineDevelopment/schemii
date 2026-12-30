@@ -10,6 +10,7 @@ import { readExecution } from '#common/query-execution.js';
 import { disposeSelects } from '#model/select.js';
 import { createDashboardFilters } from './dashboard-filters.js';
 import { openExpanded, openSql } from './result-viewer.js';
+import { explanationChoices } from './explain-snapshot.js';
 
 const $ = id => document.getElementById(id);
 
@@ -264,10 +265,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     return streams.run(currentView(), tile);
   }
   function runAll(authorized = false) {
-    if (dashboard && Date.now() < retryAt) {
-      reportBusy({ held: true });
-      return;
-    }
+    if (dashboard && Date.now() < retryAt) return reportBusy({ held: true });
     if (!readyToRun() || !dashboard.tiles.length) return;
     if (document.hidden) { deferredRun = dashboard; return; }
     deferredRun = null;
@@ -465,6 +463,10 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   signal.addEventListener('abort', () => { clearTimeout(retryTimer); retryAt = 0; }, { once: true });
   return {
     openDashboard, clearView, checkLeave, retryMessage, reportRead,
+    displayedResults() {
+      return explanationChoices(streams, view => !signal.aborted && !this.saving && !this.dirty && !this.opening
+        && view.dashboard === dashboard && view.model === model && view.permissions === permissions);
+    },
     get dashboard() { return dashboard; },
     get permissions() { return permissions; },
     get dirty() { return filters.dirty || editor.reviewing; },

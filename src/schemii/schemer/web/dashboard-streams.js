@@ -177,6 +177,8 @@ export class DashboardStreams {
       },
     });
     cache.tileId = id;
+    // A title-only save may keep the preview, but cannot relabel its provenance.
+    cache.dashboardRevision = view.dashboard.revision;
     cache.group = group;
     if (view.permissions.export) cache.download = (control, signal, update) => {
       // A title-only save can keep this preview while changing the dashboard revision.

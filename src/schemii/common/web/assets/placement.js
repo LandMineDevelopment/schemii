@@ -68,7 +68,7 @@ function selector(path, method, body) {
   const read = method === 'GET';
   const pending = read && /^schemii\/ai\/chats\/([^/]+)\/(activity|proposals|operations|transient-responses)$/.exec(key);
   if (pending) return intent('assistant.schemii.' + pending[2], pending[1]);
-  const chat = /^(schemii|schemoo|schemer)\/ai\/chats\/([^/]+)(?:\/(messages|continue|approval|proposals\/([^/]+)\/executions))?$/.exec(key);
+  const chat = /^(schemii|schemoo|schemer)\/ai\/chats\/([^/]+)(?:\/(messages|continue|approval|explain|proposals\/([^/]+)\/executions))?$/.exec(key);
   if (chat) {
     const [, product, id, action, proposal] = chat;
     if (read !== !action) return;
@@ -82,6 +82,7 @@ function selector(path, method, body) {
       return;
     }
     if (read) return intent('assistant.' + product + '.open', id);
+    if (product === 'schemer' && action === 'explain') return intent('assistant.schemer.explain', id);
     if (action === 'messages') return intent('assistant.' + product + '.messages', id);
     if (action === 'approval') return intent('assistant.' + product + '.approval', id, body?.pendingId);
     return;

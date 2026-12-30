@@ -2,6 +2,7 @@ import { createDashboardLibrary } from './dashboard-library.js';
 import { bindDashboardEditor } from './dashboard-editor.js';
 import { createDashboardViewer } from './dashboard-viewer.js';
 import { summaryOf } from './dashboard-refresh.js';
+import { freshTilePrompt } from './explain-snapshot.js';
 import { lostAccess } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { currentAccount, canAccessProduct, canAuthor } from '#common/accounts-session.js';
@@ -47,12 +48,19 @@ const assistant = createProductAssistant({
   api: '/api/v1/schemer/ai', productLabel: 'Schemer', subjectLabel: 'dashboard',
   subjectKey: 'dashboardId', subjectQueryKey: 'dashboard_id', revisionKey: 'dashboardRevision',
   title: 'Dashboard assistant', emptyTitle: 'Explore this dashboard',
-  emptyDescription: 'Ask about saved tiles and report results, or describe a dashboard change. Available actions follow your dashboard access.',
-  examplePrompts: ['Explain this dashboard and its tiles.', 'What do the results in this dashboard show?', 'Suggest a useful new tile for this dashboard.'],
+  emptyDescription: 'Choose “Explain displayed result” to share a sample without rerunning a tile. Use chat for a fresh query or a dashboard change.',
+  examplePrompts: ['Explain this dashboard and its tiles.', 'Run a fresh query and explain the current results.', 'Suggest a useful new tile for this dashboard.'],
+  explanation: {
+    action: 'execute_tile', choices: () => viewer.displayedResults(), freshLabel: 'Refresh and ask',
+    empty: 'No completed results are available. Apply any pending filters or refresh the dashboard, then try again.',
+    denied(error) {
+      if (error.status === 401 || lostAccess({ code: error.code })) revoke(error);
+    },
+  },
   resultOperations: ['execute_tile', 'drill_tile', 'parameter_values'],
   resultPrompt: ({ payload }) => payload.operation === 'parameter_values'
     ? `Look up current values for exposed filter ${payload.action?.args?.scopeId || 'this filter'} and explain the choices. The values may have changed since the earlier lookup.`
-    : `Rerun tile ${payload.action?.args?.tileId || 'the saved tile'} on this dashboard and explain its current results. The data may have changed since the earlier run.`,
+    : freshTilePrompt(payload.action?.args?.tileId),
   permissionScopeNote: 'Your dashboard access determines which actions appear here. Assistant settings cannot grant author, export, or drill rights.',
   getAvailableActions: actions => actions.filter(action => (viewer.permissions.edit || !action.mutates) && (viewer.permissions.export || !action.requiresExport) && (viewer.permissions.drill || !action.requiresDrill)).map(action => action.id),
   onSubjectChanged: async id => {

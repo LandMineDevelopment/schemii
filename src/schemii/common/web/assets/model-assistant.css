@@ -24,3 +24,35 @@
 .model-ai-history small { display:block; color:var(--muted); font-size: var(--ui-type-helper); margin-top:7px; overflow-wrap:anywhere; }
 .model-ai-reasoning { display:grid; gap:4px; color:var(--muted); font-size: var(--ui-type-helper); }
 .model-ai-reasoning select { min-width:0; height:36px; padding:0 9px; color:var(--text); background:var(--canvas); border:1px solid var(--line-strong); border-radius:6px; }
+
+.model-ai-explain { grid-area: attachment; justify-self: start; margin-bottom: 10px; gap: 7px; }
+.model-ai-explain svg { width: 16px; height: 16px; }
+.ai-explanation[open] {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr);
+  max-height: min(880px, calc(var(--ui-visual-viewport-height) - 20px)); overflow: hidden;
+}
+.ai-explanation-body {
+  display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); overflow: auto; overscroll-behavior: contain;
+  padding: 16px 18px; font-size: 13px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere;
+}
+.ai-explanation-body:empty { display: none; }
+.ai-explanation-body label { display: grid; gap: 5px; font-weight: 600; color: var(--text); }
+.ai-explanation-body textarea {
+  width: 100%; min-height: 64px; padding: 9px; resize: vertical; font: 14px/1.4 var(--font-sans);
+  color: var(--text); background: var(--canvas); border: 1px solid var(--line-strong); border-radius: 6px;
+}
+.ai-explanation-provider { color: var(--text); }
+.ai-explanation-fresh { display: flex; align-items: center; gap: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
+.ai-explanation-fresh button { flex: none; }
+.ai-explanation-fresh p { font-size: var(--ui-type-helper); }
+.ai-explanation-answer { padding: 12px; border-left: 3px solid var(--accent); background: var(--panel-2); color: var(--text); }
+.ai-explanation-answer p { margin-top: 6px; white-space: pre-wrap; font-size: 14px; }
+.ai-explanation .ui-dialog__actions p { flex: 1; font-size: 13px; line-height: 1.45; color: var(--muted); }
+@media (max-width: 640px), (pointer: coarse) {
+  .model-ai-explain { min-height: 44px; }
+  .ai-explanation-body { padding: 12px 14px; gap: 8px; }
+  .ai-explanation-fresh { gap: 8px; padding-top: 8px; }
+  .ai-explanation-body :is(select, textarea) { font-size: 16px; }
+  .ai-explanation .ui-dialog__actions { flex-wrap: wrap; }
+  .ai-explanation .ui-dialog__actions p { flex-basis: 100%; }
+}
