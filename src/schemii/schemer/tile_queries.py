@@ -17,6 +17,8 @@ from schemii.schemoo.models import ExploreState
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
 from schemii.schemoo.query import bind, validate_scalar
 from .dashboard_models import DRILL_LIMIT, KPI_GUIDANCE
+from .dashboard_validation import tile_selections
+from .filter_coverage import filter_coverage, viewer_scopes
 from .models import ReportQuery
 from .tile_measures import drill_components, measure_fields
 from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
@@ -48,6 +50,13 @@ class DashboardPlanning:
         model = self.load_model()
         return QueryPlanner(self.model_catalog(), model.definition, model.catalog_fingerprint,
                             model_revision=model.revision if self.dashboard.has_named_measures else None)
+
+    @cached_property
+    def prompts(self):
+        model = self.load_model()
+        if not model.definition.scopes:
+            return []
+        return viewer_scopes(model, self.dashboard, self.model_catalog())
 
     def load_model(self):
         if self.model is None:
@@ -180,17 +189,8 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     model = planning.load_model()
     if not tile.measure:
         query.explore.root = model.definition.root
-    optional_selections = getattr(tile, "selections", {})
-    required = {scope.id for scope in model.definition.scopes if scope.kind == "required"}
-    if required & optional_selections.keys():
-        _problem("Required model slicers belong to the whole dashboard and cannot be overridden by a tile.")
-    configured = set(getattr(dashboard, "optional_filters", []))
-    unauthorized = {scope.id for scope in model.definition.scopes
-                    if scope.requirement == "optional" and scope.id not in configured}
-    if any(scope_id in query.explore.selections and (tile.measure or query.explore.selections[scope_id].active)
-           for scope_id in unauthorized):
-        _problem("This optional model filter is not available on the dashboard.")
-    query.explore.selections = {**query.explore.selections, **optional_selections}
+    query.explore.selections = tile_selections(
+        model.definition, dashboard.optional_filters, query.explore.selections, tile)
     catalog, planner = planning.model_catalog(), planning.planner
     time_analysis = tile.time_analysis
     # The dashboard owns one validated definition and one fresh projection.
@@ -202,6 +202,7 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
     original = plan_tile_output(planner, tile, query.explore, bounded=False)
+    forced = set(original.named_measure.fact["requiredScopeIds"]) if original.named_measure else set()
     measures = measure_fields(original, tile, catalog, model.definition)
     sources = tile.drill_sources(measures) if tile.kind != "detail" and tile.detail_fields else []
     drill_available = 0 < len(sources) <= 64
@@ -219,6 +220,8 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         fields = query.explore.fields
         if original.named_measure and not original.named_measure.calculations:
             fields = [*fields, *measures]
+        original.metadata["filterCoverage"] = document(
+            filter_coverage(original, query.explore, planning.prompts, forced))
         rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
         if reuse and len(planning.rendered) < len(dashboard.tiles):
             planning.rendered[request_key] = deepcopy(rendered)
@@ -306,4 +309,5 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         grain = ("Raw rows contributing to the filtered total" if total else
                  "Raw rows contributing to the selected group")
     plan.metadata.update(grain=grain, drill=True)
+    plan.metadata["filterCoverage"] = document(filter_coverage(plan, query.explore, planning.prompts, forced))
     return model, _ordered(plan, tile.detail_fields, catalog, model.definition, tile.limit)

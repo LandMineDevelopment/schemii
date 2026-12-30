@@ -10,66 +10,18 @@ from schemii.common.api.errors import ApiProblem
 from schemii.schemoo.catalog import source_issues, source_token
 from schemii.schemoo.api_errors import api_errors
 from schemii.schemoo.service import QueryPlanner, document, load_model, model_catalog
+from .dashboard_validation import selected_option
+from .filter_coverage import (
+    dashboard_prompts as dashboard_prompts,
+    public_inputs,
+    viewer_scopes,
+)
 from .tile_measures import measure_fields, validation_selections
 from .tile_queries import DashboardPlanning, plan_tile_output, tile_report_query
 
 
 # A refresh hint, never an authorization token. A restart safely resets local choices.
 _BINDING_KEY = secrets.token_bytes(32)
-
-
-def viewer_scopes(model, dashboard, catalog):
-    """New model revisions are unpublished until the author updates the dashboard."""
-    if model.revision != dashboard.model_revision:
-        return []
-    return dashboard_prompts(model.definition, dashboard, catalog)
-
-
-def dashboard_prompts(definition, dashboard, catalog):
-    """Controls a viewer can answer if this definition is used for the dashboard."""
-    columns = {
-        table["name"]: {c["name"] for c in table["columns"]}
-        for table in catalog.document["tables"]
-    }
-    sources = {
-        node.id: node.table for node in definition.nodes if not node.derivation
-    }
-
-    def readable_domain(domain):
-        if domain is None:
-            return True
-        # Like domain_query, resolve aliases before considering any saved table hint.
-        table = (
-            sources.get(domain.nodeId) if domain.nodeId is not None else domain.table
-        )
-        fields = columns.get(table, ())
-        return domain.column in fields and (
-            not domain.labelColumn or domain.labelColumn in fields
-        )
-
-    def readable_rule(condition):
-        fields = columns.get(sources.get(condition.table), ())
-        return (
-            condition.column in fields
-            and (not condition.compareColumn or condition.compareColumn in fields)
-            and readable_domain(condition.domain)
-        )
-
-    def available(option):
-        return all(readable_rule(c) for c in option.conditions) and all(
-            readable_domain(item.domain) for item in option.inputs
-        )
-
-    # Dropping individual alternatives could silently change the default.
-    return [
-        scope
-        for scope in definition.scopes
-        if (
-            (scope.requirement == "optional" and scope.id in dashboard.optional_filters)
-            or (scope.requirement == "required" and scope.kind == "required")
-        )
-        and all(available(option) for option in scope.alternatives)
-    ]
 
 
 def _opaque_key(binding):
@@ -114,22 +66,6 @@ def _binding_key(model, scope):
     return _opaque_key(binding)
 
 
-def _option(scope, selection):
-    return next(
-        (
-            item
-            for item in scope.alternatives
-            if selection.alternativeId is None or item.id == selection.alternativeId
-        ),
-        None,
-    )
-
-
-def _public_inputs(option):
-    bound = {condition.parameterId for condition in option.conditions}
-    return {item.id for item in option.inputs if item.id in bound}
-
-
 def viewer_control(model, scope):
     def control(item):
         result = item.model_dump(include={"id", "label", "type", "defaultValue"})
@@ -145,7 +81,7 @@ def viewer_control(model, scope):
             for c in option.conditions
             if c.parameterId is not None
         ]
-        bound = _public_inputs(option)
+        bound = public_inputs(option)
         alternatives.append(
             {
                 "id": option.id,
@@ -169,7 +105,7 @@ def check_viewer_parameter(scopes, body):
     if not any(
         scope.id == body.scope_id
         and option.id == body.alternative_id
-        and body.parameter_id in _public_inputs(option)
+        and body.parameter_id in public_inputs(option)
         for scope in scopes
         for option in scope.alternatives
     ):
@@ -279,10 +215,10 @@ def project_viewer_dashboard(model, dashboard, catalog):
         selected = dashboard.selections.get(scope.id)
         if selected is None:
             continue
-        option = _option(scope, selected)
+        option = selected_option(scope, selected)
         if option is None:
             continue
-        bound = _public_inputs(option)
+        bound = public_inputs(option)
         values = {key: value for key, value in selected.values.items() if key in bound}
         selections[scope.id] = selected.model_copy(update={"values": values})
     return dashboard.model_copy(
@@ -296,48 +232,17 @@ def project_viewer_dashboard(model, dashboard, catalog):
     ), scopes
 
 
-def _saved_selections(model, dashboard):
-    selections = {}
-    for scope in model.definition.scopes:
-        saved = dashboard.selections.get(scope.id)
-        if saved is None:
-            continue
-        option = _option(scope, saved)
-        if option is None:
-            if scope.requirement == "optional" and not saved.active:
-                continue
-            # A broken active rule must not silently switch to another predicate.
-            raise ApiProblem(
-                422,
-                "invalid_model_query",
-                "Ask the report owner to review the saved filters.",
-            )
-        values = {
-            item.id: saved.values[item.id]
-            for item in option.inputs
-            if item.id in saved.values
-        }
-        selections[scope.id] = saved.model_copy(update={"values": values})
-    return selections
-
-
 def viewer_planning(services, actor, dashboard, submitted):
     """Validate edits against the same request-local catalog used to compile the tiles."""
     planning = DashboardPlanning(services, actor, dashboard)
-    model = planning.load_model()
-    selections = _saved_selections(model, dashboard)
-    scopes = (
-        {
-            scope.id: scope
-            for scope in viewer_scopes(model, dashboard, planning.model_catalog())
-        }
-        if submitted
-        else {}
-    )
+    # Keep saved bindings intact until tile validation, including stale IDs.
+    # A measure can force even an inactive optional choice on its own tile.
+    selections = dashboard.selections.copy()
+    scopes = {scope.id: scope for scope in planning.prompts} if submitted else {}
     for key, choice in (submitted or {}).items():
         scope = scopes.get(key)
-        option = _option(scope, choice) if scope else None
-        public = _public_inputs(option) if option else set()
+        option = selected_option(scope, choice) if scope else None
+        public = public_inputs(option) if option else set()
         if (
             option is None
             or (choice.active and scope.requirement != "optional")
@@ -352,7 +257,7 @@ def viewer_planning(services, actor, dashboard, submitted):
         # dashboard can supply those values, never a browser or assistant.
         saved = selections.get(key)
         hidden = {}
-        if saved and _option(scope, saved) is option:
+        if saved and selected_option(scope, saved) is option:
             hidden = {
                 name: value
                 for name, value in saved.values.items()

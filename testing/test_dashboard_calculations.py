@@ -274,6 +274,23 @@ class DashboardCalculationTest(DashboardFixture):
             self.assertEqual(
                 [c["grain"] for c in plan["drillComponents"]], ["group", "total"]
             )
+            # Only the explicitly offered control and input may be identified.
+            remaining = plan.copy()
+            self.assertEqual(
+                remaining.pop("filterCoverage"),
+                {
+                    "policyApplied": True,
+                    "prompts": [
+                        {
+                            "scopeId": "completed",
+                            "requirement": "required",
+                            "applied": True,
+                            "appliedInputIds": ["minimum"],
+                            "unusedInputIds": [],
+                        }
+                    ],
+                },
+            )
             for hidden in (
                 "tenant",
                 "quantity",
@@ -285,7 +302,7 @@ class DashboardCalculationTest(DashboardFixture):
                 "componentIds",
                 "order.region",
             ):
-                self.assertNotIn(hidden, str(plan))
+                self.assertNotIn(hidden, str(remaining))
             access.operation = TargetOperation.REPORT_EXPORT
             self.request.headers = {}
             self.request.json = AsyncMock(return_value={"expectedRevision": 1})
