@@ -43,6 +43,19 @@ SEED = (
     "INSERT INTO links(book, src) VALUES (7, 1)",
 )
 
+# Only the metric suite gets this table. Both key parts repeat. The two
+# identical West contributions are distinct facts. The last two rows are
+# excluded independently by the measure scope and the report filter.
+METRIC_SEED = (
+    """CREATE TABLE conversions(tenant INTEGER NOT NULL, item INTEGER NOT NULL,
+            region TEXT NOT NULL, units INTEGER, visits INTEGER, eligible INTEGER NOT NULL,
+            PRIMARY KEY (tenant, item))""",
+    """INSERT INTO conversions VALUES
+        (1,1,'East',1,2,1), (1,2,'East',0,NULL,1), (2,1,'East',NULL,0,1),
+        (2,2,'West',4,40,1), (1,3,'West',4,40,1), (2,3,'West',1,10,1),
+        (1,4,'Zero',0,0,1), (2,4,'East',100,1,0), (1,5,'West',200,2,1)""",
+)
+
 
 def dashboard_request(model, chart_id):
     fields = model["explore"]["fields"]
@@ -101,9 +114,9 @@ def detail_plan(plan, analyzed):
     assert plan.rows and all(row[3] for row in plan.rows)
 
 
-def seed_snapshot(path):
+def seed_snapshot(path, statements):
     # Each CLI invocation executes one complete statement and fails on a SQL error.
-    for statement in SEED:
+    for statement in statements:
         subprocess.run([sys.executable, "-m", "sqlite3", path, statement], check=True, stdout=subprocess.DEVNULL)
 
 
@@ -117,10 +130,10 @@ def snapshot_reference(api, admin, path):
     return dict(snapshotId=item["snapshotId"], generation=item["generation"])
 
 
-def seed_duckdb(path):
+def seed_duckdb(path, statements):
     assert path == ROOT / "duckdb"
     subprocess.run([sys.executable, "-m", "schemii.common.duckdb.operator"],
-                   input=";\n".join(SEED), text=True, check=True)
+                   input=";\n".join(statements), text=True, check=True)
 
 
 def duckdb_reference(api, admin, path):
@@ -144,6 +157,7 @@ class Fixture:
     list_aggregate: bool
     cast_instants: bool
     counted_pages: bool
+    report_csv_null: str
     extra_values: str = ""
     extra_cells: tuple = ()
     seed: Callable | None = None
@@ -152,16 +166,16 @@ class Fixture:
 
 FIXTURES = (
     Fixture("postgresql", "public", SERVER, SERVER, 4, add_column, json_plan,
-            analyze=True, list_aggregate=True, cast_instants=True, counted_pages=False,
+            analyze=True, list_aggregate=True, cast_instants=True, counted_pages=False, report_csv_null="",
             extra_values=""", 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float8, 'NaN'::text,
                 ARRAY[9007199254740993::bigint], '{"score":9007199254740993,"flag":true}'::jsonb""",
             extra_cells=("NaN", "Infinity", "-Infinity", "NaN", ["9007199254740993"],
                          {"score": "9007199254740993", "flag": True})),
     Fixture("sqlite", "main", SNAPSHOT, WORKING, 2, replace_table, detail_plan,
-            analyze=False, list_aggregate=False, cast_instants=False, counted_pages=True,
+            analyze=False, list_aggregate=False, cast_instants=False, counted_pages=True, report_csv_null=r"\N",
             seed=seed_snapshot, reference=snapshot_reference),
     Fixture("duckdb", "main", DUCKDB, DUCKDB, 2, None, None,
-            analyze=False, list_aggregate=False, cast_instants=True, counted_pages=True,
+            analyze=False, list_aggregate=False, cast_instants=True, counted_pages=True, report_csv_null=r"\N",
             seed=seed_duckdb, reference=duckdb_reference),
 )
 
@@ -201,11 +215,35 @@ def register(api, admin, fixture, *, working=False):
     return reader, second
 
 
+def fixtures(api, admin, *, writers):
+    def server(role, password):
+        body = dict(name=role, host="127.0.0.1", database="conformance", username=role,
+                    password=password, sslMode="disable")
+        return api(admin, "POST", "/admin/schemii-connections", body, 201)
+
+    writer, reader = Path("/run/logins").read_text().splitlines()
+    if writers:
+        check_demo(admin.app.state, writer)
+    remote, = (f for f in FIXTURES if not f.seed)
+    yield remote, server("reader", reader), server("writer", writer) if writers else None
+    for fixture in mounted_files():
+        yield fixture, *register(api, admin, fixture, working=writers and Op.UPDATE_ROW in fixture.writes)
+
+
 def access(*profiles, managed, writer=None):
     grants = [dict(owner_id=p["ownerId"], connection_id=p["id"], allow_authoring=True,
                    allow_analytics=managed, allow_ai=managed, allow_row_updates=p is writer,
                    **(FILE_GRANTS if p is writer else {})) for p in profiles]
     return dict(direct_access=dict(capabilities=CAPS, connections=grants))
+
+
+def dashboard_access(reader, dashboard, fixture, *, can_drill=False, can_export=False):
+    connection = dict(owner_id=reader["ownerId"], connection_id=reader["id"],
+                      allow_authoring=False, allow_analytics=fixture.seed is not None)
+    grant = dict(dashboard_id=dashboard["id"], owner_id=dashboard["ownerId"],
+                 connection_id=reader["id"], connection_owner_id=reader["ownerId"],
+                 can_drill=can_drill, can_export=can_export)
+    return dict(direct_access=dict(capabilities=["schemer:access"], connections=[connection], dashboards=[grant]))
 
 
 def check_demo(state, writer):
@@ -227,6 +265,19 @@ def check_demo(state, writer):
 def setup_admin(api, admin, root):
     body = dict(**root, display_name="Admin", setup_token=os.environ["SCHEMII_SETUP_TOKEN"])
     assert api(admin, "POST", "/auth/setup", body)["is_admin"]
+
+
+@contextmanager
+def authenticated_clients(api, origin):
+    """One authenticated in-memory metadata store and separate cookie jars."""
+    from fastapi.testclient import TestClient
+    from schemii.main import app
+
+    options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
+    with TestClient(app, **options) as admin, closing(TestClient(app, **options)) as user:
+        user.portal = admin.portal
+        setup_admin(api, admin, dict(username="admin", password=token_urlsafe()))
+        yield admin, user
 
 
 class ManagedProgress:
@@ -421,7 +472,9 @@ def check_managed(api, origin, timings):
 if __name__ == "__main__":
     # The launcher gives this short-lived process only the empty staging directory to write.
     assert not any(ROOT.iterdir())
+    assert sys.argv[1:] in ([], ["--metrics"])
+    statements = SEED + METRIC_SEED if sys.argv[1:] else SEED
     for fixture in FIXTURES:
         if fixture.seed:
-            fixture.seed(ROOT / fixture.engine)
-    print(";\n".join(SEED) + ";")
+            fixture.seed(ROOT / fixture.engine, statements)
+    print(";\n".join(statements) + ";")

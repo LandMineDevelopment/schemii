@@ -31,6 +31,22 @@ relevant check and record its result and elapsed time.
 - For the shared adapter cases, confirm image readiness with
   `./start.sh --check-adapters`, then run `./start.sh --test-adapters`.
   Use `./start.sh --prepare-adapters` to warm missing or stale images.
+- For saved calculations and contributing records, run
+  `./start.sh --test-adapters --metrics` separately with the prepared images.
+  Use the paired suite’s authenticated in-memory metadata with real
+  target data. Restart and upgrade proofs stay in the dedicated suites.
+  Discovery and direct execution must match Explore at 210/94 under the
+  required measure scope. Adding the report filter must give 10/92 in
+  Explore and the shared KPI, 1/2 in the one-row regional preview, and
+  1/2, 9/90 and a NULL zero-divisor result in the complete CSV (empty
+  field on PostgreSQL, `\N` on managed files). The
+  comparison tile divides each regional rate by the filtered rate. Its
+  component exports check both inputs at both grains, including equal
+  facts beyond the preview. Removing drill access and advancing the model
+  revision must block the corresponding downloads. Require exit zero,
+  a passed `metric-roundtrip` report with `save`, `direct`, `explore`, `preview`,
+  `export`, `contributors` and `refusals` timings for every provider,
+  then a separate passed cleanup record. The paired case count is unchanged.
 - For PostgreSQL schema changes, use the same prepared images and run
   `./start.sh --test-adapters --ddl` separately. This checks a saved SQL export
   into an empty schema and a reviewed migration of existing rows beside
@@ -128,7 +144,7 @@ adapter suite. Each registered engine must report the same 40–60 distinct
 cases and per-case timings with no skips. The launcher provides disposable
 PostgreSQL and managed SQLite fixtures.
 
-The paired, managed-file, recovery, assistant and owner suites each have a
+The paired, metric, managed-file, recovery, assistant and owner suites each have a
 27-second runner limit. The shared edit case covers a denied unclaimed
 write, a durable save, replay and a stale edit.
 The paired review and apply cases check SQLite grants, reject unsafe
