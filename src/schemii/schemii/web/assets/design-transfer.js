@@ -4,7 +4,7 @@ import {
   badge, migrationDestination, renderExternalChanges, renderMessages, reviewSection, sentence,
 } from "./migration-status.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { serverAddress, sourceDescriptions } from "./workspace-sources.js";
+import { sourceDescriptions } from "./workspace-sources.js";
 
 const revision = value => Number.isSafeInteger(value) && value >= 0;
 const text = value => typeof value === "string" && Boolean(value.trim());
@@ -298,8 +298,8 @@ export function bindDesignTransfer({
         if (!unchanged()) return check();
         if (!authorized(connections) || !authorized()) return changed();
         validateReview(plan, source, target, body);
-        const { name, engine } = sourceDescriptions(connections).get(profile.id);
-        const label = [name, engine, serverAddress(profile)].filter(Boolean).join(" · ");
+        const { name, engine, address } = sourceDescriptions(connections).get(profile.id);
+        const label = [name, engine, address].filter(Boolean).join(" · ");
         const destination = migrationDestination({ workspace, connections: [{ id: profile.id, name: label }] });
         const change = button("Change target", choose);
         const summary = overview(plan, workspace, destination, created);

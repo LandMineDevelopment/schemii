@@ -6,7 +6,7 @@ export { confirmModelDeletion } from "./model-deletion.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { offerAssistant } from "#common/model-creation.js";
-import { matchesCatalog, modelSource, sourceChoices, sourceLabel } from "#common/model-source.js";
+import { labeledSources, matchesCatalog, modelSource, sourceLabel } from "#common/model-source.js";
 import { modelFromCatalog } from "./model-draft.js";
 import { sourceSelection } from "./source-selection.js";
 
@@ -48,7 +48,8 @@ export async function openModelLibrary(onOpen, options = {}) {
   try {
     const [{ models }, discovery] = await Promise.all([requestJson(`${API}/models`, { signal }),
       requestJson("/api/v1/connections/discovery?product=schemoo", { signal })]);
-    const connections = discovery.connections.filter(modelSource);
+    const sources = labeledSources(discovery.connections);
+    const connections = sources.filter(modelSource);
     if (signal.aborted || !dialog.open) return;
     loading.remove();
     const status = element("p", { className: "hint", attrs: { role: "status" } });
@@ -99,12 +100,15 @@ export async function openModelLibrary(onOpen, options = {}) {
     }
 
     function modelRow(model) {
-      const source = discovery.connections.find(item => item.profile.id === model.connectionId && item.database === model.database);
+      const source = sources.find(item => item.profile.id === model.connectionId && item.database === model.database);
       const state = !source ? "" : !source.available ? " · Unavailable" : modelSource(source) ? "" : " · Preview unsupported";
-      const button = element("button", { type: "button", className: "model-option" }, [element("strong", { text: model.name }), element("small", { text: `${sourceLabel(source, model)} · revision ${model.revision}${state}` })]);
-      const remove = createIconButton({ icon: "delete", label: `Delete model ${model.name}`, className: "model-option-delete danger" });
-      remove.title = `Delete model ${model.name}`;
-      const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${model.name}`, className: "model-option-copy" });
+      const label = sourceLabel(source, model);
+      const target = `${model.name}, ${label}`;
+      const button = element("button", { type: "button", className: "model-option" }, [
+        element("strong", { text: model.name }), element("small", { text: `${label} · revision ${model.revision}${state}` }),
+      ]);
+      const remove = createIconButton({ icon: "delete", label: `Delete model ${target}`, tooltip: "Delete model", className: "model-option-delete danger" });
+      const duplicate = createIconButton({ icon: "copy", label: `Duplicate model ${target}`, tooltip: "Duplicate model", className: "model-option-copy" });
       const refreshRow = () => {
         remove.disabled = duplicate.disabled = !canWrite(model);
       };
@@ -126,7 +130,7 @@ export async function openModelLibrary(onOpen, options = {}) {
             const suffix = ` copy ${n}`; initial = model.name.slice(0, 128 - suffix.length) + suffix;
           }
           await namedAction({ title: "Duplicate model", initial, inputLabel: "New model name", submitLabel: "Create copy", busyLabel: "Copying…", allowRetry: false,
-            description: "Creates an independent copy of the saved model, aliases, filters, calculations, layout, working preview, and saved previews. Save pending edits first. The copy uses the same connection and excludes source data, credentials, results, and chat history.",
+            description: `Copy “${model.name}” from ${label}. Includes aliases, filters, calculations, layout and previews. Save pending edits first. The copy uses the same connection and excludes source data, credentials, results and chat history.`,
             onSave: async name => {
               if (!canWrite(model)) throw new Error("Wait for the current operation to finish, then reopen this dialog.");
               try {
@@ -150,7 +154,7 @@ export async function openModelLibrary(onOpen, options = {}) {
         if (!canWrite(model) || remove.disabled || deleting) return;
         deleting = true;
         try {
-          if (!await confirmModelDeletion(model)) return;
+          if (!await confirmModelDeletion(model, label)) return;
           refreshActions.delete(refreshRow);
           models.splice(models.indexOf(model), 1);
           row.remove(); status.textContent = `Deleted “${model.name}”. Source data is unchanged.`;
@@ -185,7 +189,7 @@ export async function openModelLibrary(onOpen, options = {}) {
     const refreshCreate = () => { create.disabled = !namespace || !canWrite(); };
     refreshActions.add(refreshCreate);
     refreshCreate();
-    const connection = modelSelect("Source connection", [["", "Choose connection"], ...sourceChoices(connections)], "", async value => {
+    const connection = modelSelect("Source connection", [["", "Choose connection"], ...connections.map(item => [item.profile.id, item.title])], "", async value => {
       source = connections.find(item => item.profile.id === value);
       namespace = ""; refreshCreate();
       namespaceRequest?.abort();

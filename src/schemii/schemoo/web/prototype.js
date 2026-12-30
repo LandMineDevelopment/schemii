@@ -291,7 +291,7 @@ $("reload-model").onclick = async () => {
 $("delete-model").onclick = async () => {
   const { model } = session;
   if (!model || session.opening || busy || saving || previewLibrary.isPending()) return;
-  if (await confirmModelDeletion(model) && model === session.model && !signal.aborted) {
+  if (await confirmModelDeletion(model, session.catalog.sourceName) && model === session.model && !signal.aborted) {
     clearDeletedModel();
     await openLibrary();
   }

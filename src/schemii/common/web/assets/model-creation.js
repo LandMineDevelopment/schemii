@@ -1,4 +1,4 @@
-import { modelSource, sourceChoices } from "./model-source.js";
+import { labeledSources, modelSource } from "./model-source.js";
 import { requestJson } from "./http.js";
 import { element } from "./dom.js";
 import { aiStatusPath, availableModels, modelIssue } from "./ai-presentation.js";
@@ -13,7 +13,8 @@ export async function loadModelSources(select, current, hasDraft) {
   const { connections } = await requestJson("/api/v1/connections/discovery?product=schemoo");
   if (!current()) return;
   const previous = select.value;
-  const choices = sourceChoices(connections.filter(item => modelSource(item) && item.actions.includes("ai_read")));
+  const choices = labeledSources(connections.filter(item => modelSource(item) && item.actions.includes("ai_read")))
+    .map(item => [item.profile.id, item.title]);
   const prompt = choices.length ? "Choose connection" : "No connections with model and AI access";
   select.replaceChildren(element("option", { text: prompt, attrs: { value: "" } }),
     ...choices.map(([value, text]) => element("option", { text, attrs: { value } })));
