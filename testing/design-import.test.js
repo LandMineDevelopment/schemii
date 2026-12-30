@@ -493,7 +493,7 @@ test("Connections and New workspace offer the same labeled repositories and row 
       };
       await capture(manager ? "manager" : "workspaces");
       if (manager) continue;
-      await page.locator("#workspace-filter").focus();
+      await page.locator("#workspaces-list").scrollIntoViewIfNeeded();
       await capture("saved");
     }
   }
