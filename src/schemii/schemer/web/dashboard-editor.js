@@ -82,8 +82,18 @@ export function bindDashboardEditor({ API, signal, report, message, revoke, crea
       : 'Reload the dashboard to check its tile limit.');
     return false;
   }
-  function startMetric({ ownerId, link }) {
-    const { dashboard, model, catalog } = report;
+  async function startMetric({ ownerId, link }) {
+    const { dashboard, model, catalog, editVersion } = report;
+    const current = () => !signal.aborted && dashboard === report.dashboard && model === report.model;
+    // Opening the destination may have waited for tab visibility or a manual Retry.
+    try {
+      checkAuthor(await currentAccount(), ownerId);
+    } catch (error) {
+      if (current()) message(error.message);
+      return;
+    }
+    if (!current()) return;
+    if (editVersion !== report.editVersion) return message('Finish your filter changes, then start again from Explore.');
     if (!report.editable || dashboard?.ownerId !== ownerId || !canOpenModel()) {
       return message('You need edit access to this dashboard and its model to start a tile.');
     }

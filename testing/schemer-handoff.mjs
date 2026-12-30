@@ -51,7 +51,7 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
   const selected = viewport === phone ? units : share;
   const pin = { id: selected.id, modelRevision: 3 };
   const writes = [], reads = [], errors = [];
-  let failContext = false, maximumTiles = 20;
+  let failContext = false, modelRevoked = false, maximumTiles = 20;
   const dashboard = { id: 'owned', ownerId: 'me', name: 'Order report', modelId: id,
     modelRevision: 3, revision: 8, tiles: [], selections: {} };
   const other = { ...dashboard, id: 'another', name: 'Another report' };
@@ -84,7 +84,7 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
     }
     if (path === '/schemer') return route.fulfill({ path: 'src/schemii/schemer/web/index.html' });
     if (path.endsWith('/auth/me')) return ok({ user: { username: 'tester', id: 'me' },
-      capabilities: viewer ? ['schemer:access'] : api.capabilities });
+      capabilities: viewer ? ['schemer:access'] : modelRevoked ? ['schemer:access', 'schemer:author'] : api.capabilities });
     if (path === apiPath + '/models/' + id + '/impact') return ok(savedModelImpact(dashboard, model));
     if (path === '/api/v1/common/query-controls') return ok({ id: 'ctl_' + 'a'.repeat(32) });
     if (path.startsWith('/api/v1/common/query-controls/')) return ok({ state: 'confirmed' });
@@ -244,6 +244,17 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
     await expect(stale.getByRole('dialog')).toContainText('now v3');
     await expect(button(stale, 'Start tile')).toHaveCount(0);
     await stale.close();
+    const deferred = await open(route);
+    failContext = true;
+    await button(deferred, 'Start tile').click();
+    await expect(button(deferred, 'Retry')).toBeVisible();
+    modelRevoked = true;
+    await button(deferred, 'Retry').click();
+    await expect(deferred.locator('#notice')).toContainText('author access');
+    await expect(deferred.locator('.tile-editor')).toHaveCount(0);
+    assert.deepEqual(writes, []);
+    await deferred.close();
+    modelRevoked = false;
     const revoked = await open(route);
     await expect(button(revoked, 'Start tile')).toBeEnabled();
     viewer = true;
