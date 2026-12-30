@@ -62,3 +62,14 @@ test('inclusive bounds allow one day and inactive optional filters are left alon
   assert.deepEqual(filterIssues(draft), []);
   assert.match(appliedFilterSummary(draft.scopes, draft.selections)[0], /2024-02-29 through 2024-02-29/);
 });
+
+test('refresh keeps a personal date range only while the same calendar proof holds', async () => {
+  const { refreshedSelections } = await import('../src/schemii/schemer/web/dashboard-refresh.js');
+  const model = { definition: { scopes: [scope] }, dateWindows: [window] };
+  const previous = { modelId: 'orders', selections: { period: { values: { a: '2024-02-29', b: '2024-03-01' } } } };
+  const next = { modelId: 'orders', selections: { period: { values: { a: 'today - 7', b: 'today' } } } };
+  const refresh = dateWindows => refreshedSelections(previous, model, next, { ...model, dateWindows }, {});
+  assert.deepEqual(refresh([]), next.selections);
+  assert.deepEqual(refresh([{ ...window, endExclusive: false }]), next.selections);
+  assert.deepEqual(refresh([{ ...window, scopeId: 'other' }, window]), previous.selections);
+});
