@@ -5,8 +5,11 @@
 .model-ai-dialog { width:min(620px,calc(100vw - 28px)); max-height:calc(var(--ui-visual-viewport-height) - 28px); overflow:auto; }
 .model-ai-dialog > header { position:sticky; top:0; z-index:1; align-items:center; }
 .model-ai-dialog h2 { font-size:17px; margin:0; }
+.model-ai-dialog[open]:has(> .model-ai-settings) { display:grid; grid-template-rows:auto minmax(0,1fr); overflow:hidden; }
+.model-ai-settings { overflow:auto; scroll-padding-block:16px; }
 .model-ai-settings, .model-ai-history { padding:18px; }
 .model-ai-settings h3 { margin:6px 0 12px; font-size:14px; }
+.model-ai-settings h3[tabindex] { width:fit-content; border-radius:3px; }
 .model-ai-settings > h3:not(:first-child) { margin-top:22px; }
 .model-ai-muted, .model-ai-settings > p { font-size:12px; color:var(--muted); line-height:1.6; }
 .model-ai-provider { border:1px solid var(--line); border-radius:7px; padding:12px; margin-bottom:9px; }

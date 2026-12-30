@@ -888,10 +888,10 @@ CASE WHEN quantity &gt; 0 THEN subtotal / quantity END</code></pre></section>
       <section class="ai-assistant__context" aria-label="Assistant context">
         <label><span>Model</span><select id="ai-assistant-model" aria-label="AI model"></select></label>
         <label><span>Reasoning</span><select id="ai-assistant-reasoning" aria-label="AI reasoning level"></select></label>
-        <button class="ai-permissions-summary" id="ai-assistant-permissions" type="button"><span>Permissions</span><strong id="ai-assistant-permissions-copy">Explain only</strong></button>
-        <p id="ai-assistant-disclosure">The assistant sees the saved workspace design. Every proposed change still requires your review.</p>
+        <button class="ai-permissions-summary" id="ai-assistant-permissions" type="button" aria-haspopup="dialog" aria-describedby="ai-assistant-disclosure"><span>Permissions</span><strong id="ai-assistant-permissions-copy"></strong></button>
+        <p id="ai-assistant-disclosure"></p>
       </section>
-      <div class="ai-assistant__notice" id="ai-assistant-notice" role="status" aria-live="polite">AI actions are proposals. You review every change before Schemii applies it.</div>
+      <div class="ai-assistant__notice" id="ai-assistant-notice" role="status" aria-live="polite" hidden></div>
       <main class="ai-assistant__body" id="ai-assistant-body">
         <div class="ai-assistant__messages" id="ai-assistant-messages" aria-live="polite"></div>
         <div class="ai-assistant__activity" id="ai-assistant-activity" aria-live="polite"></div>
@@ -919,7 +919,7 @@ CASE WHEN quantity &gt; 0 THEN subtotal / quantity END</code></pre></section>
               <label><span><strong>Analyze query results</strong><small>Allow the model to inspect temporary rows and query plans, and compare results. Running queries or obtaining plans requires its own permission below.</small></span><input type="checkbox" name="structuredDataRead"></label>
               <label><span><strong>Monitor live queries</strong><small>Allow the model to inspect query status, waits, blockers, and transaction state in this workspace. This does not allow running or cancelling queries.</small></span><input type="checkbox" name="monitorQueries"></label>
             </fieldset>
-            <p class="ai-permission-help">Choose each action independently. Related “Ask per batch” actions share one approval; Disabled actions remain blocked.</p>
+            <div class="ai-settings-section-head"><h3 id="ai-action-permissions" tabindex="-1">Action permissions</h3><p>Related “Ask per batch” actions share one approval. Disabled actions remain blocked.</p></div>
             <div id="ai-permission-actions" class="ai-permission-actions"></div>
           </form>
           <section class="ai-provider-settings" aria-labelledby="ai-provider-settings-title">

@@ -25,7 +25,7 @@
 .ai-settings-model small { color: var(--muted); font-size: var(--ui-type-helper); font-weight: 400; line-height: 1.45; letter-spacing: 0; }
 .ai-permission-list { display: grid; min-width: 0; margin: 0; padding: 14px; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .ai-permission-actions { display: grid; min-width: 0; gap: 12px; }
-.ai-permission-help { margin: 0; color: var(--muted); font-size: var(--ui-type-helper); line-height: 1.5; }
+#ai-action-permissions { width: fit-content; border-radius: 3px; scroll-margin-block-start: 16px; }
 .ai-permission-list legend { padding: 0 6px; color: var(--accent); font-size: var(--ui-type-helper); font-weight: 800; text-transform: uppercase; letter-spacing: .1em; }
 .ai-permission-list label { display: grid; min-height: 54px; padding: 9px 10px; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 14px; background: var(--canvas); border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
 .ai-permission-list label.danger { border-color: var(--danger-line); }
