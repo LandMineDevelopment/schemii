@@ -1,36 +1,22 @@
 import { timeAnalysisErrors } from './time-analysis.js';
 import { availableFields } from './report-state.js';
+import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { aggregateChoices, isNumericColumn } from '#model/model-columns.js';
 
 export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
-export const fieldKey = field => JSON.stringify([field.table, field.column]);
+export { fieldKey };
 const aggregates = new Set(['count', 'count_distinct', 'sum', 'avg', 'min', 'max']);
 export function visibleMeasures(model) {
   const { measures = [], calculations = [] } = model.definition;
   const base = measures.filter(item => item.visibility === 'visible' && item.input && aggregates.has(item.aggregate));
-  const resolved = new Map(base.map(item => [item.id, item]));
-  const formulas = new Map(calculations.filter(item => item.visibility === 'visible').map(item => [item.id, item]));
-  // Schemoo validates the saved graph and its common fact and filter scopes.
-  // Derive only the picker bindings here, never the value or drill choices.
-  function resolve(id) {
-    if (resolved.has(id)) return resolved.get(id);
-    const item = formulas.get(id);
-    if (!item) return;
-    resolved.set(id, null); // A missing, hidden or cyclic operand invalidates its parents.
-    const ratio = item.operation === 'ratio' && item.denominatorGrain === 'group';
-    const share = item.operation === 'percent_of_total' && item.denominatorGrain === 'total'
-      && item.numeratorId === item.denominatorId;
-    if (!(ratio || share) || item.filterScope !== 'filtered') return;
-    const left = resolve(item.numeratorId), right = resolve(item.denominatorId);
-    if (!left || !right) return;
-    const common = new Set(right.dimensions?.map(fieldKey));
-    const components = [...new Set([...(left.components || [left]), ...(right.components || [right])])];
-    const result = { ...item, components, requiredScopeIds: left.requiredScopeIds,
-      dimensions: (left.dimensions || []).filter(field => common.has(fieldKey(field))) };
-    resolved.set(id, result);
-    return result;
+  const index = measureIndex({ measures: base, calculations });
+  const choices = [...base];
+  for (const item of calculations) {
+    if (item.visibility !== 'visible') continue;
+    const { measure, components, width } = bindMeasure(index, item);
+    if (measure) choices.push({ ...measure, components, width });
   }
-  return base.concat(Array.from(formulas.keys(), resolve).filter(Boolean));
+  return choices;
 }
 export function savedMeasure(tile, model) {
   if (tile.measure && model && tile.measure.modelRevision === model.revision) {
@@ -42,9 +28,8 @@ export function drillSourceCount(tile, measure) {
   if (measure) for (const component of measure.components || [measure]) sources.push(component.input);
   return new Set(sources.map(fieldKey)).size;
 }
-// The calculation query projects one input per base measure before aggregation,
-// even for two different aggregates of the same physical column.
-export const dimensionLimit = measure => 64 - (measure?.components?.length || 1);
+// Reserve the widest intermediate projection, including group and total values.
+export const dimensionLimit = measure => 64 - (measure?.width ?? 1);
 function incompatibleDimensions(tile, measure) {
   const allowed = new Set(measure.dimensions?.map(fieldKey));
   return tile.dimensions.some(field => !allowed.has(fieldKey(field)) || (field.aggregate && field.aggregate !== 'none'));

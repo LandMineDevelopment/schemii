@@ -86,6 +86,26 @@ test('nested saved calculations share dimensions and filter prompts, with one in
   }
 });
 
+test('the editor reserves both group and total operands of nested calculations', () => {
+  const dimensions = Array.from({ length: 63 }, (_, i) => ({ table: 'fact', column: String(i) }));
+  const measures = ['won', 'attempts'].map(id => ({ id, visibility: 'visible', aggregate: 'sum', dimensions,
+    factKey: ['id'], requiredScopeIds: [], input: { table: 'fact', column: id, family: 'integer' } }));
+  const rate = { id: 'rate', visibility: 'visible', operation: 'ratio', denominatorGrain: 'group',
+    numeratorId: 'won', denominatorId: 'attempts', filterScope: 'filtered' };
+  const share = { ...rate, id: 'share', operation: 'percent_of_total', denominatorGrain: 'total', denominatorId: 'won' };
+  for (const [denominatorId, limit] of [['won', 62], ['rate', 61]]) {
+    const result = { ...rate, id: 'result', numeratorId: 'share', denominatorId };
+    const model = { revision: 3, definition: { measures, calculations: [share, rate, result] } };
+    const tile = { title: 'Share', kind: 'bar', dimensions: dimensions.slice(0, limit), measures: [],
+      measure: { id: 'result', modelRevision: 3 } };
+    assert.deepEqual(tileErrors(tile, model), []);
+    assert.equal(needsTileRepair(tile, model), false);
+    tile.dimensions.push(dimensions[limit]);
+    assert.ok(tileErrors(tile, model).some(error => error.includes(limit + ' dimensions')));
+    assert.equal(needsTileRepair(tile, model), true);
+  }
+});
+
 test('a composite drill requires distinct, labeled choices from the matching preview', () => {
   const tile = { kind: 'kpi', dimensions: [], measures: [], measure: { id: 'share', modelRevision: 2 } };
   const choice = { componentIndex: 0, label: 'Sales', role: 'Numerator and denominator', grain: 'total' };
