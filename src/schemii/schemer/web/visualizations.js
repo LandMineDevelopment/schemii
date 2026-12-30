@@ -88,7 +88,10 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   const { compact = false, modelId } = settings;
   // Viewer projections hide the configured detail fields. The plan supplies
   // eligibility separately from the caller's current permission to drill.
-  const onDrill = fullResult.plan?.drillAvailable === true ? settings.onDrill : null;
+  // A single-output mark cannot choose a calculation component on the user's behalf.
+  const plan = fullResult.plan;
+  const onDrill = plan?.drillAvailable === true && plan.drillComponents === undefined && !plan.measure?.calculation
+    ? settings.onDrill : null;
   const count = resultMeasureCount(tile, fullResult);
   const message = tile.kind === 'kpi' ? kpiMessage(tile, fullResult, count)
     : fullResult.rows.length && tile.kind !== 'detail' && !count ? 'The result does not match this tile. Refresh the dashboard.' : '';

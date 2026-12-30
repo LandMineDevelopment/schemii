@@ -299,9 +299,14 @@ await offlineReport(response, async page => {
   assert.deepEqual(sourceReads, []);
   delete plans.kpi.scalar;
   plans.bar.drillAvailable = false;
+  plans.aggregate.drillComponents = [{ componentIndex: 0, role: 'Numerator', grain: 'group', label: 'Units' }];
   await page.reload();
   await expect(card('kpi').locator('.empty-state')).toContainText('aggregation report');
   await expect(card('kpi').locator('.kpi-value')).toHaveCount(0);
+  await open('aggregate');
+  await expect(viewer.locator('tbody')).toContainText('paid');
+  await expect(viewer.locator('.drill-mark')).toHaveCount(0);
+  await close();
   await open('bar');
   await expect(viewer.locator('.bar-group')).toHaveCount(2);
   await expect(viewer.locator('.drill-mark')).toHaveCount(0);

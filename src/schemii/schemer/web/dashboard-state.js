@@ -37,7 +37,11 @@ export function isKpiMeasure(tile, count = measureCount(tile)) {
 }
 export function needsTileRepair(tile, model) {
   const measure = savedMeasure(tile, model);
-  return (tile.measure && !measure) || (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
+  // Editing another tile must preserve a current calculation, even when
+  // its components are not among the base measures in the picker.
+  const calculation = tile.measure && tile.measure.modelRevision === model?.revision
+    && model.definition.calculations?.some(item => item.id === tile.measure.id && item.visibility === 'visible');
+  return (tile.measure && !measure && !calculation) || (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
 }
 export function newTile() {
   return { id: crypto.randomUUID(), title: '', kind: 'bar', dimensions: [], measures: [], detailFields: [], reportFilters: [], limit: 100 };

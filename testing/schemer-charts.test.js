@@ -4,6 +4,17 @@ import { linePath, lineSeries, lineTicks, measureTicks } from '../src/schemii/sc
 import { needsTileRepair, tileErrors, resultMeasureCount } from '../src/schemii/schemer/web/dashboard-state.js';
 import { timeSeries } from '../src/schemii/schemer/web/time-analysis.js';
 
+test('editing another tile preserves current visible calculation pins', () => {
+  const tile = { kind: 'bar', dimensions: [{ table: 'orders', column: 'region' }], measures: [],
+    measure: { id: 'share', modelRevision: 4 } };
+  const calculation = { id: 'share', visibility: 'visible', operation: 'percent_of_total' };
+  const model = { revision: 4, definition: { calculations: [calculation] } };
+  assert.equal(needsTileRepair(tile, model), false);
+  assert.equal(needsTileRepair(tile, { ...model, revision: 5 }), true);
+  calculation.visibility = 'hidden';
+  assert.equal(needsTileRepair(tile, model), true);
+});
+
 test('a model measure takes one output and one distinct input even when the input is a drill column', () => {
   const fields = Array.from({ length: 65 }, (_, index) => ({ table: 'o', column: String(index) }));
   const measure = { id: 'spend', visibility: 'visible', aggregate: 'sum', input: fields[0], dimensions: fields.slice(1) };
