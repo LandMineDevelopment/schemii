@@ -19,10 +19,13 @@ def _invalid():
 class PivotResult:
     def __init__(self, options, *, export):
         self.export = export
-        axes = PivotOptions.model_validate({
-            name: options[name] for field in PivotOptions.model_fields.values()
-            if (name := field.alias) in options
-        })
+        axes = PivotOptions.model_validate(
+            {
+                name: options[name]
+                for field in PivotOptions.model_fields.values()
+                if (name := field.alias) in options
+            }
+        )
         self.projection = NESTED_PIVOT_COLUMNS if axes.nested else PIVOT_COLUMNS
         self.row_keys, self.column_keys = axes.row_keys, axes.column_keys
         self.keys = {"r": "row", "c": "column"}
@@ -30,7 +33,9 @@ class PivotResult:
         self.enabled = {group.column: group.enabled for group in self.groups}
         if axes.nested:
             self.keys.update(r2="rowChild", c2="columnChild")
-            self.enabled.update(rowChild=axes.row_levels == 2, columnChild=axes.column_levels == 2)
+            self.enabled.update(
+                rowChild=axes.row_levels == 2, columnChild=axes.column_levels == 2
+            )
         self.shape = None
         self.rows: set[tuple[bytes, ...]] = set()
         self.columns: set[tuple[bytes, ...]] = set()
@@ -92,7 +97,11 @@ class PivotResult:
         self.rows.add(row_id)
         self.columns.add(column_id)
         self.cells.add(pair)
-        if (len(self.rows) > shape[0] or len(self.columns) > shape[1] or len(self.cells) > shape[2]):
+        if (
+            len(self.rows) > shape[0]
+            or len(self.columns) > shape[1]
+            or len(self.cells) > shape[2]
+        ):
             _invalid()
         for group in self.groups:
             if group.enabled:

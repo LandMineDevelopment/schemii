@@ -10,7 +10,9 @@ from secrets import token_urlsafe
 from fastapi.testclient import TestClient
 
 import adapter_fixtures as inputs
-from metric_pivots import DAY, PIVOTS, REGION, download, pivot_contributors, pivot_values, ratio
+from metric_pivots import (
+    DAY, LEVELS, PIVOTS, REGION, download, nested_preview, pivot_contributors, pivot_values, ratio,
+)
 from model_relationships import execution_rows, explore_rows
 from schemii.common.backends.placement import Locality
 from working_reviews import stage
@@ -52,7 +54,7 @@ def model_request(catalog):
             additivity="additive",
             input=dict(table="fact", column=key, family="integer"),
             factKey=["tenant", "item"],
-            dimensions=[REGION, DAY],
+            dimensions=LEVELS,
             requiredScopeIds=["eligible"],
         )
         for key in ("units", "visits")
@@ -137,19 +139,21 @@ def save(api, author, fixture, reader):
         dimensions=[REGION, DAY], detailFields=DETAIL,
     )
     mean, distinct = dict(units, id="avg"), dict(units, id="count_distinct")
+    hierarchy = dict(pivot, id="nested", title="Units by region, tenant, date and item",
+                     dimensions=LEVELS, measure=mean, pivot=dict(rowLevels=2, columnLevels=2))
     request = dict(
         name="Rates",
         modelId=model["id"],
         modelRevision=revision,
         tiles=[kpi, grouped, trend, pivot, dict(pivot, id="avg", title="Average", measure=mean),
-               dict(pivot, id="count_distinct", title="Distinct", measure=distinct), comparison],
+               dict(pivot, id="count_distinct", title="Distinct", measure=distinct), hierarchy, comparison],
     )
     saved = api(author, "POST", DASHBOARDS, request, 201)
     dashboard = api(author, "GET", DASHBOARDS + "/" + saved["id"])
     assert (
         dashboard["modelId"] == model["id"] and dashboard["modelRevision"] == revision
     )
-    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, units, units, mean, distinct, relative]
+    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, units, units, mean, distinct, mean, relative]
     return model, dashboard
 
 
@@ -222,13 +226,13 @@ def preview(viewer, path, body):
         and execution["executionId"]
         and end == {"type": "end"}
     )
-    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "trend", *PIVOTS, "relative"]
+    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "trend", *PIVOTS, "nested", "relative"]
     for event in events:
         if event["type"] == "error":
             code = event.get("code")
             if code in {"invalid_pivot_result", "pivot_too_large", "snapshot_denied", "snapshot_limit"}:
                 print("Metric preview refused:", code, file=sys.stderr, flush=True)
-            raise AssertionError("Expected all seven previews")
+            raise AssertionError("Expected all eight previews")
     assert len(events) == 2 * len(start["tiles"])
     for index, tile in enumerate(start["tiles"]):
         page, done = events[2 * index : 2 * index + 2]
@@ -253,6 +257,10 @@ def preview(viewer, path, body):
                 "units": "units per visit", "displayFormat": "percent"
             }
             ratio(row[0], WEIGHTED)
+        elif tile["tileId"] == "nested":
+            assert plan["pivot"]["rowSubtotals"] and plan["pivot"]["columnSubtotals"]
+            assert plan["drillAvailable"] and len(plan["outputLabels"]) == 31
+            nested_preview(row)
         elif tile["tileId"] in PIVOTS:
             assert plan["pivot"]["grandTotal"] and plan["drillAvailable"]
             assert row[:2] == ["East", "2024-02-29"]

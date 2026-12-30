@@ -26,7 +26,11 @@ class PivotTotal(NamedTuple):
 
     @property
     def column(self) -> str:
-        return self.scope + "Total" if self.scope in {"row", "column", "grand"} else self.scope
+        return (
+            self.scope + "Total"
+            if self.scope in {"row", "column", "grand"}
+            else self.scope
+        )
 
 
 class PivotOptions(Contract):
@@ -48,11 +52,11 @@ class PivotOptions(Contract):
 
     @property
     def row_keys(self) -> tuple[str, ...]:
-        return ("r", "r2")[:self.row_levels]
+        return ("r", "r2")[: self.row_levels]
 
     @property
     def column_keys(self) -> tuple[str, ...]:
-        return ("c", "c2")[:self.column_levels]
+        return ("c", "c2")[: self.column_levels]
 
     def totals(self) -> tuple[PivotTotal, ...]:
         """SQL groups, wire validation and contributor drill use the same keys."""
@@ -65,12 +69,15 @@ class PivotOptions(Contract):
         if not self.nested:
             return base
         rs, cs = self.row_subtotals, self.column_subtotals
-        return (*base,
+        return (
+            *base,
             PivotTotal("rowSubtotal", "rs", rows[:1] + columns, rs),
             PivotTotal("columnSubtotal", "cs", rows + columns[:1], cs),
             PivotTotal("groupSubtotal", "gs", ("r", "c"), rs and cs),
             PivotTotal("rowSubtotalTotal", "rst", rows[:1], rs and self.row_totals),
-            PivotTotal("columnSubtotalTotal", "cst", columns[:1], cs and self.column_totals),
+            PivotTotal(
+                "columnSubtotalTotal", "cst", columns[:1], cs and self.column_totals
+            ),
         )
 
     @model_validator(mode="after")
