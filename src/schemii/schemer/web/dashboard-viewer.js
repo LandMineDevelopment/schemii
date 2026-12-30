@@ -7,9 +7,7 @@ import { requestJson } from '#common/http.js';
 import { queryJson } from '#common/query-control.js';
 import { readExecution } from '#common/query-execution.js';
 import { disposeSelects } from '#model/select.js';
-import { renderParameterValues } from '#model/filter-controls.js';
-import { clearEditorValidation } from '#model/editor-validation.js';
-import { appliedFilterSummary, createSlicerDraft, filterIssues, renderFilterSummary, showFilterIssues } from './filter-summary.js';
+import { createDashboardFilters } from './dashboard-filters.js';
 import { openExpanded, openSql } from './result-viewer.js';
 
 const $ = id => document.getElementById(id);
@@ -17,8 +15,8 @@ const $ = id => document.getElementById(id);
 // The viewer owns the authorized context. The editor can submit a revision,
 // but only this owner can retain the old results or publish a replacement.
 export function createDashboardViewer({ API, signal, message, revoke, renderAccess, changed, cleared, access, bindEditor }) {
-  let dashboard, model, catalog, slicerDraft, slicersDirty = false, filtersExpanded = false;
-  let writing, saving = false, slicerEditVersion = 0;
+  let dashboard, model, catalog, savedSelections;
+  let writing, saving = false;
   let permissions = { edit: false, export: false, drill: false };
   let contextRequest, planRequest, deferredOpen, deferredRun, retryTimer, retryAt = 0, maximumTiles;
   const labels = new Map();
@@ -30,8 +28,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     get editable() { return permissions.edit; },
     get maximumTiles() { return maximumTiles; },
     get modelLink() { return access().modelAuthor ? $('review-dashboard-model').href : null; },
-    get selections() { return slicerDraft.selections; },
-    get editVersion() { return slicerEditVersion; },
+    get selections() { return filters.draft.selections; },
+    get editVersion() { return filters.version; },
     checkLeave, beginSave, modelNeedsUpdate, loadDomainOptions, stopRuns, runAll,
     readContext: (id, signal) => reportRead(contextUrl(id), { signal }),
     readImpact: (source, signal) => reportRead(`${API}/models/${encodeURIComponent(source.id)}/impact`,
@@ -40,13 +38,29 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     acceptSave, renderTiles, adoptModel,
   });
   const streams = new DashboardStreams({
-    changed: id => grid.schedule(id),
+    changed: id => { grid.schedule(id); filters.scheduleCoverage(id); },
     running: running => { $('stop-dashboard').hidden = !running; },
     denied: revoke,
     busy: reportBusy, verify: verifyScope,
   });
   const grid = createTileGrid($('tile-grid'), streams, {
     ...editor.tiles, sql: showTileSql, expand, retry: runTile,
+  });
+
+  const filters = createDashboardFilters({
+    signal, labels, loadDomainOptions,
+    context: () => ({ dashboard, model, catalog, saved: savedSelections, caches: streams.main,
+      editable: permissions.edit, stale: modelNeedsUpdate() }),
+    onPending() {
+      stopRuns(); renderTiles(); renderModelUpdate();
+      if (retryAt) message('');
+    },
+    onReset() {
+      stopRuns();
+      if (!permissions.edit) dashboard = { ...dashboard, selections: savedSelections };
+      filters.render(); renderTiles(); renderModelUpdate();
+      if (!modelNeedsUpdate()) { message(''); void runAll(); }
+    },
   });
 
   function currentView() {
@@ -59,6 +73,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     deferredRun = null;
     planRequest?.abort();
     streams.stop(keepCache);
+    filters.scheduleCoverage();
   }
 
   // A single admission deadline covers all report reads. Expiry only enables
@@ -66,7 +81,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   function syncCapacity() {
     const remaining = retryAt - Date.now();
     for (const button of document.querySelectorAll('.dashboard-link, .report-retry')) button.disabled = remaining > 0;
-    for (const id of ['refresh-dashboard', 'apply-slicers', 'update-dashboard-model']) $(id).disabled = saving || remaining > 0;
+    filters.setBlocked(saving || remaining > 0);
+    for (const id of ['refresh-dashboard', 'update-dashboard-model']) $(id).disabled = saving || remaining > 0;
     clearTimeout(retryTimer);
     if (remaining > 0) retryTimer = setTimeout(syncCapacity, Math.min(remaining, 2147483647));
     else retryAt = 0;
@@ -105,17 +121,18 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     if (selection) return;
     const origin = dashboard;
     retryMessage('Reports are busy. Your filters are unchanged.', () => {
-      if (dashboard !== origin || saving || slicersDirty) return;
+      if (dashboard !== origin || saving || filters.dirty) return;
       message('');
       if (!id) void refreshDashboard();
       else void runTile(origin.tiles.find(tile => tile.id === id));
     });
   }
 
-  function checkLeave() { return !slicersDirty || window.confirm('Discard unapplied slicer changes?'); }
+  function checkLeave() { return !filters.dirty || window.confirm('Discard unapplied filter changes?'); }
   function setSaving(value) {
     saving = value;
-    for (const id of ['create-dashboard', 'welcome-create', 'rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'manage-dashboard-filters', 'add-tile', 'apply-slicers', 'refresh-dashboard', 'update-dashboard-model']) $(id).disabled = value;
+    filters.setBlocked(value);
+    for (const id of ['create-dashboard', 'welcome-create', 'rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'manage-dashboard-filters', 'add-tile', 'refresh-dashboard', 'update-dashboard-model']) $(id).disabled = value;
     if (retryAt) syncCapacity();
   }
 
@@ -154,6 +171,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       if (dashboard !== original) return;
     }
     dashboard = saved;
+    savedSelections = saved.selections;
     if (streams.view) streams.saved(original, currentView());
     if (saved.name !== original.name || saved.tiles.length !== original.tiles.length) {
       changed(saved); renderHeading();
@@ -161,13 +179,12 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   }
   function adoptModel(context, version) {
     model = context.model; catalog = context.catalog; maximumTiles = context.maximumTiles; permissions = context.permissions;
-    slicersDirty = version !== slicerEditVersion;
-    labels.clear(); renderHeading();
-    if (slicersDirty) {
-      $('apply-slicers').hidden = false; renderFilterDisclosure(); renderTiles();
+    labels.clear();
+    if (version !== filters.version) {
+      renderHeading(); filters.disclose(); renderTiles();
       return message('Model updated. Apply your newer filter changes when ready.');
     }
-    renderSlicers(); renderTiles();
+    filters.render(); renderHeading(); renderTiles();
     message('Dashboard updated to the current model.'); void runAll();
   }
 
@@ -187,39 +204,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     const review = dashboard.tiles.some(tile => tile.measure) ? ' Reselect each saved measure before saving.' : '';
     $('model-update-message').textContent = `This dashboard uses ${model.name} v${dashboard.modelRevision}. Review tiles and filters before updating to v${model.revision}.${review}`;
     $('review-dashboard-model').href = `/schemoo?model=${encodeURIComponent(model.id)}`;
-    $('update-dashboard-model').textContent = `Update to v${model.revision}${slicersDirty ? ' and apply filters' : ''}`;
-  }
-  function renderSlicers() {
-    disposeSelects($('slicers'));
-    slicerDraft = createSlicerDraft(model, dashboard);
-    renderParameterValues($('slicers'), { draft: slicerDraft, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain: loadDomainOptions, onChange: () => {
-      slicerEditVersion += 1;
-      const status = $('slicer-status'), pending = modelNeedsUpdate() ? 'Update the model to apply these filters.' : 'Filters changed. Apply to update every tile.';
-      if (status.textContent !== pending) { clearEditorValidation($('slicers'), status); status.textContent = pending; }
-      if (slicersDirty) return;
-      slicersDirty = true; stopRuns(); renderTiles();
-      if (retryAt) message('');
-      $('apply-slicers').classList.add('primary');
-      renderModelUpdate();
-      renderFilterDisclosure();
-    } });
-    renderAppliedFilters();
-  }
-  function renderAppliedFilters() {
-    $('apply-slicers').classList.remove('primary');
-    const issues = filterIssues(slicerDraft);
-    $('slicer-status').textContent = issues.map(issue => issue.message).join(' ');
-    if (issues.length) filtersExpanded = true;
-    $('apply-slicers').hidden = !slicerDraft.scopes.length || modelNeedsUpdate();
-    renderFilterDisclosure();
-  }
-  function renderFilterDisclosure() {
-    $('slicer-panel').hidden = !filtersExpanded;
-    $('toggle-dashboard-filters').setAttribute('aria-expanded', String(filtersExpanded));
-    $('toggle-dashboard-filters').title = filtersExpanded ? 'Collapse dashboard filters' : 'Expand dashboard filters';
-    $('filter-summary').hidden = filtersExpanded;
-    const applied = appliedFilterSummary(slicerDraft.scopes, dashboard.selections, labels);
-    renderFilterSummary($('filter-summary'), applied, slicersDirty);
+    $('update-dashboard-model').textContent = `Update to v${model.revision}${filters.dirty ? ' and apply filters' : ''}`;
   }
   function loadDomainOptions(context) {
     const controller = new AbortController();
@@ -256,16 +241,11 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   }
 
   function renderTiles({ runId, resetFilters = false } = {}) {
-    if (resetFilters) { slicersDirty = false; renderSlicers(); }
-    // An optional input can still apply on an individual tile. The shared
-    // projection deliberately omits which measures require which scopes.
-    const hasPrompts = dashboard.optionalFilters?.length && dashboard.tiles.some(tile => tile.kind !== 'detail' && !tile.measures?.length);
-    $('slicer-panel').querySelector('header .hint').textContent = hasPrompts
-      ? 'Activate a filter to edit its values. Turn it off before applying to use them only on tiles that require it.'
-      : 'Applies to every tile';
-    const placeholder = slicersDirty ? 'Apply your filters to load this tile.'
+    if (resetFilters) filters.render();
+    filters.scheduleCoverage();
+    const placeholder = filters.dirty ? 'Apply your filters to load this tile.'
       : modelNeedsUpdate() ? 'Waiting for a model update.'
-      : filterIssues(slicerDraft).length ? 'Check the dashboard filters to load this tile.' : 'Open or refresh to load this tile.';
+      : filters.incomplete ? 'Check the dashboard filters to load this tile.' : 'Open or refresh to load this tile.';
     grid.reconcile(dashboard.tiles, permissions.edit, permissions.edit ? dashboard.modelId : null, placeholder);
     if (runId && !streams.main.has(runId)) void runTile(dashboard.tiles.find(tile => tile.id === runId));
   }
@@ -273,8 +253,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   function readyToRun() {
     if (!dashboard || Date.now() < retryAt) return false;
     if (!model || model.revision !== dashboard.modelRevision) { message(staleModelMessage(permissions.edit)); return false; }
-    if (slicersDirty) { message('Apply the dashboard slicers first.'); return false; }
-    return !filterIssues(slicerDraft).length;
+    if (filters.dirty) { message('Apply the dashboard filters first.'); return false; }
+    return !filters.incomplete;
   }
   function runTile(tile) {
     if (!tile || !readyToRun()) return;
@@ -356,14 +336,11 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     for (const dialog of document.querySelectorAll('dialog[open]:not(#quick-start-dialog)')) {
       disposeSelects(dialog); dialog.close();
     }
-    dashboard = model = catalog = slicerDraft = null;
-    slicersDirty = filtersExpanded = false;
+    dashboard = model = catalog = savedSelections = null;
+    filters.clear();
     permissions = { edit: false, export: false, drill: false };
     cleared();
-    disposeSelects($('slicers')); $('slicers').replaceChildren();
-    $('filter-summary').replaceChildren();
-    $('filter-summary').hidden = $('slicer-panel').hidden = $('dashboard-content').hidden = true;
-    $('toggle-dashboard-filters').setAttribute('aria-expanded', 'false');
+    $('dashboard-content').hidden = true;
     $('dashboard-source').removeAttribute('title');
     $('review-dashboard-model').removeAttribute('href');
     $('model-update-message').textContent = '';
@@ -400,12 +377,12 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       stopRuns(); labels.clear();
       permissions = { ...context.permissions, edit: access().author && context.permissions.edit };
       dashboard = refresh && wasViewer && !permissions.edit
-        ? { ...next, selections: refreshedSelections(origin, previousModel, next, context.model) } : next;
-      model = context.model; catalog = context.catalog; maximumTiles = context.maximumTiles; slicersDirty = false;
+        ? { ...next, selections: refreshedSelections(origin, previousModel, next, context.model, savedSelections) } : next;
+      model = context.model; catalog = context.catalog; maximumTiles = context.maximumTiles; savedSelections = next.selections;
       changed(next, true);
       $('empty-dashboard').hidden = true; $('dashboard-content').hidden = false;
       history.replaceState(null, '', `/schemer?dashboard=${encodeURIComponent(id)}`);
-      renderHeading(); renderSlicers(); renderTiles();
+      filters.render(); renderHeading(); renderTiles();
       message('');
       if (modelNeedsUpdate()) message(permissions.edit && !access().modelAuthor
         ? 'The source model changed. Review this dashboard before updating.' : staleModelMessage(permissions.edit));
@@ -431,15 +408,11 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
 
   $('refresh-dashboard').addEventListener('click', refreshDashboard, { signal });
   $('stop-dashboard').addEventListener('click', () => stopRuns({ keepCache: true }), { signal });
-  $('toggle-dashboard-filters').addEventListener('click', () => {
-    if (!model || !slicerDraft) return;
-    filtersExpanded = !filtersExpanded; renderFilterDisclosure();
-  }, { signal });
   $('apply-slicers').addEventListener('click', async () => {
-    if (saving || Date.now() < retryAt || !dashboard || !model || !slicerDraft) return;
-    if (showFilterIssues($('slicers'), $('slicer-status'), filterIssues(slicerDraft))) return;
-    if (!slicersDirty) return refreshDashboard();
-    const draft = slicerDraft, source = model, version = slicerEditVersion;
+    if (saving || Date.now() < retryAt || !dashboard || !model || !filters.draft) return;
+    if (filters.invalid()) return;
+    if (!filters.dirty) return refreshDashboard();
+    const draft = filters.draft, source = model, version = filters.version;
     let current = dashboard;
     try {
       const selections = structuredClone(draft.selections);
@@ -448,25 +421,23 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
         current = { ...dashboard, selections };
         dashboard = current;
       }
-      if (dashboard !== current || model !== source || slicerDraft !== draft) return;
+      if (dashboard !== current || model !== source || filters.draft !== draft) return;
       message('');
-      if (slicerEditVersion !== version) {
+      if (filters.version !== version) {
         // The saved revision is the base for the next Apply. Keep the live
         // controls and dirty draft, and only refresh the applied summary.
-        renderFilterDisclosure();
+        filters.disclose();
         return;
       }
-      slicersDirty = false;
-      if (JSON.stringify(draft.selections) === JSON.stringify(current.selections)) renderAppliedFilters();
-      else renderSlicers();
+      if (JSON.stringify(draft.selections) === JSON.stringify(current.selections)) filters.applied();
+      else filters.render();
       await runAll();
     } catch (error) {
-      if (dashboard !== current || model !== source || slicerDraft !== draft) return;
+      if (dashboard !== current || model !== source || filters.draft !== draft) return;
       if (error.code !== 'invalid_dashboard_filter') return message(error.message);
-      if (slicerEditVersion !== version) return;
-      filtersExpanded = true; renderFilterDisclosure();
-      const key = JSON.stringify([error.details.scopeId, error.details.parameterId]);
-      showFilterIssues($('slicers'), $('slicer-status'), [{ key, message: error.message }]);
+      if (filters.version !== version) return;
+      const key = JSON.stringify([error.details?.scopeId, error.details?.parameterId]);
+      filters.invalid([{ key, message: error.message }]);
     }
   }, { signal });
   function visibilityChanged() {
@@ -486,13 +457,13 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     } else if (deferredRun && deferredRun === dashboard) void runAll();
   }
   document.addEventListener('visibilitychange', visibilityChanged, { signal });
-  window.addEventListener('beforeunload', event => { if (slicersDirty) { event.preventDefault(); event.returnValue = ''; } }, { signal });
+  window.addEventListener('beforeunload', event => { if (filters.dirty) { event.preventDefault(); event.returnValue = ''; } }, { signal });
   signal.addEventListener('abort', () => { clearTimeout(retryTimer); retryAt = 0; }, { once: true });
   return {
     openDashboard, clearView, checkLeave, retryMessage, reportRead,
     get dashboard() { return dashboard; },
     get permissions() { return permissions; },
-    get dirty() { return slicersDirty || editor.reviewing; },
+    get dirty() { return filters.dirty || editor.reviewing; },
     get saving() { return saving; },
     get busy() { return Date.now() < retryAt; },
     get opening() { return contextRequest?.dashboardId ?? deferredOpen?.id; },

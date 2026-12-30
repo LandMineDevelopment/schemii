@@ -2,6 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <script type="importmap">{"imports":{"#common/":"/assets/common/","#model/":"/schemoo-assets/"}}</script>
 <title>Schemer · Analytics dashboards</title><link rel="stylesheet" href="/assets/common/ui.css"><link rel="stylesheet" href="/assets/common/searchable-select.css"><link rel="stylesheet" href="/assets/common/async-value-select.css"><link rel="stylesheet" href="/assets/common/model-assistant.css"><link rel="stylesheet" href="/schemoo-assets/filter-controls.css"><link rel="stylesheet" href="/schemoo-assets/help.css"><link rel="stylesheet" href="/schemoo-assets/repetition.css"><link rel="stylesheet" href="/schemer-assets/studio.css">
+<link rel="stylesheet" href="/schemer-assets/dashboard-filters.css">
 <link rel="preload" as="style" href="/assets/common/ai-permissions.css">
 <link rel="preload" as="style" href="/assets/common/ai-chat.css">
 <link rel="modulepreload" href="/schemer-assets/tile-grid.js">
@@ -50,12 +51,31 @@
         </div>
       </header>
       <section id="model-update" class="model-update" aria-live="polite" hidden><div><strong>Model update available</strong><p id="model-update-message"></p></div><div class="model-update-actions"><a id="review-dashboard-model" class="ui-button" href="/schemoo">Review model</a><button id="update-dashboard-model" type="button" class="ui-button primary">Update dashboard</button></div></section>
-<div class="filter-bar">
+      <div class="filter-bar">
         <button id="toggle-dashboard-filters" class="ui-button" data-ui-icon-leading="filter" aria-expanded="false" aria-controls="slicer-panel">Filters</button>
-        <div id="filter-summary" class="filter-summary" role="status" aria-label="Applied dashboard filters"></div>
+        <div id="filter-summary" class="filter-summary" role="status" aria-label="Dashboard filter choices">
+          <div id="selection-summary" class="filter-summary"></div>
+          <span id="coverage-summary" class="hint"></span>
+        </div>
       </div>
-<section id="slicer-panel" class="slicer-panel" aria-label="Dashboard filters" hidden><header><div><strong>Dashboard filters</strong><span class="hint">Applies to every tile</span></div><div class="actions"><button id="manage-dashboard-filters" class="ui-button">Choose filters</button><button id="apply-slicers" class="ui-button">Apply filters</button></div></header><div id="slicers"></div><p id="slicer-status" class="hint" role="status"></p></section>
-<div id="tile-grid" class="tile-grid" aria-label="Analytics tiles"></div>
+      <section id="slicer-panel" class="slicer-panel" aria-label="Dashboard filters" hidden>
+        <header>
+          <div><strong>Dashboard filters</strong><span id="filter-mode" class="hint"></span></div>
+          <div class="actions">
+            <button id="manage-dashboard-filters" class="ui-button">Choose filters</button>
+            <button id="reset-slicers" type="button" class="ui-button" aria-haspopup="dialog">Reset</button>
+            <button id="apply-slicers" type="button" class="ui-button" aria-describedby="filter-mode">Apply filters</button>
+          </div>
+        </header>
+        <div id="slicers"></div>
+        <p id="slicer-status" class="hint" role="status"></p>
+        <section id="filter-coverage" aria-labelledby="filter-coverage-heading">
+          <h3 id="filter-coverage-heading">Filters by tile</h3>
+          <p id="filter-guidance" class="hint"></p>
+          <div id="tile-coverage"></div>
+        </section>
+      </section>
+      <div id="tile-grid" class="tile-grid" aria-label="Analytics tiles"></div>
     </div>
   </main>
 </div>
