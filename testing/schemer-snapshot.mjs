@@ -135,6 +135,25 @@ await offlineReport(handle, async page => {
   await expect(summary).toContainText('Stopped Showing stale results');
   finishBatch();
   await expect(regions.locator('.bar-number').first()).toHaveText('45');
+  const beforeExpand = reads.slice();
+  await regions.press('Enter');
+  const expanded = page.locator('.expanded-chart-pane');
+  await expect(expanded.locator('.viewer-status')).toContainText('Stopped · stale preview');
+  await expect(expanded.locator('.viewer-status')).toContainText(individual);
+  await expect(expanded.locator('.bar-number').first()).toHaveText('45');
+  await expect(expanded.getByRole('button', { name: /CSV|Download|SQL/ })).toHaveCount(0);
+  await capture('stopped-expanded-390');
+  await button('Close expanded tile').click();
+  assert.deepEqual(reads, beforeExpand);
+
+  // A later context failure still displays that same completed tile.
+  mode = 'unavailable';
+  await refresh.click();
+  await expect(status).toContainText('Refresh failed · stale preview');
+  await expect(regions.locator('.bar-number').first()).toHaveText('45');
+  const afterContext = reads.slice();
+  await checkRetained('failed', 1440);
+  assert.deepEqual(reads, afterContext);
 
   catalog.connectionRevision++;
   mode = 'partial';

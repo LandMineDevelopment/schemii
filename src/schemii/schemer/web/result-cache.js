@@ -87,6 +87,13 @@ export class CacheBudget {
   release(bytes, rows) { this.bytes = Math.max(0, this.bytes - bytes); this.rows = Math.max(0, this.rows - rows); }
 }
 
+// Retained results can be inspected locally only after the refresh settles.
+export function canExpand(cache) {
+  if (!cache?.refresh) return !!cache;
+  const shown = cache.retainedPreview || cache;
+  return shown.complete && !shown.hasMore && ['failed', 'canceled'].includes(cache.refresh);
+}
+
 /** One eager stream; navigation only reads its bounded browser cache. */
 export class ResultCache {
   constructor({ start, pageSize = 100, onChange = () => {}, budget = new CacheBudget() }) {
@@ -96,8 +103,9 @@ export class ResultCache {
   }
   subscribe(callback) { this.listeners.add(callback); return () => this.listeners.delete(callback); }
   notify() { if (this.disposed) return; this.onChange(); for (const listener of this.listeners) listener(); }
-  // Only the grid may show this preview. It is never a result of the new
-  // request and cannot supply that request's SQL, drill or cached export.
+  // A retained preview is inspectable but never supplies a replacement's
+  // SQL, drill or cached export.
+  get retainedPreview() { return this.error && this.previous; }
   replace(cache) {
     if (cache.previous) {
       this.previous = cache.previous;
@@ -119,6 +127,8 @@ export class ResultCache {
   accept(frame) {
     if (this.closed) return;
     if (frame.type === 'start') { this.started = true; this.plan = frame.plan || {}; this.snapshotAt = frame.snapshotAt; }
+    // The start frame carries plans, before the server reserves an execution.
+    if (frame.type === 'execution' || frame.type === 'rows') this.executing = true;
     if (frame.type === 'rows' && !this.limitReached) {
       if (frame.rows.length) this.dropPreview();
       if (!this.columns.length) this.columns = frame.columns.map((column, index) => ({ ...column, name: this.plan?.outputLabels?.[index] || column.name }));
@@ -149,7 +159,7 @@ export class ResultCache {
     this.loading = this.hasMore = this.complete = false;
     if (lostAccess(error) || staleReport(error)) this.clearRows();
     else if (error.status >= 400 && error.status < 500) this.dropPreview();
-    this.error = error.message + (this.rows.length ? ' Partial result. Refresh to run again.' : '');
+    this.error = error.message + (this.rows.length ? ' Partial result.' : '');
   }
   clearRows() {
     this.dropPreview();
@@ -180,7 +190,14 @@ export class ResultCache {
     return this.snapshot();
   }
   async page(index) { await this.loadMore(); const offset = index * this.pageSize; return { ...this.snapshot(), rows: this.rows.slice(offset, offset + this.pageSize), pageOffset: offset }; }
-  snapshot() { return { refresh: this.refresh, complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
+  snapshot() {
+    return {
+      refresh: this.refresh, complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows,
+      elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, reading: this.loading && !!this.executing,
+      limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt,
+      warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error,
+    };
+  }
   async close(groupStop) {
     if (this.closed) return;
     this.closed = true;
@@ -189,8 +206,10 @@ export class ResultCache {
     if (this.loading && !this.disposed) {
       this.fail(Object.assign(new Error('Stopping…'), { stopState: 'requested' }));
       this.notify();
-      const state = await (groupStop || this.control.stop());
+      const outcome = await (groupStop || this.control.stop());
       if (!this.disposed) {
+        // Polling has ended. No more confirmations will arrive for this run.
+        const state = outcome === 'requested' ? 'unconfirmed' : outcome;
         this.fail(Object.assign(new Error(stopText(state)), { stopState: state }));
         this.notify();
       }
@@ -221,7 +240,9 @@ export class DashboardResultGroup {
       for (const tile of frame.tiles) this.listeners.get(tile.tileId)?.({ ...frame, plan: tile.plan });
       for (const error of frame.tileErrors || []) this.listeners.get(error.tileId)?.({ ...error, type: 'error' });
     } else if (frame.tileId) this.listeners.get(frame.tileId)?.(frame);
-    else if (frame.type === 'error') for (const callback of this.listeners.values()) callback(frame);
+    else if (frame.type === 'error' || frame.type === 'execution') {
+      for (const callback of this.listeners.values()) callback(frame);
+    }
   }
   async close() {
     this.listeners.clear();

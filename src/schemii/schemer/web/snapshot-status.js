@@ -28,7 +28,7 @@ function resultState(cache, data, truncated) {
   })[request.failure.stopState] || 'Stop unconfirmed';
   if (staleReport(request.failure) || request.stale) return 'Stale';
   if (request.error) return cache.previous ? 'Refresh failed' : 'Failed';
-  if (request.loading) return cache.previous ? 'Refreshing' : cache.started ? 'Running' : 'Waiting';
+  if (request.loading) return cache.previous ? 'Refreshing' : request.reading ? 'Running' : 'Waiting';
   if (truncated) return 'Truncated';
   return request.complete ? 'Complete' : 'Incomplete';
 }
@@ -52,6 +52,8 @@ export function tileSnapshot(tile, cache, data, chartTruncated = false) {
   return {
     state, previous, stale, time, batch: !!shown?.group,
     source: hasResult ? shown.group || shown : null,
+    request: cache?.loading ? cache.group || cache : null,
+    reading: !!cache?.executing, checking: cache?.refresh === 'refreshing',
     tone: state === 'Not run' ? 'idle' : state === 'Complete' && time ? 'ready'
       : ['Waiting', 'Running', 'Refreshing'].includes(state) ? 'loading' : 'attention',
     status: lines.join(' · '),

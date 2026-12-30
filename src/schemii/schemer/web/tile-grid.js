@@ -1,3 +1,4 @@
+import { canExpand } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { createIconButton, createIconElement } from '#common/ui.js';
 import { TILE_TYPES } from './dashboard-state.js';
@@ -49,19 +50,21 @@ function createCard(id, actions) {
   const body = element('div', { className: 'tile-body' });
   const status = element('span', { className: 'tile-status', attrs: { id: 'snapshot-' + encodeURIComponent(id) } });
   const hint = element('span', { className: 'expand-hint' }, ['Expand', createIconElement('fit')]);
+  const retry = element('button', { type: 'button', className: 'ui-button compact report-retry' });
   const card = element('article', { className: 'analytics-tile', dataset: { tileId: id }, attrs: { tabindex: 0, 'aria-describedby': status.id } },
-    [body, element('footer', { className: 'tile-footer' }, [status, hint])]);
-  const entry = { card, body, status, hint };
+    [body, element('footer', { className: 'tile-footer' }, [status, retry, hint])]);
+  const entry = { card, body, status, hint, retry };
+  retry.onclick = () => actions.retry(entry.tile);
   card.onclick = event => {
-    if (!event.target.closest('button,details,select,label,a')) actions.expand(entry.tile);
+    if (!hint.hidden && !event.target.closest('button,details,select,label,a')) actions.expand(entry.tile);
   };
   card.onkeydown = event => {
-    if (event.target === card && ['Enter', ' '].includes(event.key)) { event.preventDefault(); actions.expand(entry.tile); }
+    if (!hint.hidden && event.target === card && ['Enter', ' '].includes(event.key)) { event.preventDefault(); actions.expand(entry.tile); }
   };
   return entry;
 }
 
-function renderBody(entry, cache, data, actions, placeholder) {
+function renderBody(entry, cache, data, placeholder) {
   const { body, tile } = entry;
   if (entry.cache === cache && entry.rowCount === data?.rows.length && entry.loading === data?.loading
     && entry.error === data?.error && entry.limited === data?.limitReached && entry.kind === tile.kind
@@ -77,11 +80,6 @@ function renderBody(entry, cache, data, actions, placeholder) {
     const panel = element('div', { className: 'empty-state' }, [element('p', {
       className: busy ? 'busy-note' : 'tile-error', text: busy ? 'Reports are busy. No query started.' : data.error,
     })]);
-    if (!busy) {
-      const retry = element('button', { type: 'button', className: 'ui-button', text: entry.editable ? 'Retry tile' : 'Retry dashboard' });
-      retry.onclick = () => actions.retry(entry.tile);
-      panel.append(retry);
-    }
     body.replaceChildren(panel);
     return;
   }
@@ -89,24 +87,28 @@ function renderBody(entry, cache, data, actions, placeholder) {
   if (tile.kind !== 'kpi') updateStreamStatus(body, data, true);
 }
 
-function renderTile(entry, cache, actions, placeholder) {
+function renderTile(entry, cache, placeholder) {
   const shown = cache?.previous || cache;
   const data = shown?.snapshot();
-  renderBody(entry, shown, data, actions, placeholder);
+  renderBody(entry, shown, data, placeholder);
   const chartTruncated = data?.complete && !!entry.body.querySelector('.chart-partial-notice');
   const info = tileSnapshot(entry.tile, cache, data, chartTruncated);
   entry.snapshot = info;
   entry.card.dataset.state = info.tone;
-  const { status, hint } = entry;
+  const { status, hint, retry, card } = entry;
   status.replaceChildren(info.status);
   for (const text of [info.stamp, info.comparison]) {
     if (text) status.append(element('span', { text }));
   }
-  // Expanding opens the active request. Drill and download never use a
-  // preview retained from the previous run.
-  const action = cache?.previous ? 'View run' : 'Expand';
-  hint.firstChild.textContent = action;
-  entry.card.setAttribute('aria-label', `${entry.tile.title}. ${cache?.previous ? 'View current run' : 'Expand tile'}`);
+  // A retained snapshot opens read-only, with its original refresh warning.
+  retry.hidden = !cache?.error || !!cache.refresh || !!cache.failure?.busy || cache.failure?.stopState === 'requested';
+  if (!retry.hidden) retry.textContent = entry.editable ? 'Retry tile' : 'Retry dashboard';
+  hint.hidden = !canExpand(cache);
+  card.tabIndex = hint.hidden ? -1 : 0;
+  const showRun = cache?.previous && !cache.retainedPreview;
+  hint.firstChild.textContent = showRun ? 'View run' : 'Expand';
+  const action = showRun ? 'View current run' : 'Expand tile';
+  card.setAttribute('aria-label', hint.hidden ? entry.tile.title : `${entry.tile.title}. ${action}`);
 }
 
 export function createTileGrid(host, streams, actions) {
@@ -115,7 +117,9 @@ export function createTileGrid(host, streams, actions) {
   const entries = new Map(), dirty = new Set();
   let frame;
   function summarize() {
-    const labels = dashboardSnapshot(Array.from(entries.values(), entry => entry.snapshot));
+    const tiles = Array.from(entries.values(), entry => entry.snapshot);
+    actions.describe?.(tiles);
+    const labels = dashboardSnapshot(tiles);
     if (summary.textContent === labels.join(' ')) return;
     summary.replaceChildren();
     labels.forEach((text, index) => {
@@ -130,7 +134,7 @@ export function createTileGrid(host, streams, actions) {
       frame = null;
       for (const key of dirty) {
         const entry = entries.get(key);
-        if (entry) renderTile(entry, streams.main.get(key), actions, entry.placeholder);
+        if (entry) renderTile(entry, streams.main.get(key), entry.placeholder);
       }
       dirty.clear();
       summarize();
@@ -152,6 +156,7 @@ export function createTileGrid(host, streams, actions) {
     }
     if (!tiles.length) {
       clear();
+      actions.describe?.([]);
       host.replaceChildren(element('div', { className: 'empty-canvas' }, [
         createIconElement('schemer'), element('h2', { text: editable ? 'Add your first tile' : 'No tiles yet' }),
         editable ? 'Choose Add tile above to create a chart or report.' : 'New charts and reports will appear here.',
@@ -178,7 +183,7 @@ export function createTileGrid(host, streams, actions) {
         entry.later.disabled = index === tiles.length - 1;
       }
       if (host.children[index] !== card) host.insertBefore(card, host.children[index] || null);
-      renderTile(entry, streams.main.get(tile.id), actions, placeholder);
+      renderTile(entry, streams.main.get(tile.id), placeholder);
     });
     summarize();
   }
