@@ -6,7 +6,7 @@ import { renderVisualization } from './visualizations.js';
 import { resultMeasureCount } from './dashboard-state.js';
 import { chooseComponent, componentSummary } from './drill-components.js';
 import { csvContent } from './report-state.js';
-const startTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
+import { snapshotTime } from './snapshot-status.js';
 function selectionLabel({ table, column, value }, time) {
   if (value === null) return `${column} is NULL`;
   if (time && table === time.table && column === time.column) {
@@ -18,7 +18,7 @@ function selectionLabel({ table, column, value }, time) {
 function showStatus(host, tile, data, note = '') {
   const state = data.error ? (data.rows.length ? 'Interrupted · partial result' : 'Query failed')
     : data.limitReached ? 'Preview limit reached' : data.loading ? 'Loading…' : '';
-  const time = data.snapshotAt && startTime.format(new Date(data.snapshotAt));
+  const time = (data.rows.length || data.complete) && snapshotTime(data.snapshotAt);
   host.classList.toggle('attention', !!(data.error || data.limitReached));
   host.textContent = [resultCount(tile, data), state, time && 'Started ' + time, note].filter(Boolean).join(' · ');
 }
