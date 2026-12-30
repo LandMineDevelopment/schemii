@@ -11,13 +11,18 @@ export function snapshotTime(value) {
   return date.toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
 }
 
+export function refreshLabel(refresh) {
+  return ({
+    refreshing: 'Refreshing', failed: 'Refresh failed', canceled: 'Refresh canceled', waiting: 'Waiting for capacity',
+  })[refresh] || '';
+}
+
 function resultState(cache, data, truncated) {
   if (!cache) return 'Not run';
-  if (cache.refresh === 'refreshing') return 'Refreshing';
-  if (cache.refresh === 'failed') return 'Refresh failed';
-  if (cache.refresh === 'canceled') return 'Refresh canceled';
+  const refresh = refreshLabel(cache.refresh);
+  if (refresh) return refresh;
   const request = cache.previous ? cache.snapshot() : data;
-  if (cache.refresh === 'waiting' || request.failure?.busy) return 'Waiting for capacity';
+  if (request.failure?.busy) return 'Waiting for capacity';
   if (request.failure?.stopState) return ({
     requested: 'Stopping', confirmed: 'Stopped', completed: 'Finished before stop',
   })[request.failure.stopState] || 'Stop unconfirmed';

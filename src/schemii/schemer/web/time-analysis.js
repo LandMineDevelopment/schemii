@@ -72,7 +72,7 @@ export function comparisonNote(tile, rows) {
   for (const row of rows) for (const { column } of prior) {
     const value = row[column];
     if (value === null) missing++;
-    else if (value === 0 || typeof value === 'string' && /^[+-]?0+(?:\.0+)?$/.test(value)) zero++;
+    else if (value === 0 || typeof value === 'string' && /^[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?$/.test(value)) zero++;
   }
   const period = comparison === 'prior_year' ? 'prior-year' : 'previous-period';
   return [

@@ -114,6 +114,14 @@ await offlineReport(handle, async page => {
   await expect(status).toContainText('Refresh failed · stale preview');
   await expect(regions.locator('.bar-number').first()).toHaveText('45');
   await capture('failed-390');
+  async function checkRetained(reason, width) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await regions.press('Enter');
+    await expect(page.locator('.expanded-chart-pane .viewer-status')).toContainText('Refresh ' + reason + ' · stale preview');
+    await capture(reason + '-expanded-' + width);
+    await button('Close expanded tile').click();
+  }
+  await checkRetained('failed', 390);
 
   mode = 'success';
   const finishBatch = hold('/executions/stream');
@@ -154,6 +162,7 @@ await offlineReport(handle, async page => {
   finishCanceled();
   await expect(summary).toContainText('Refresh canceled Showing stale results');
   await expect(status).toContainText('stale preview');
+  await checkRetained('canceled', 1440);
   mode = 'conflict';
   await refresh.click();
   await expect(summary).toHaveText('2 not run');

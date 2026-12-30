@@ -45,6 +45,8 @@ test('time comparisons inspect the baseline, including zero, for each measure an
   assert.equal(comparisonNote(report, [missing]), '1 missing prior-year value · 1 zero baseline (% unavailable)');
   assert.equal(comparisonNote(report, [['2026', 10, 0, 10, 0, 0, 10, '0.00', 0, null, 0]]),
     '1 zero baseline (% unavailable)');
+  assert.equal(comparisonNote(report, [['2026', 10, 15, '0E-8', null, null, 10, '1E-999', 15, null, 15]]),
+    '1 zero baseline (% unavailable)');
   assert.equal(comparisonNote(tile, [missing]), '');
 });
 
