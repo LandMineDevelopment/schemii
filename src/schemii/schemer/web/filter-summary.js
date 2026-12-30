@@ -1,6 +1,7 @@
 import { selectedAlternative } from './dashboard-refresh.js';
 import { element } from '#common/dom.js';
 import { showEditorValidation } from '#model/editor-validation.js';
+import { dateWindowIssue, matchedWindow, windowLabel } from './calendar-window.js';
 
 const empty = value => value == null || value === '' || Array.isArray(value) && !value.length;
 
@@ -15,13 +16,16 @@ function filterChoices(scopes, selections, includeInactive = false) {
       const entered = selection?.values?.[input.id];
       return { input, value: empty(entered) ? input.defaultValue : entered };
     });
-    return [{ label: scope.label || inputs[0]?.label || 'Filter', scope, alternative, values, inactive }];
+    const bounds = alternative.dateWindow;
+    const date = id => String(values.find(({ input }) => input.id === id).value ?? '').trim();
+    const range = bounds && { ...bounds, start: date(bounds.startId), end: date(bounds.endId) };
+    return [{ label: scope.label || inputs[0]?.label || 'Filter', scope, alternative, values, inactive, range }];
   });
 }
 
 export function appliedFilterSummary(scopes, selections, labels = new Map(), includeInactive = false) {
-  return filterChoices(scopes, selections, includeInactive).map(({ label, scope, alternative, values, inactive }) => {
-    const parts = values.map(({ input, value }) => {
+  return filterChoices(scopes, selections, includeInactive).map(({ label, scope, alternative, values, inactive, range }) => {
+    const parts = range ? [windowLabel(range)] : values.map(({ input, value }) => {
       const choices = labels.get(input);
       const display = item => choices?.get(item) ?? String(item);
       const text = empty(value) ? 'Not set' : Array.isArray(value) ? value.map(display).join(', ') : display(value);
@@ -49,13 +53,18 @@ export function createSlicerDraft(model, dashboard) {
   const configured = new Set(dashboard.optionalFilters || []);
   const scopes = model.definition.scopes.filter(scope =>
     scope.kind === 'required' && scope.requirement !== 'optional'
-    || scope.requirement === 'optional' && configured.has(scope.id));
+    || scope.requirement === 'optional' && configured.has(scope.id)).map(scope => ({
+      ...scope,
+      alternatives: scope.alternatives.map(option => ({
+        ...option, dateWindow: matchedWindow(model.dateWindows, scope.id, option),
+      })),
+    }));
   return { ...model.definition, fields: [], scopes, selections: structuredClone(dashboard.selections) };
 }
 
 export function filterIssues(draft) {
-  return filterChoices(draft.scopes, draft.selections).flatMap(({ label, scope, values }) =>
-    values.flatMap(({ input, value }) => {
+  return filterChoices(draft.scopes, draft.selections).flatMap(({ label, scope, values, range }) => {
+    const issues = values.flatMap(({ input, value }) => {
       const key = JSON.stringify([scope.id, input.id]);
       const name = input.label && input.label !== label ? [label, input.label].join(': ') : label;
       if (empty(value) || typeof value === 'string' && !value.trim()) return [{ key, message: 'Choose a value for ' + name + '.' }];
@@ -64,7 +73,13 @@ export function filterIssues(draft) {
         return [{ key, message: name + ' requires a whole number.' }];
       }
       return [];
-    }));
+    });
+    if (range && !issues.length) {
+      const issue = dateWindowIssue(range);
+      if (issue) issues.push({ key: JSON.stringify([scope.id, issue.id]), message: label + ': ' + issue.message });
+    }
+    return issues;
+  });
 }
 
 export function showFilterIssues(body, status, issues) {

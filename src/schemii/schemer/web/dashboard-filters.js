@@ -6,6 +6,7 @@ import { disposeSelects } from '#model/select.js';
 import { clearEditorValidation } from '#model/editor-validation.js';
 import { appliedFilterSummary, createSlicerDraft, filterIssues, renderFilterSummary, showFilterIssues } from './filter-summary.js';
 import { renderCoverage } from './filter-coverage.js';
+import { calendarPresets } from './calendar-presets.js';
 
 const $ = id => document.getElementById(id);
 const dateComparisons = new Map([
@@ -17,7 +18,7 @@ const dateComparisons = new Map([
 
 // The shared editor recreates its fields on a toggle or alternative change.
 // Describe only the operators actually bound to each visible date control.
-function describePrompts(host, draft) {
+function describePrompts(host, draft, zones, changed) {
   const blocks = host.querySelectorAll('.mf-parameter-block');
   for (const [index, block] of blocks.entries()) {
     const scope = draft.scopes[index];
@@ -25,17 +26,34 @@ function describePrompts(host, draft) {
     const fixed = scope.alternatives.length === 1 && !alternative?.inputs.length && alternative?.conditions.length;
     block.querySelector('.mf-scope-status').textContent = scope.requirement === 'optional'
       ? 'Optional' : fixed ? 'Fixed rule' : 'Required';
-    const roots = block.querySelectorAll('[data-validation-key]');
+    const roots = new Map([...block.querySelectorAll('[data-validation-key]')].map(root => [root.dataset.validationKey, root]));
+    const control = id => roots.get(JSON.stringify([scope.id, id]));
     for (const [i, input] of (alternative?.inputs || []).entries()) {
-      if (input.type !== 'date') continue;
+      const root = control(input.id);
+      if (input.type !== 'date' || !root) continue;
       const operators = alternative.conditions.filter(item => item.parameterId === input.id)
         .map(item => dateComparisons.get(item.operator)).filter(Boolean);
       const text = [...new Set(operators), '“today” uses the UTC date at run time.'].join(' · ');
       const id = 'dashboard-date-' + index + '-' + i;
-      const root = roots[i], field = root.matches('input,textarea') ? root : root.querySelector('input,textarea');
+      const field = root.matches('input,textarea') ? root : root.querySelector('input,textarea');
       root.closest('.mf-label').append(element('span', { className: 'hint', attrs: { id }, text }));
       if (field) field.setAttribute('aria-describedby', [field.getAttribute('aria-describedby'), id].filter(Boolean).join(' '));
     }
+    const range = alternative?.dateWindow;
+    if (!range) continue;
+    const from = control(range.startId), to = control(range.endId);
+    if (!from?.matches('input:enabled') || !to?.matches('input:enabled')) continue;
+    block.append(calendarPresets(scope, range, zones, (start, end) => {
+      // Commit both bounds in one draft change. Keep the live controls and
+      // any other prompt edits, including choices for a different alternative.
+      const selection = draft.selections[scope.id];
+      draft.selections[scope.id] = { ...selection, alternativeId: alternative.id,
+        values: { ...selection?.values, [range.startId]: start, [range.endId]: end } };
+      from.value = start;
+      to.value = end;
+      changed();
+      from.focus();
+    }));
   }
 }
 
@@ -48,6 +66,7 @@ function dashboardPrompt(scope) {
 
 export function createDashboardFilters({ signal, context, labels, loadDomainOptions, onPending, onReset }) {
   let draft, dirty = false, expanded = false, version = 0, coverageFrame;
+  const zones = new Map();
   const body = $('slicers'), status = $('slicer-status'), toggle = $('toggle-dashboard-filters');
   const apply = $('apply-slicers'), reset = $('reset-slicers');
   const list = $('tile-coverage'), coverage = $('coverage-summary');
@@ -132,7 +151,7 @@ export function createDashboardFilters({ signal, context, labels, loadDomainOpti
     return showFilterIssues(body, status, issues);
   }
 
-  const fields = new MutationObserver(() => { if (draft) describePrompts(body, draft); });
+  const fields = new MutationObserver(() => { if (draft) describePrompts(body, draft, zones, changed); });
   fields.observe(body, { childList: true });
   signal.addEventListener('abort', () => fields.disconnect(), { once: true });
   body.addEventListener('change', event => {
@@ -168,6 +187,7 @@ export function createDashboardFilters({ signal, context, labels, loadDomainOpti
 
   function clear() {
     cancelAnimationFrame(coverageFrame);
+    zones.clear();
     coverageFrame = draft = null;
     dirty = expanded = false;
     disposeSelects(body);
