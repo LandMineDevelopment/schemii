@@ -88,7 +88,7 @@ function explanationDialog(choices, freshLabel) {
   const policy = textNode('p', '');
   const refresh = button(freshLabel);
   const fresh = element('section', { className: 'ai-explanation-fresh' }, [
-    refresh, textNode('p', 'Draft a fresh source query in chat. Results may differ.'),
+    refresh, textNode('p', ''),
   ]);
   const answer = element('section', { className: 'ai-explanation-answer', hidden: true, attrs: { tabindex: -1 } });
   content.append(select, preview, element('label', {}, ['Question', question]), provider, policy, fresh, answer);
@@ -147,8 +147,13 @@ function openExplanation({ action, api, choices, context, denied, draft, empty, 
   function choose() {
     approval = sample = null;
     preview.replaceChildren();
+    const choice = choicesAtOpen[select.selectedIndex];
+    refresh.hidden = !choice.refreshPrompt;
+    fresh.querySelector('p').textContent = choice.refreshPrompt
+      ? 'Draft a fresh source query in chat. Results may differ.'
+      : 'For current data, refresh the dashboard, then choose Explain displayed result again.';
     try {
-      const selected = choicesAtOpen[select.selectedIndex].prepare();
+      const selected = choice.prepare();
       if (!selected.current()) return finish(changed);
       sample = selected;
       preview.append(sample.preview());

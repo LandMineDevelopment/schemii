@@ -7,7 +7,7 @@ import { offlineReport } from './schemer-fixture.mjs';
 const api = '/api/v1/schemer/dashboards', ai = '/api/v1/schemer/ai';
 const tiles = ['regions', 'channels'].map((id, index) => ({
   id, title: index ? 'Orders by channel' : 'Orders by region', kind: 'bar',
-  dimensions: [{ table: 'o', column: id }], measures: [{ table: 'o', column: 'id', aggregate: 'count' }],
+  dimensions: [{ table: 'o', column: id }], measures: index ? [] : [{ table: 'o', column: 'id', aggregate: 'count' }],
 }));
 const dashboard = { id: 'orders', name: 'Order activity', ownerId: 'author', modelId: 'm', modelRevision: 1,
   revision: 5, selections: {}, tiles };
@@ -29,7 +29,8 @@ async function handle(route, path) {
   if (path === api) return ok({ dashboards: [{ ...dashboard, tileCount: tiles.length }] });
   if (path.endsWith('/context')) return ok({ dashboard, model, catalog: {}, permissions });
   if (path.endsWith('/executions/stream')) {
-    const frames = [{ type: 'start', snapshotAt, tiles: tiles.map(tile => ({ tileId: tile.id, plan: {} })) }];
+    const frames = [{ type: 'start', snapshotAt, tiles: tiles.map(tile => ({ tileId: tile.id,
+      plan: tile.id === 'channels' ? { outputLabels: ['Channel', 'Orders'] } : {} })) }];
     for (const { id: tileId } of tiles) {
       const channel = tileId === 'channels';
       frames.push({ type: 'rows', tileId, columns: [{ name: channel ? 'Channel' : 'Region' }, { name: 'Orders' }],
@@ -102,6 +103,8 @@ await offlineReport(handle, async page => {
   }
   await open();
   await dialog.getByRole('combobox').selectOption({ label: 'Orders by channel' });
+  await expect(dialog.getByRole('button', { name: 'Refresh and ask' })).toHaveCount(0);
+  await expect(dialog).toContainText('For current data, refresh the dashboard');
   await expect(dialog).toContainText('3 of 3 cached rows · Partial · Preview limit');
   await expect(dialog).toContainText(snapshotAt);
   await dialog.getByRole('textbox').fill('Which channel leads?');

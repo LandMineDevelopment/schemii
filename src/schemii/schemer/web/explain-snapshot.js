@@ -99,7 +99,10 @@ export function explanationChoices(streams, authorized) {
       }
       return { snapshot, current, preview: () => preview(view, snapshot) };
     }
-    return [{ label: tile.title, prepare, refreshPrompt: freshTilePrompt(tile.id) }];
+    // Named tiles, including redacted viewer projections, can only be run by
+    // the dashboard. The assistant's fresh-query tool accepts inline tiles.
+    const inline = tile.kind === 'detail' || tile.measures?.length;
+    return [{ label: tile.title, prepare, refreshPrompt: inline ? freshTilePrompt(tile.id) : null }];
   });
 }
 
