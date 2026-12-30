@@ -385,3 +385,39 @@ test("working approval recovery survives an interrupted submission and remount w
   assert.ok(state.stored.includes(pending.attempt));
   assert.deepEqual(errors, []);
 });
+
+test("a first prompt keeps its working copy through chat creation", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: phone });
+  page.setDefaultTimeout(1800);
+  await loadPage(page, "schemii");
+  const connectionId = "work_" + "a".repeat(32);
+  await page.evaluate(async connectionId => {
+    (await import("/assets/common/ui.js")).initializeUi();
+    const { mountAssistant } = await import("/assets/ai-assistant.js");
+    window.writes = [];
+    window.fetch = async (path, { method, body }) => {
+      if (method === "POST") writes.push([path, JSON.parse(body)]);
+      if (path.endsWith("/design")) return Response.json({ workspaceId: "test", revision: 12 });
+      if (path.includes("/status?")) return Response.json({ providers: [{ id: "openai", name: "Personal",
+        available: true, models: [{ id: "test", name: "Analyst", status: "active" }] }] });
+      if (path.includes("/chats?")) return Response.json({ chats: [] });
+      if (path.endsWith("/chats")) return Response.json({ ...JSON.parse(body), id: "first", workspaceId: "test", revision: 2, status: "idle" });
+      if (path.endsWith("/messages")) return Response.json({ id: "turn" });
+      if (path.includes("/activity?")) return Response.json({ status: "idle", turnId: "turn", nextSequence: 1,
+        proposals: [], messages: [], operations: [], events: [] });
+      return Response.json({});
+    };
+    await mountAssistant().working.ask({ connectionId, name: "Books" });
+  }, connectionId);
+  const attachment = page.locator("#ai-assistant-attachment");
+  await expect(attachment).toContainText("Books");
+  assert.deepEqual(await page.evaluate(() => writes), []);
+  await page.locator("#ai-assistant-input").fill("Review this copy");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(attachment).toBeHidden();
+  const writes = await page.evaluate(() => window.writes);
+  assert.deepEqual(writes.map(([path]) => path), ["/api/v1/schemii/workspaces/test/ai/chats", "/api/v1/schemii/ai/chats/first/messages"]);
+  assert.deepEqual(writes[1][1].workingSource, { connectionId });
+});

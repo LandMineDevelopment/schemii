@@ -5,6 +5,7 @@ import { createIconButton } from "#common/ui.js";
 
 export async function listConversations(workspace, signal) {
   const { chats } = await requestJson(`/api/v1/schemii/ai/chats?workspaceId=${encodeURIComponent(workspace)}`, { signal });
+  if (chats.some(chat => chat.workspaceId !== workspace)) throw new Error("Couldn’t verify the workspace for this history.");
   return chats;
 }
 
@@ -78,10 +79,11 @@ export function bindAssistantHistory({
 
   async function openHistory() {
     const workspace = workspaceId();
+    if (!workspace) return;
     const read = requests.begin();
     try {
       const next = await listConversations(workspace, read.signal);
-      if (!read.isCurrent() || !panel.open || workspaceId() !== workspace) return;
+      if (!read.isCurrent() || !panel.open || button.disabled || workspaceId() !== workspace) return;
       chats = next;
       renderHistory();
       openDialog(elements.historyDialog);
