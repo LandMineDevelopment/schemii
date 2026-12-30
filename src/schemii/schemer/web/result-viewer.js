@@ -7,6 +7,7 @@ import { resultMeasureCount } from './dashboard-state.js';
 import { chooseComponent, componentSummary } from './drill-components.js';
 import { csvContent } from './report-state.js';
 import { refreshLabel, snapshotTime, tileSnapshot } from './snapshot-status.js';
+import { pivotScopeChips } from './pivot.js';
 function selectionLabel({ table, column, value }, time) {
   if (value === null) return `${column} is NULL`;
   if (time && table === time.table && column === time.column) {
@@ -67,7 +68,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   const detailPane = element('section', { className: 'drill-pane', hidden: true });
   const detailBody = element('div', { className: 'drill-body' });
   const chartTitle = element('button', { type: 'button', className: 'pane-title' }, [
-    tile.title, element('span', { text: tile.kind === 'aggregate' ? 'Show report' : 'Show chart' }),
+    tile.title, element('span', { text: tile.kind === 'pivot' ? 'Show pivot' : tile.kind === 'aggregate' ? 'Show report' : 'Show chart' }),
   ]);
   const detailTitle = element('button', { type: 'button', className: 'pane-title', attrs: { 'aria-describedby': 'drill-scope' } }, [
     'Model detail rows', element('span', { text: 'Show details' }),
@@ -136,9 +137,10 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
   };
   function showScope(selected, component) {
     const grouped = selected.dimensions.length > 0;
-    chips.hidden = !grouped && !component;
+    chips.hidden = !grouped && !component && !selected.pivotScope;
     if (component) chips.append(componentSummary(component, grouped));
-    if (grouped && component?.grain !== 'total') {
+    if (selected.pivotScope) chips.append(...pivotScopeChips(selected, cache.plan.pivot));
+    else if (grouped && component?.grain !== 'total') {
       chips.append(component || !cache.plan.drillComponents ? 'Filtered to' : 'Selected group',
         ...selected.dimensions.map(d => element('span', { text: selectionLabel(d, tile.timeAnalysis) })));
     }
@@ -171,7 +173,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     currentSelection = selected;
     detailCache = createDrillCache(selected, refresh);
     unsubscribeDrill = detailCache.subscribe(scheduleDetails);
-    detailTitle.firstChild.textContent = component ? 'Raw contributing records' : 'Model detail rows';
+    detailTitle.firstChild.textContent = selected.pivotScope ? 'Contributing records' : component ? 'Raw contributing records' : 'Model detail rows';
     if (detailSql) detailSql.hidden = false;
     change.hidden = !component;
     showScope(selected, component);
@@ -221,7 +223,8 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
         const cached = csv && displayedRows > 0;
         if (csv) csv.hidden = !cached;
         const partial = !result.complete || result.limitReached;
-        const subset = `Cached CSV saves ${displayedRows} row${displayedRows === 1 ? '' : 's'}${partial ? ' (partial)' : ''} from this browser. `;
+        const unit = !selection && tile.kind === 'pivot' ? 'occupied cell' : 'row';
+        const subset = `Cached CSV saves ${displayedRows} ${unit}${displayedRows === 1 ? '' : 's'}${partial ? ' (partial)' : ''} from this browser. `;
         note.textContent = (cached ? subset : '') + fresh;
         if (!mounted.transfer) download.disabled = !stream.download || stream.disposed;
       },
@@ -261,14 +264,14 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     const result = (preview || cache).snapshot();
     renderVisualization(chartBody, tile, result, { modelId: preview ? null : modelId, canExport: canExport && !preview, onGrid: gridInteractions,
       onDrill: preview || !canDrill || tile.kind === 'detail' ? null : startDrill });
-    if (tile.kind !== 'kpi') updateStreamStatus(chartBody, result);
+    if (!['kpi', 'pivot'].includes(tile.kind)) updateStreamStatus(chartBody, result);
     if (preview) {
       const info = tileSnapshot(tile, cache, result);
       chartStatus.classList.add('attention');
       chartStatus.textContent = [info.status, info.stamp].filter(Boolean).join(' · ');
       tileSql?.remove();
     } else showStatus(chartStatus, tile, result);
-    if (preview || (tile.kind !== 'detail' && result.rows.length && !resultMeasureCount(tile, result))) {
+    if (preview || (tile.kind !== 'detail' && (result.rows.length || tile.kind === 'pivot') && !resultMeasureCount(tile, result))) {
       closeDetails();
       pane('chart');
       clearFooter(chartFooter);
@@ -282,6 +285,15 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     if (!dialog.open || !detailCache) return;
     const data = detailCache.snapshot();
     closeRows.textContent = data.loading ? 'Stop details' : 'Close details';
+    const wrongPivot = currentSelection.pivotScope && (data.plan?.drill !== true || data.plan.pivot || data.plan.measure
+      || data.plan.drillComponents || data.plan.pivotScope !== currentSelection.pivotScope);
+    if (wrongPivot && (data.rows.length || data.complete)) {
+      clearFooter(detailFooter);
+      detailFooter.hidden = true;
+      detailBody.replaceChildren(element('p', { className: 'empty-state', text: 'These rows do not match this pivot selection. Refresh the dashboard.' }));
+      detailStatus.textContent = '';
+      return;
+    }
     if (data.rows.length) {
       const grid = detailBody.querySelector('.data-grid-viewport');
       if (grid) grid.updateResult(data);
@@ -303,7 +315,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     }
     const warning = data.plan?.warnings?.some(w => w.includes('repeat') || w.includes('DISTINCT'));
     showStatus(detailStatus, { kind: 'detail' }, data, warning ? 'Related or repeated rows may differ from the measure count' : '');
-    if (currentSelection.componentIndex !== undefined && data.plan?.drill !== true) {
+    if (wrongPivot || (currentSelection.componentIndex !== undefined && data.plan?.drill !== true)) {
       clearFooter(detailFooter);
       detailFooter.hidden = true;
     } else footer(detailFooter, detailCache, data);
@@ -340,7 +352,7 @@ export function openExpanded({ tile, modelId, cache, createDrillCache, hideDrill
     // Without an export footer the active mark or cell may be the final
     // focusable element. Wrap both directions within the current panes.
     const stops = [...dialog.querySelectorAll('button:enabled, select:enabled, [tabindex="0"]')]
-      .filter(node => node.getClientRects().length);
+      .filter(node => node.tabIndex >= 0 && node.getClientRects().length);
     const first = stops[0], last = stops.at(-1);
     if (event.target === (event.shiftKey ? first : last)) {
       event.preventDefault();

@@ -1,0 +1,110 @@
+.pivot-axes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  gap: 12px;
+  align-items: start;
+}
+.pivot-axes .stack { overflow-wrap: anywhere; }
+.pivot-axes button { align-self: end; min-height: 36px; }
+.pivot-totals { display: flex; flex-wrap: wrap; gap: 0 22px; margin: 16px 0 6px; }
+.pivot-totals label { font-size: var(--ui-type-control); cursor: pointer; }
+.pivot-totals input { min-height: 18px; accent-color: var(--accent); }
+
+.analytics-tile[data-kind=pivot] { flex-basis: 100%; }
+.tile-body:has(.pivot-viewport), .expanded-chart-body:has(.pivot-viewport) { padding: 0; }
+.pivot-summary {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 16px;
+  padding: 12px 16px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.pivot-summary strong { font-size: 14px; color: var(--text); }
+.pivot-partial { color: var(--warning); font-weight: 600; }
+.pivot-more { color: var(--accent-bright); }
+.pivot-viewport {
+  min-height: 146px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-left: var(--pivot-axis-width);
+  border-top: 1px solid var(--line);
+  scrollbar-color: var(--control-line) var(--panel);
+}
+.pivot-table {
+  border-spacing: 0;
+  border-collapse: separate;
+  min-width: 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--text);
+}
+.pivot-table :is(td, th) {
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+.pivot-table th {
+  font-weight: 600;
+  white-space: pre;
+  background: var(--panel-2);
+  text-align: right;
+}
+.pivot-table thead { position: sticky; top: 0; z-index: 2; }
+.pivot-table th:is([scope=row], [rowspan]:first-child) {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  text-align: left;
+  border-right-color: var(--control-line);
+}
+.pivot-table th > span {
+  display: block;
+  min-width: 88px;
+  max-width: min(24vw, 260px);
+  margin-left: auto;
+  padding: 9px 14px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.pivot-table th:is([scope=row], [rowspan]:first-child) > span { margin: 0; }
+.pivot-table [scope=colgroup] { color: var(--muted); text-align: left; }
+.pivot-table [scope=colgroup] > span { position: sticky; left: var(--pivot-axis-width); margin: 0; padding-block: 6px; }
+.pivot-table td { min-width: 96px; background: var(--panel); }
+.pivot-table td > :is(button, span) {
+  display: block;
+  width: 100%;
+  padding: 10px 14px;
+  white-space: nowrap;
+}
+.pivot-table button {
+  border: 0;
+  border-radius: 0;
+  color: var(--accent-bright);
+  background: transparent;
+  text-align: inherit;
+  font: inherit;
+}
+.pivot-table .pivot-empty > :is(span, button) { color: var(--muted); }
+.pivot-table tbody tr:hover td { background: var(--panel-2); }
+.pivot-table :is(tfoot td, [data-scope=row]) { background: var(--panel-2); font-weight: 600; }
+.pivot-table tfoot :is(td, th) { border-top: 1px solid var(--control-line); }
+.pivot-table td[data-scope=grand] { background: var(--accent-bg); font-weight: 700; }
+.pivot-table small { color: var(--text); margin-right: 6px; white-space: nowrap; font-weight: 500; }
+.pivot-table :is(td, button):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+@media (max-width: 640px) {
+  .pivot-axes { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .pivot-axes button { justify-self: start; min-height: 40px; }
+  .pivot-totals { gap: 0 14px; margin-top: 8px; }
+  .pivot-totals label { min-height: 40px; }
+  .pivot-summary { gap: 2px 10px; padding: 9px 10px; }
+  .pivot-table th > span { max-width: 34vw; padding: 9px 10px; }
+  .pivot-table td > :is(button, span) { padding: 12px 10px; min-height: 44px; }
+  .pivot-table small { display: block; margin: 0; }
+}

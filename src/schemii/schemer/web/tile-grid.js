@@ -7,7 +7,7 @@ import { updateStreamStatus } from './scroll-results.js';
 import { dashboardSnapshot, tileSnapshot } from './snapshot-status.js';
 
 const kinds = new Map(TILE_TYPES);
-const icons = { bar: 'bar-chart', line: 'line-chart', detail: 'rows', aggregate: 'tables', kpi: 'kpi', donut: 'donut-chart' };
+const icons = { bar: 'bar-chart', line: 'line-chart', detail: 'rows', aggregate: 'tables', pivot: 'tables', kpi: 'kpi', donut: 'donut-chart' };
 
 function tileHeader(entry, actions) {
   const { tile, editable } = entry;
@@ -84,7 +84,7 @@ function renderBody(entry, cache, data, placeholder) {
     return;
   }
   renderVisualization(body, tile, data, { compact: true, modelId: entry.modelId });
-  if (tile.kind !== 'kpi') updateStreamStatus(body, data, true);
+  if (!['kpi', 'pivot'].includes(tile.kind)) updateStreamStatus(body, data, true);
 }
 
 function renderTile(entry, cache, placeholder) {

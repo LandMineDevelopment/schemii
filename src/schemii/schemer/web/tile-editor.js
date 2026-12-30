@@ -7,7 +7,9 @@ import { renderReportFilters, renderParameterValues } from '#model/filter-contro
 import { aggregateChoices, fieldLabel } from '#model/model-columns.js';
 import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
-import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, dimensionLimit, isKpiMeasure, savedMeasure } from './dashboard-state.js';
+import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, dimensionLimit, isKpiMeasure, savedMeasure, pivotMeasure } from './dashboard-state.js';
+import { pivotFields } from './pivot-editor.js';
+import { pivotSettings } from './pivot.js';
 import { measurePicker } from './tile-measures.js';
 import { fieldProblems } from './repair-state.js';
 import { comparisonEditor } from './kpi-comparison.js';
@@ -21,6 +23,8 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   current.selections ||= {};
   current.detailFields ||= [];
   current.measures ||= [];
+  const totals = pivotSettings(current.pivot) || pivotSettings();
+  if (current.kind === 'pivot') current.pivot = totals;
   const original = JSON.stringify(current);
   const modelDraft = { ...structuredClone(model.definition), fields: [], selections: current.selections, reportFilters: current.reportFilters };
   const dialog = element('dialog', { className: 'ui-dialog tile-editor', attrs: { 'aria-label': 'Configure analytics tile' } });
@@ -35,16 +39,26 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   }
   renderType();
   async function changeType(value) {
+    if (current.kind === value) return;
     const removeMeasure = value === 'detail' && current.measure;
     const removeComparison = value !== 'kpi' && current.comparison;
-    const removeTrend = value === 'kpi' && current.timeAnalysis;
-    if (removeMeasure || removeComparison || removeTrend) {
+    const losses = [];
+    if (value === 'pivot') {
+      if (current.measures.length) losses.push('inline measures');
+      if (current.timeAnalysis) losses.push('time analysis');
+      if (current.dimensions.length > 2) losses.push('dimensions after the first two');
+    }
+    if (value === 'kpi') {
+      if (current.timeAnalysis) losses.push('dimensions, calendar grouping and period calculations');
+      if (current.kind === 'pivot') losses.push('pivot axes and totals');
+    }
+    if (removeMeasure || removeComparison || losses.length) {
       // A modal's close event runs after focus returns. Finish restoring the
       // picker before a quick save can lock the previous set of controls.
       save.disabled = true;
       const accepted = await confirmAction({
-        title: removeTrend ? 'Switch to a KPI?' : removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
-        message: removeTrend ? 'This removes the dimensions, calendar grouping and period calculations from this tile.'
+        title: losses.length ? (value === 'kpi' ? 'Switch to a KPI?' : 'Switch to a pivot table?') : removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
+        message: losses.length ? 'This removes ' + losses.join(' and ') + ' from the tile.'
           : removeMeasure ? 'This removes the saved measure and grouping from this tile.' : 'Only KPIs can show a comparison.',
         details: [removeMeasure && 'The saved measure stays in the model. Drill columns become detail columns.',
           removeComparison && 'Switching views removes the ' + current.comparison.kind + ' and its favorable direction.'].filter(Boolean).join(' '),
@@ -58,6 +72,12 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
       focusPicker(type);
     }
     current.kind = value;
+    if (value === 'pivot') {
+      current.pivot = totals;
+      current.dimensions = current.dimensions.slice(0, 2);
+      current.measures = [];
+      delete current.timeAnalysis;
+    } else delete current.pivot;
     if (value === 'detail') { current.dimensions = []; current.measures = []; current.timeAnalysis = null; }
     if (value === 'kpi') { current.dimensions = []; current.measures = current.measures.slice(0, 1); }
     clearMissingTimeDimension();
@@ -171,7 +191,10 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     return host;
   }
   function render(focusList, focusIndex) {
-    const selected = savedMeasure(current, model);
+    const pivot = current.kind === 'pivot';
+    const saved = savedMeasure(current, model);
+    const selected = pivot && !pivotMeasure(saved) ? null : saved;
+    const allowed = selected && new Set(selected.dimensions?.map(fieldKey));
     const stale = current.measure && !selected;
     const count = drillSourceCount(current, selected);
     if (exposed || invalid || count > 64 || stale
@@ -189,14 +212,23 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     if (tab === 'fields') {
       if (current.kind === 'detail') body.append(element('p', { className: 'hint', text: 'Return raw joined rows using these columns. No grouping or aggregation is applied.' }), fieldList('Detail columns', 'detailFields'));
       else {
-        if (!stale) body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis. Additional dimensions define separate lines for each measure. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars. Additional dimensions define the series.' }));
+        if (pivot) body.append(element('p', { className: 'hint', text: 'Compare a saved additive sum or count across two different fields.' }));
+        else if (!stale) body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis. Additional dimensions define separate lines for each measure. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars. Additional dimensions define the series.' }));
         const picker = measurePicker(current, model, catalog, selected, () => {
           render();
           focusPicker(body.querySelector('.tile-measure') || body.querySelector('[data-field-list=measures]'));
         }, canOpenModel);
         if (picker) body.append(picker);
-        if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, selected));
-        if (!current.measure) body.append(fieldList('Measures', 'measures', true));
+        if (pivot) {
+          if (!choicesByMode.has('raw')) choicesByMode.set('raw', fieldChoices(model, catalog, 'raw'));
+          body.append(pivotFields(current, allowed, choicesByMode.get('raw'), target => {
+            render();
+            const control = body.querySelector('[data-pivot-field="' + target + '"]');
+            if (target === 'swap') control.focus();
+            else focusPicker(control);
+          }));
+        } else if (current.kind !== 'kpi') body.append(fieldList('Dimensions', 'dimensions', false, selected));
+        if (!pivot && !current.measure) body.append(fieldList('Measures', 'measures', true));
         if (current.kind === 'kpi') body.append(comparisonEditor(current, refreshValidation));
         if (!stale) body.append(element('p', { className: 'hint', text: current.detailFields.length
           ? `Tile and drill-through use ${count} of 64 distinct source fields.`

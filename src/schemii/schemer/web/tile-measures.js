@@ -2,35 +2,41 @@ import { element } from '#common/dom.js';
 import { confirmAction } from '#common/confirmation.js';
 import { fieldLabel } from '#model/model-columns.js';
 import { modelSelect } from '#model/select.js';
-import { visibleMeasures } from './dashboard-state.js';
+import { pivotMeasure, visibleMeasures } from './dashboard-state.js';
 import { modelLink } from './metric-handoff.js';
 import { runningTotalIssue, savedCalendarIssue } from './time-analysis.js';
 
 // The saved definition stays in the author context. The tile owns only the
 // reference, even while the model has moved on and the author is repairing it.
 export function measurePicker(tile, model, catalog, selected, render, canOpenModel) {
-  const available = visibleMeasures(model);
-  if (!available.length && !tile.measure) return null;
+  const pivot = tile.kind === 'pivot';
+  const visible = visibleMeasures(model);
+  const available = pivot ? visible.filter(pivotMeasure) : visible;
+  if (!pivot && !available.length && !tile.measure) return null;
   const labels = available.map(item => item.label);
   const display = ({ id, label }) => labels.indexOf(label) === labels.lastIndexOf(label) && label !== 'Inline fields'
     ? label : `${label} · ${id}`;
-  const choices = [['', 'Inline fields'], ...available.map(item => {
+  const choices = available.map(item => {
     const type = item.operation === 'ratio' ? 'Ratio' : 'Percent of total';
     return [item.id, item.operation ? `${display(item)} · ${type}` : display(item)];
-  })];
+  });
+  if (!pivot) choices.unshift(['', 'Inline fields']);
   const stale = tile.measure && !selected;
-  const picker = modelSelect('Saved measure', choices, stale ? null : selected?.id || '', choose);
+  const picker = choices.length ? modelSelect('Saved measure', choices, stale ? null : selected?.id || '', choose) : null;
   const section = element('section', { className: 'field-section tile-measure' }, [
     element('h3', { text: `Saved measure · model v${model.revision}` }), picker,
   ]);
   const note = text => section.append(element('p', { className: 'hint', text }));
-  if (stale) {
-    picker.querySelector('input').placeholder = 'Choose a measure or inline fields';
+  if (pivot && !available.length) {
+    note('No compatible measures. Save a visible additive sum or count with two dimensions in Schemoo, or choose another view.');
+  } else if (stale) {
+    picker.querySelector('input').placeholder = pivot ? 'Choose a saved sum or count' : 'Choose a measure or inline fields';
     const match = available.find(item => item.id === tile.measure.id);
     const hidden = [model.definition.measures, model.definition.calculations]
       .some(items => items?.some(item => item.id === tile.measure.id && item.visibility === 'hidden'));
     note(`Saved with model v${tile.measure.modelRevision}. ` + (match
       ? `Review “${display(match)}” and select it again to use this version.`
+      : pivot ? 'The previous measure is unavailable for pivots. Choose another sum or count.'
       : hidden ? 'The previous measure is hidden. Choose another measure or switch to inline fields.'
       : 'The previous measure is no longer available.'));
   } else if (selected) {
@@ -47,7 +53,7 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
     } else {
       const aggregate = selected.aggregate.replaceAll('_', ' ').toUpperCase();
       note(`${aggregate} · ${fieldLabel(model.definition, catalog, selected.input)}`);
-      if (selected.timeField && tile.kind !== 'kpi') {
+      if (!pivot && selected.timeField && tile.kind !== 'kpi') {
         note(savedCalendarIssue(selected, selected.timeField)
           || `Calendar grouping uses ${fieldLabel(model.definition, catalog, selected.timeField)}.`);
       }
@@ -58,7 +64,7 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
       note('This tile applies its required filters even when they are off elsewhere. Offer them in the dashboard filters so viewers can enter values.');
     }
   }
-  if (canOpenModel && tile.measure) section.append(element('p', { className: 'hint' }, [modelLink(model.id)]));
+  if (canOpenModel && (tile.measure || pivot && !available.length)) section.append(element('p', { className: 'hint' }, [modelLink(model.id)]));
   return section;
 
   async function choose(id) {
