@@ -3,7 +3,7 @@ import { availableFields } from './report-state.js';
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { aggregateChoices, isNumericColumn, resolveField } from '#model/model-columns.js';
 import { comparisonError } from './kpi-comparison.js';
-import { pivotMatrix, pivotSettings } from './pivot.js';
+import { pivotAdditivity, pivotMatrix, pivotSettings } from './pivot.js';
 
 export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['pivot', 'Pivot table'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
 export { fieldKey };
@@ -26,12 +26,12 @@ export function savedMeasure(tile, model) {
   }
 }
 export function pivotMeasure(measure) {
-  return measure?.additivity === 'additive' && ['sum', 'count'].includes(measure.aggregate)
+  return !!measure?.additivity && measure.additivity === pivotAdditivity(measure.aggregate)
     && !measure.operation && !measure.components && new Set(measure.dimensions?.map(fieldKey)).size >= 2;
 }
 function pivotErrors(tile, measure) {
   const errors = [];
-  if (!pivotMeasure(measure)) errors.push('Choose a saved additive sum or count with at least two compatible dimensions.');
+  if (!pivotMeasure(measure)) errors.push('Choose a saved sum, count, average or distinct count with two compatible dimensions.');
   if (tile.dimensions.length !== 2 || fieldKey(tile.dimensions[0]) === fieldKey(tile.dimensions[1])) {
     errors.push('Choose different fields for rows and columns.');
   }

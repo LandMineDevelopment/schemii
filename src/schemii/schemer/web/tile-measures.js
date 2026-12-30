@@ -28,15 +28,15 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
   ]);
   const note = text => section.append(element('p', { className: 'hint', text }));
   if (pivot && !available.length) {
-    note('No compatible measures. Save a visible additive sum or count with two dimensions in Schemoo, or choose another view.');
+    note('No compatible measures. In Schemoo, allow at least two dimensions for a visible additive sum or count, or a non-additive average or distinct count.');
   } else if (stale) {
-    picker.querySelector('input').placeholder = pivot ? 'Choose a saved sum or count' : 'Choose a measure or inline fields';
+    picker.querySelector('input').placeholder = pivot ? 'Choose a saved measure' : 'Choose a measure or inline fields';
     const match = available.find(item => item.id === tile.measure.id);
     const hidden = [model.definition.measures, model.definition.calculations]
       .some(items => items?.some(item => item.id === tile.measure.id && item.visibility === 'hidden'));
     note(`Saved with model v${tile.measure.modelRevision}. ` + (match
       ? `Review “${display(match)}” and select it again to use this version.`
-      : pivot ? 'The previous measure is unavailable for pivots. Choose another sum or count.'
+      : pivot ? 'The previous measure is unavailable for pivots. Choose another saved measure.'
       : hidden ? 'The previous measure is hidden. Choose another measure or switch to inline fields.'
       : 'The previous measure is no longer available.'));
   } else if (selected) {

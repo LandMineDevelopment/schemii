@@ -1,6 +1,7 @@
 import { element } from '#common/dom.js';
 import { fieldKey } from '#model/measure-choices.js';
 import { modelPickerFor, modelSelect } from '#model/select.js';
+import { pivotTotalsHint } from './pivot.js';
 
 export function pivotFields(tile, allowed, fields, render) {
   const available = fields.filter(field => allowed?.has(fieldKey(field)));
@@ -41,6 +42,6 @@ export function pivotFields(tile, allowed, fields, render) {
   }
   return element('section', { className: 'field-section' }, [
     axes, totals, element('p', { className: 'hint',
-      text: 'Totals include all filtered records. Limit the result to 100 rows, 32 columns and 1,000 cells with filters.' }),
+      text: pivotTotalsHint + '. Use filters to stay within 100 rows, 32 columns and 1,000 cells.' }),
   ]);
 }
