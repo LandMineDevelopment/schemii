@@ -20,6 +20,7 @@ from .dashboard_models import DRILL_LIMIT, KPI_GUIDANCE
 from .dashboard_validation import tile_selections
 from .filter_coverage import filter_coverage, viewer_scopes
 from .models import ReportQuery
+from .pivot_plan import plan_pivot, render_pivot
 from .tile_measures import drill_components, measure_fields
 from .time_analysis import bucket_expression, bucket_value, compile_time_analysis, source_type, time_source
 
@@ -30,6 +31,19 @@ def _problem(message):
 
 def _key(field):
     return field.table, field.column
+
+
+def _pivot_dimensions(tile, scope):
+    """Only the selected grain changes. Both axes still participate in the query."""
+    if scope == "cell":
+        return tile.dimensions
+    if scope == "row" and tile.pivot.row_totals:
+        return tile.dimensions[:1]
+    if scope == "column" and tile.pivot.column_totals:
+        return tile.dimensions[1:]
+    if scope == "grand" and tile.pivot.grand_total:
+        return []
+    _problem("Choose a pivot cell or an enabled total.")
 
 
 class DashboardPlanning:
@@ -106,6 +120,8 @@ def tile_report_query(dashboard, tile, selections=None):
 
 
 def plan_tile_output(planner, tile, explore, *, bounded):
+    if tile.kind == "pivot":
+        return plan_pivot(planner, tile, explore, bounded=bounded)
     plan = planner.plan(explore, bounded=bounded)
     if tile.kind == "kpi":
         # The compiler knows the aggregate grain before calculation and paging.
@@ -167,6 +183,9 @@ def _ordered(plan, fields, catalog, definition, page_size):
     plan.select = exp.select(*columns).from_(sql.subquery("page_rows", copy=False), copy=False)
     plan.select.order_by(*order, copy=False)
     plan.metadata.update(rowLimit=page_size, outputLabels=labels)
+    if "pivotScope" in plan.metadata:
+        # The selected axes can add binds beyond the saved pivot's budget.
+        return render_pivot(plan)
     return plan.render()
 
 
@@ -198,7 +217,8 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if reuse:
         request_key = (query.explore.model_dump_json(), len(tile.dimensions), tile.kind, bool(tile.comparison),
                        tuple(_key(field) for field in tile.detail_fields),
-                       time_analysis.model_dump_json() if time_analysis else None)
+                       time_analysis.model_dump_json() if time_analysis else None,
+                       tile.pivot.model_dump_json() if tile.pivot else None)
         if request_key in planning.rendered:
             return model, deepcopy(planning.rendered[request_key])
     original = plan_tile_output(planner, tile, query.explore, bounded=False)
@@ -216,13 +236,16 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
             original.metadata["drillComponents"] = [item.describe(i) for i, item in enumerate(components)]
         if time_kind is not None:
             compile_time_analysis(tile, original, time_kind)
-        # Composite outputs are numeric regardless of their individual inputs.
-        fields = query.explore.fields
-        if original.named_measure and not original.named_measure.calculations:
-            fields = [*fields, *measures]
         original.metadata["filterCoverage"] = document(
             filter_coverage(original, query.explore, planning.prompts, forced))
-        rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
+        if tile.kind == "pivot":
+            rendered = render_pivot(original)
+        else:
+            # Composite outputs are numeric regardless of their individual inputs.
+            fields = query.explore.fields
+            if original.named_measure and not original.named_measure.calculations:
+                fields = [*fields, *measures]
+            rendered = _ordered(original, fields, catalog, model.definition, tile.limit)
         if reuse and len(planning.rendered) < len(dashboard.tiles):
             planning.rendered[request_key] = deepcopy(rendered)
         return model, rendered
@@ -232,9 +255,13 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     keys = {"dimensions", "measureIndex"}
     if components:
         keys.add("componentIndex")
+    if tile.kind == "pivot":
+        keys.add("pivotScope")
     if not isinstance(selection, dict) or set(selection) != keys:
         if components:
             _problem("Select the displayed dimensions, measure and a contributing component.")
+        if tile.kind == "pivot":
+            _problem("Select the pivot scope, its dimensions and the saved measure.")
         _problem("Select the dimensions and measure of a tile result.")
     measure_index = selection["measureIndex"]
     if type(measure_index) is not int or not 0 <= measure_index < tile.measure_count:
@@ -248,17 +275,22 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
         sources = tile.drill_sources([measure])
     else:
         measure = measures[measure_index]
+    fields = tile.dimensions
+    if tile.kind == "pivot":
+        fields = _pivot_dimensions(tile, selection["pivotScope"])
     values = selection["dimensions"]
-    if not isinstance(values, list) or len(values) != len(tile.dimensions):
+    if not isinstance(values, list) or len(values) != len(fields):
         _problem("Supply exactly the dimensions displayed by this tile.")
     selected = {}
-    dimensions = {_key(field) for field in tile.dimensions}
-    for item in values:
+    dimensions = {_key(field) for field in fields}
+    for field, item in zip(fields, values):
         if not isinstance(item, dict) or set(item) != {"table", "column", "value"}:
             _problem("A dimension selection needs its table, column and value.")
         key = item["table"], item["column"]
         if not all(isinstance(part, str) for part in key) or key in selected or key not in dimensions:
             _problem("The selected dimensions do not match this tile.")
+        if tile.kind == "pivot" and key != _key(field):
+            _problem("Select the row dimension before the column dimension.")
         value = item["value"]
         if value is not None:
             try:
@@ -305,6 +337,10 @@ def tile_plan(services, owner, dashboard, tile_id, *, selections=None, selection
     if measure.aggregate == "count_distinct":
         warnings.append("These are raw contributing rows; repeated values count once in COUNT DISTINCT.")
     grain = "Raw rows contributing to the selected measure"
+    if tile.kind == "pivot":
+        scope = selection["pivotScope"]
+        plan.metadata["pivotScope"] = scope
+        grain = "Raw rows contributing to the pivot " + ("cell" if scope == "cell" else scope + " total")
     if components:
         grain = ("Raw rows contributing to the filtered total" if total else
                  "Raw rows contributing to the selected group")

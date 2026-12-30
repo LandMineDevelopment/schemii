@@ -73,6 +73,12 @@ def _tile(analysis, dashboard, tile, prompts, shared):
                 review.add(
                     "invalid_drill", "/detailFields", "Choose compatible drill fields."
                 )
+            elif error.code == "invalid_pivot_measure":
+                review.add(
+                    "invalid_pivot_measure",
+                    "/measure",
+                    "Choose an additive saved sum or count for this pivot.",
+                )
             elif error.code == "invalid_kpi":
                 review.add(
                     "invalid_kpi",

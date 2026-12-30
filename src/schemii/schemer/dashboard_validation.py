@@ -11,6 +11,7 @@ from schemii.schemoo.models import (
 )
 
 from .dashboard_models import DashboardTile
+from .pivot_plan import render_pivot
 from .tile_measures import measure_fields
 from .time_analysis import source_type
 
@@ -111,6 +112,8 @@ def validate_output(planner, tile, explore, definition):
     from .tile_queries import plan_drill_fields, plan_tile_output
 
     original = plan_tile_output(planner, tile, explore, bounded=True)
+    if tile.kind == "pivot":
+        render_pivot(original)
     measures = measure_fields(original, tile, planner.catalog, definition)
     if tile.kind != "detail" and tile.detail_fields:
         plan_drill_fields(planner, explore, original, tile.drill_sources(measures))

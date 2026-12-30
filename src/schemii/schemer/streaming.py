@@ -19,6 +19,7 @@ from schemii.schemer import delivery
 from schemii.schemer.delivery import encode
 from schemii.schemer.access import OwnerReportAccess, ReportAccess, ReportConsole
 from schemii.schemer.admission import defer_rejection, release_source, run_cleanup, run_native, send_busy
+from schemii.schemer.pivot_delivery import PivotResult
 from schemii.schemer.service import check_delivery, reserve_read
 from schemii.schemoo.service import document
 
@@ -42,7 +43,7 @@ def viewer_plan(plan, *, can_drill=False):
     """Return result metadata only. Compiler warnings can quote the author's schema."""
     result = {key: plan[key] for key in (
         "outputLabels", "rowLimit", "grain", "scalar", "drillAvailable", "drill",
-        "timeAnalysis", "timeDimensionIndex", "computedOutputs", "filterCoverage"
+        "timeAnalysis", "timeDimensionIndex", "computedOutputs", "filterCoverage", "pivot", "pivotScope"
     ) if key in plan}
     measure = plan.get("measure", {})
     if plan.get("scalar") is True and measure.get("outputIndex") == 0:
@@ -50,7 +51,7 @@ def viewer_plan(plan, *, can_drill=False):
         # inputs and calculation graph out of the viewer response.
         result["kpiPresentation"] = {key: measure[key] for key in ("units", "displayFormat")}
     if measure:
-        if measure["outputIndex"] and not plan.get("timeAnalysis"):
+        if measure["outputIndex"] and not plan.get("timeAnalysis") and "pivot" not in plan:
             # The compiler's grouping description contains internal model aliases.
             result["grain"] = "Grouped by the displayed dimensions"
         if not can_drill:
@@ -184,6 +185,9 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
             raise ApiProblem(502, "report_result_missing", "The report did not return all result sets.")
         for index, (tile, result) in enumerate(zip(tiles, execution.results)):
             tile_id, cursor, count, byte_count, reason = tile["tileId"], None, 0, 0, None
+            plan = tile["plan"].document
+            pivot = PivotResult(plan["pivot"], export=export) if "pivot" in plan else None
+            refusal = None
             while True:
                 pending = asyncio.create_task(run_native(console.page, owner, None,
                     receipt.id, result.id, cursor))
@@ -197,10 +201,21 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                     await run_native(access.check)
                 page = await asyncio.shield(pending)
                 pending = None
+                if pivot is not None:
+                    try:
+                        pivot.validate(page, result.row_count)
+                    except ApiProblem as error:
+                        if export:
+                            raise
+                        # Reject this result without discarding later dashboard
+                        # tiles. The normal close still owns its retained cursor.
+                        refusal = _failure(error, tile_id)
+                        del page
+                        break
                 if export and page.truncated:
                     raise ApiProblem(422, "report_result_truncated", "The database stopped this result at a resource limit.")
                 columns = [document(column) for column in page.columns]
-                labels = tile["plan"].document.get("outputLabels", [])
+                labels = plan.get("outputLabels", [])
                 columns = [{**column, "name": labels[i] if i < len(labels) else column["name"]}
                            for i, column in enumerate(columns)]
                 accepted = []
@@ -246,12 +261,17 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
                 receipt = None  # All source results are closed before final completion.
                 await release_source()
                 released = True
+            if refusal is not None:
+                yield refusal
+                continue
             yield {"type": "complete", "tileId": tile_id, "rowCount": count,
                    "limitReached": reason is not None, "reason": reason, "snapshotAt": snapshot_at}
     except asyncio.CancelledError:
         raise
     except Exception as error:
         failure = _failure(error, tile_id)
+        if export and tiles and "pivot" in tiles[0]["plan"].document and isinstance(error, ApiProblem):
+            failure["status"] = error.status_code
     finally:
         try:
             if receipt is not None:
@@ -269,10 +289,11 @@ async def events(services, owner, model, tiles, errors=(), *, export=False):
 class ReportStreamingResponse(StreamingResponse):
     """Keep delivery charged until the last send or a fully joined discard."""
 
-    def __init__(self, *args, lifetime_seconds, budget, size, preview, **kwargs):
+    def __init__(self, *args, lifetime_seconds, budget, size, preview, download_check=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.lifetime_seconds = lifetime_seconds
         self.budget, self.size, self.preview = budget, size, preview
+        self.download_check = download_check
 
     async def __call__(self, scope, receive, send):
         # ASGI 2.4 may report a disconnect on receive before a blocked send
@@ -319,10 +340,31 @@ class ReportStreamingResponse(StreamingResponse):
                     if self.preview is not None:
                         # Even the response headers may block.
                         self.preview.start()
+                    if self.download_check is not None:
+                        send = _defer_download(send, self.download_check)
                     await super().stream_response(send)
             finally:
                 with anyio.CancelScope(shield=True):
                     await join(asyncio.create_task(self._close()))
+
+
+def _defer_download(send, check):
+    """Commit a pivot attachment only after the first page passes validation."""
+    start = None
+
+    async def write(message):
+        nonlocal start
+        if message["type"] == "http.response.start":
+            start = message
+            return
+        if start is not None:
+            await send(start)
+            start = None
+            # The grant may have changed during the header write.
+            await run_native(check)
+        await send(message)
+
+    return write
 
 
 async def _deliver(preview, check):
@@ -347,6 +389,8 @@ async def _csv(source, check, page_bytes, finish):
         async for event in source:
             if event["type"] == "error":
                 # A partial CSV must never look like a successful download.
+                if not header and "status" in event:
+                    raise ApiProblem(event["status"], event["code"], event["message"])
                 raise RuntimeError(event["message"])
             if ended or (complete and event["type"] != "end"):
                 raise RuntimeError("Unexpected data after export completion.")
@@ -399,6 +443,7 @@ def response(services, owner, model, tiles, errors=(), *, export=False):
         return ReportStreamingResponse(
             _csv(source, access.check, page_bytes, check), lifetime_seconds=EXPORT_SECONDS,
             budget=delivery.EXPORTS, size=6 * page_bytes + 2 * delivery.METADATA_BYTES,
+            download_check=access.check if tiles and "pivot" in tiles[0]["plan"].document else None,
             preview=None, media_type="text/csv", headers=headers)
     preview = delivery.Preview(source, len(tiles), LIMITS, page_bytes)
     return ReportStreamingResponse(

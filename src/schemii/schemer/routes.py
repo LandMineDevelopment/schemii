@@ -59,7 +59,9 @@ class TileRequest(Contract):
     selection: dict | None = Field(
         default=None,
         description="For drill, supply dimensions and measureIndex. Calculations also require "
-                    "componentIndex from the tile plan's drillComponents.",
+                    "componentIndex from the tile plan's drillComponents. For pivots, use "
+                    "measureIndex 0 and pivotScope cell (row, column), row (row only), "
+                    "column (column only) or grand (no dimensions). Totals must be enabled.",
     )
     selections: dict[str, ScopeSelection] | None = Field(default=None, max_length=20)
 

@@ -4,6 +4,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, model_serializer, model_validator
 from schemii.schemoo.models import Contract, MeasureReference, SelectedField, ScopeSelection, ReportFilter
+from .pivot import PivotOptions
 
 KPI_GUIDANCE = "For a KPI, aggregate one source field. To show each group, switch to an aggregation report."
 DRILL_LIMIT = "Tile and drill columns together can use at most 64 distinct source fields."
@@ -48,10 +49,13 @@ class TimeAnalysis(Contract):
         return self
 
 
-class InlineDashboardTile(Contract):
+_InlineKind = Literal["detail", "aggregate", "bar", "line", "donut", "kpi"]
+
+
+class _Tile(Contract):
     id: str = Field(min_length=1, max_length=100)
     title: str = Field(min_length=1, max_length=128)
-    kind: Literal["detail", "aggregate", "bar", "line", "donut", "kpi"]
+    kind: str
     dimensions: list[SelectedField] = Field(default_factory=list, max_length=64)
     measures: list[SelectedField] = Field(default_factory=list, max_length=64)
     detail_fields: list[SelectedField] = Field(default_factory=list, max_length=64)
@@ -99,6 +103,10 @@ class InlineDashboardTile(Contract):
         return self
 
 
+class InlineDashboardTile(_Tile):
+    kind: _InlineKind
+
+
 class KpiComparison(Contract):
     kind: Literal["target", "baseline"]
     value: str = Field(
@@ -109,7 +117,12 @@ class KpiComparison(Contract):
     favorable: Literal["higher", "lower"]
 
 
-class DashboardTile(InlineDashboardTile):
+class DashboardTile(_Tile):
+    kind: Literal[_InlineKind, "pivot"]
+    pivot: PivotOptions | None = Field(
+        default=None,
+        description="Pivot totals. Select dimensions in row, column order and one saved additive sum or count.",
+    )
     measure: MeasureReference | None = Field(
         default=None,
         description="One visible measure or calculation at the dashboard's model revision. Leave measures empty. "
@@ -133,6 +146,15 @@ class DashboardTile(InlineDashboardTile):
             extra = (3 if self.time_analysis.comparison != "none" else 0) + int(self.time_analysis.running_total)
             if len(self.dimensions) + self.measure_count + extra > 64:
                 raise ValueError("Choose fewer dimensions. Calendar results support at most 64 output fields.")
+            if self.kind == "pivot":
+                raise ValueError("Time analysis is unavailable for pivots.")
+        if self.kind == "pivot":
+            if not self.measure or len(self.dimensions) != 2:
+                raise ValueError("Choose a saved measure and two distinct pivot dimensions, row first.")
+            if self.pivot is None:
+                self.pivot = PivotOptions()
+        elif self.pivot is not None:
+            raise ValueError("Only pivot tiles support pivot totals.")
         return self
 
     @model_serializer(mode="wrap")
@@ -142,6 +164,8 @@ class DashboardTile(InlineDashboardTile):
             data.pop("measure", None)
         if self.comparison is None:
             data.pop("comparison", None)
+        if self.pivot is None:
+            data.pop("pivot", None)
         return data
 
 
