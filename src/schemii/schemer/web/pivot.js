@@ -7,6 +7,14 @@ const outputs = ['row', 'column', 'value', 'rowTotal', 'columnTotal', 'grandTota
   'cellPresent', 'rowIsNull', 'columnIsNull', 'valueIsNull', 'rowTotalIsNull', 'columnTotalIsNull',
   'grandTotalIsNull', 'oversized', 'occupiedCount'];
 
+export const pivotTotalsHint = 'Each total is recalculated from all filtered records in its group';
+export const distinctDrillHint = 'Drill-through may repeat values counted once by COUNT DISTINCT';
+
+export function pivotAdditivity(aggregate) {
+  if (aggregate === 'sum' || aggregate === 'count') return 'additive';
+  if (aggregate === 'avg' || aggregate === 'count_distinct') return 'non_additive';
+}
+
 export function pivotSettings(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const settings = { rowTotals: true, columnTotals: true, grandTotal: true, ...value };
@@ -24,8 +32,12 @@ function validProjection(tile, { plan, columns }) {
   // A shared report has no measure pin. Use only the authorized display
   // labels and ordered output, never the author's private definition.
   const measure = plan.measure;
-  if (measure && (measure.id !== tile.measure?.id || measure.modelRevision !== tile.measure?.modelRevision
-    || measure.outputIndex !== 2 || !['sum', 'count'].includes(measure.aggregate) || measure.calculation)) return false;
+  if (measure) {
+    const additivity = pivotAdditivity(measure.aggregate);
+    if (!tile.measure || measure.id !== tile.measure.id || measure.modelRevision !== tile.measure.modelRevision
+      || measure.outputIndex !== 2 || measure.calculation || !additivity
+      || (measure.additivity !== undefined && measure.additivity !== additivity)) return false;
+  }
   const settings = pivotSettings(tile.pivot);
   return settings && options.every(key => typeof pivot[key] === 'boolean' && settings[key] === pivot[key])
     && pivot.maxRows === 100 && pivot.maxColumns === 32 && pivot.maxCells === 1000
@@ -222,7 +234,8 @@ export function renderPivot(host, tile, result, matrix, compact, onDrill) {
   const hints = [];
   if (partial) hints.push('… Not loaded');
   else if (rows.size * columns.size > occupiedCount) hints.push('— No records');
-  if (pivot.rowTotals || pivot.columnTotals || pivot.grandTotal) hints.push('Totals include all filtered records');
+  if (pivot.rowTotals || pivot.columnTotals || pivot.grandTotal) hints.push(pivotTotalsHint);
+  if (onDrill && result.plan.measure?.aggregate === 'count_distinct') hints.push(distinctDrillHint);
   if (!compact) hints.push('Use arrow keys to move' + (onDrill ? ' and Enter to see records' : ''));
   if (result.error) summary.append(element('span', { className: 'pivot-partial', text: result.error }));
   if (hints.length) summary.append(element('span', { text: hints.join(' · ') }));

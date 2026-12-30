@@ -84,6 +84,26 @@ test('A handoff is deterministic under renaming and contains only local bindings
   ] }]);
 });
 
+test('Pivot handoff retains the non-additive operation, ordered axes and total settings', () => {
+  for (const aggregate of ['avg', 'count_distinct']) {
+    const context = fixture();
+    const tile = context.dashboard.tiles.at(-1);
+    context.dashboard.tiles = [tile];
+    const measure = context.model.definition.measures[0];
+    Object.assign(measure, { aggregate, additivity: 'non_additive' });
+    const file = dashboardHandoff(context);
+    const [base] = file.measures, [pivot] = file.tiles;
+    assert.equal(base.aggregate, aggregate);
+    assert.equal(base.additivity, 'non_additive');
+    assert.deepEqual(pivot.measure, { ref: base.ref, modelRevision: 4 });
+    assert.deepEqual(pivot.dimensions, base.dimensions.toReversed());
+    assert.deepEqual(pivot.pivot, tile.pivot);
+    assert.doesNotMatch(JSON.stringify(file), /private-/);
+    measure.additivity = 'additive';
+    assert.throws(() => dashboardHandoff(context), /Review the saved tiles/);
+  }
+});
+
 test('Refuse stale, unavailable or ambiguous bindings and unrecognized output values', () => {
   for (const change of [
     c => { c.permissions.edit = false; }, c => { c.model.ownerId = 'another'; },

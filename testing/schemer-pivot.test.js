@@ -23,14 +23,21 @@ const result = { columns, plan: { pivot, outputLabels, drillAvailable: true }, c
   ['NULL', null, null, 80, null, 80, 2, 2, 1, 0, 1, 1, 0, 1, 0, 0, 3],
 ] };
 
-test('authors pin one visible additive base and two compatible ordered dimensions', () => {
-  assert.deepEqual(tileErrors(tile, model), []);
-  assert.deepEqual(tileErrors({ ...tile, dimensions: dimensions.toReversed(), detailFields: [] }, model), []);
-  assert.equal(needsTileRepair(tile, model), false);
-  assert.equal(needsTileRepair(tile, { ...model, revision: 2 }), true);
-  assert.deepEqual(tileErrors(tile, { revision: 1, definition: { measures: [{ ...saved, aggregate: 'count' }] } }), []);
+test('authors pin one compatible saved measure and two ordered dimensions', () => {
+  for (const [aggregate, additivity] of [['sum', 'additive'], ['count', 'additive'],
+    ['avg', 'non_additive'], ['count_distinct', 'non_additive']]) {
+    const source = { revision: 1, definition: { measures: [{ ...saved, aggregate, additivity }] } };
+    assert.deepEqual(tileErrors(tile, source), []);
+    assert.deepEqual(tileErrors({ ...tile, dimensions: dimensions.toReversed(), detailFields: [] }, source), []);
+    assert.equal(needsTileRepair(tile, source), false);
+    assert.equal(needsTileRepair(tile, { ...source, revision: 2 }), true);
+    const measure = { ...tile.measure, aggregate, outputIndex: 2 };
+    assert.equal(resultMeasureCount(tile, { ...result, plan: { ...result.plan, measure } }), 1);
+  }
   for (const patch of [{ visibility: 'hidden' }, { aggregate: 'avg' }, { aggregate: 'count_distinct' },
-    { additivity: 'non_additive' }, { operation: 'ratio' }, { dimensions: [field('channel'), field('id')] }]) {
+    { additivity: 'non_additive' }, { aggregate: 'count', additivity: 'non_additive' }, { aggregate: 'avg', additivity: undefined },
+    { aggregate: 'min', additivity: 'non_additive' }, { aggregate: 'max', additivity: 'non_additive' },
+    { operation: 'ratio' }, { dimensions: [field('channel'), field('id')] }]) {
     const changed = { revision: 1, definition: { measures: [{ ...saved, ...patch }] } };
     assert.ok(tileErrors(tile, changed).length);
     assert.equal(needsTileRepair(tile, changed), true);
@@ -86,8 +93,14 @@ test('short stream stays partial and retains complete source totals', async () =
 });
 
 test('mismatched or oversized projections cannot enable drill or cached export', () => {
+  const measure = { ...tile.measure, outputIndex: 2, aggregate: 'avg' };
+  for (const patch of [{ aggregate: 'min' }, { aggregate: 'max' }, { calculation: {} }, { outputIndex: 1 },
+    { id: 'other' }, { modelRevision: 2 }, { additivity: 'additive' }, { aggregate: 'count_distinct', additivity: 'additive' }]) {
+    const plan = { ...result.plan, measure: { ...measure, ...patch } };
+    assert.equal(resultMeasureCount(tile, { ...result, plan }), 0);
+  }
   for (const plan of [{}, { pivot, outputLabels: outputLabels.toReversed() }, { pivot: { ...pivot, grandTotal: false } }, { pivot, drill: true },
-    { pivot, drillComponents: [] }, { pivot, measure: { ...tile.measure, modelRevision: 2, outputIndex: 2, aggregate: 'sum' } }]) {
+    { pivot, drillComponents: [] }]) {
     assert.equal(resultMeasureCount(tile, { ...result, plan: { outputLabels, ...plan } }), 0);
   }
   assert.equal(resultMeasureCount(tile, { ...result, columns: columns.slice(0, 16) }), 0);

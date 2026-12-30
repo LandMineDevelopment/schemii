@@ -12,10 +12,15 @@ const measure = { id: 'revenue', label: 'Net sales', visibility: 'visible', aggr
   input: field('amount'), dimensions, requiredScopeIds: [] };
 const model = { id: 'm', revision: 1, name: 'Orders', connectionId: 'shop', database: 'shop', namespace: 'public',
   definition: { scopes: [], nodes: [{ id: 'sales', label: 'Sales', table: 'orders' }],
-    measures: [measure, { ...measure, id: 'avg', label: 'Average sale', aggregate: 'avg', additivity: 'non_additive' }] } };
+    measures: [measure,
+      { ...measure, id: 'avg', label: 'Average sale', aggregate: 'avg', additivity: 'non_additive' },
+      { ...measure, id: 'buyers', label: 'Unique buyers', aggregate: 'count_distinct', additivity: 'non_additive', input: field('buyer') },
+      { ...measure, id: 'min', label: 'Smallest sale', aggregate: 'min', additivity: 'non_additive' },
+      { ...measure, id: 'invalid', label: 'Unmarked sum', additivity: 'non_additive' },
+    ] } };
 const catalog = { connectionId: 'shop', connectionRevision: 1, tables: [{ name: 'orders', columns: [
   { name: 'id', family: 'integer' }, { name: 'region', family: 'text' },
-  { name: 'channel', family: 'text' }, { name: 'amount', family: 'numeric' },
+  { name: 'channel', family: 'text' }, { name: 'amount', family: 'numeric' }, { name: 'buyer', family: 'text' },
 ] }] };
 const permissions = { edit: true, drill: true, export: true };
 const dashboard = { id: 'a', name: 'Sales overview', ownerId: 'author', modelId: 'm', modelRevision: 1, revision: 1,
@@ -23,25 +28,41 @@ const dashboard = { id: 'a', name: 'Sales overview', ownerId: 'author', modelId:
 const labels = ['row', 'column', 'value', 'rowTotal', 'columnTotal', 'grandTotal', 'rowCount', 'columnCount',
   'cellPresent', 'rowIsNull', 'columnIsNull', 'valueIsNull', 'rowTotalIsNull', 'columnTotalIsNull',
   'grandTotalIsNull', 'oversized', 'occupiedCount'];
-const data = [
+const sales = [
   ['North', 'Online', 1250, 1970, 2100], ['North', 'Retail', 720, 1970, 1170], ['North', 'Partner', 0, 1970, 450],
   ['South', 'Retail', 450, 900, 1170], ['South', 'Partner', 450, 900, 450], ['South', null, null, 900, null],
   [null, 'Online', 850, 850, 2100],
 ];
+// Filtered facts per cell: North/Online (10 A, 10 A, 10 B), North/Retail (50 A),
+// South/Online (30 B), South/Retail (94 C). The server supplies each grain.
+const projections = {
+  sum: { cells: sales, grand: 3720 },
+  avg: { cells: [
+    ['North', 'Online', 10, 20, 15], ['North', 'Retail', 50, 20, 72],
+    ['South', 'Online', 30, 62, 15], ['South', 'Retail', 94, 62, 72],
+  ], grand: 34 },
+  count_distinct: { cells: [
+    ['North', 'Online', 2, 2, 2], ['North', 'Retail', 1, 2, 2],
+    ['South', 'Online', 1, 2, 2], ['South', 'Retail', 1, 2, 2],
+  ], grand: 3 },
+};
 const totals = { rowTotals: true, columnTotals: true, grandTotal: true };
 const queries = [], plans = [], downloads = [];
 let mode = 'complete';
 function projection(tile) {
   const { rowTotals, columnTotals, grandTotal } = tile.pivot;
-  const rows = data.map(([row, col, net, right, bottom]) => [
-    row, col, net, rowTotals ? right : null, columnTotals ? bottom : null, grandTotal ? 3720 : null,
-    3, 4, 1, Number(row === null), Number(col === null), Number(net === null),
-    Number(rowTotals && right === null), Number(columnTotals && bottom === null), 0, 0, data.length,
+  const { label, aggregate } = model.definition.measures.find(item => item.id === tile.measure.id);
+  const { cells, grand } = projections[aggregate];
+  const rowCount = new Set(cells.map(cell => cell[0])).size, columnCount = new Set(cells.map(cell => cell[1])).size;
+  const rows = cells.map(([row, col, value, right, bottom]) => [
+    row, col, value, rowTotals ? right : null, columnTotals ? bottom : null, grandTotal ? grand : null,
+    rowCount, columnCount, 1, Number(row === null), Number(col === null), Number(value === null),
+    Number(rowTotals && right === null), Number(columnTotals && bottom === null), 0, 0, cells.length,
   ]);
   const pivot = { ...tile.pivot, maxRows: 100, maxColumns: 32, maxCells: 1000,
-    rowLabel: 'Region', columnLabel: 'Channel', measureLabel: 'Net sales' };
+    rowLabel: 'Region', columnLabel: 'Channel', measureLabel: label };
   const plan = { outputLabels: labels, pivot, drillAvailable: true, filterCoverage: { prompts: [], policyApplied: false } };
-  if (permissions.edit) plan.measure = { ...tile.measure, outputIndex: 2, aggregate: 'sum' };
+  if (permissions.edit) plan.measure = { ...tile.measure, outputIndex: 2, aggregate };
   if (mode === 'wide') {
     return { plan, rows: Array.from({ length: 960 }, (_, i) => [
       'Region ' + (1 + Math.floor(i / 32)), 'Channel ' + (1 + i % 32), 1, 32, 30, 960,
@@ -49,6 +70,14 @@ function projection(tile) {
     ]) };
   }
   return { plan, rows: mode === 'empty' ? [] : mode === 'partial' ? rows.slice(0, -1) : rows };
+}
+function contributors(tile, selection) {
+  const plan = { drill: true, pivotScope: mode === 'wrongScope' ? 'grand' : selection.pivotScope, outputLabels: ['Order ID'] };
+  if (tile.measure.id !== 'buyers') return { plan, rows: [[18]] };
+  assert.equal(selection.pivotScope, 'grand');
+  plan.outputLabels.push('Buyer');
+  plan.warnings = ['Related or repeated rows may differ from the measure count.'];
+  return { plan, rows: ['A', 'A', 'B', 'A', 'B', 'C'].map((buyer, index) => [index + 1, buyer]) };
 }
 async function routeReport(route, path) {
   const ok = json => route.fulfill({ json });
@@ -75,7 +104,7 @@ async function routeReport(route, path) {
   const body = route.request().postDataJSON(), { selection } = body;
   queries.push(body);
   const tile = dashboard.tiles[0], tileId = tile.id;
-  const { plan, rows } = selection ? { plan: { drill: true, pivotScope: mode === 'wrongScope' ? 'grand' : selection.pivotScope, outputLabels: ['Order ID'] }, rows: [[18]] } : projection(tile);
+  const { plan, rows } = selection ? contributors(tile, selection) : projection(tile);
   const frames = [{ type: 'start', snapshotAt: '2026-10-08T14:00:00Z', tiles: [{ tileId, plan }] }];
   if (mode === 'oversize') {
     frames.push({ type: 'error', tileId, code: 'pivot_too_large',
@@ -117,9 +146,10 @@ await offlineReport(routeReport, async page => {
   await page.getByLabel('Tile title').fill('Sales by channel');
   await choose('Analytics view', 'Pivot table');
   await press('Apply & run');
-  await expect(editor.getByRole('alert')).toContainText('saved additive');
+  await expect(editor.getByRole('alert')).toContainText('average or distinct count');
   await combo('Saved measure').click();
-  await expect(page.getByRole('option', { name: /Average sale|Inline fields/ })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: /Average sale|Unique buyers/ })).toHaveCount(2);
+  await expect(page.getByRole('option', { name: /Smallest sale|Unmarked sum|Inline fields/ })).toHaveCount(0);
   await choose('Saved measure', 'Net sales');
   await choose('Rows', 'channel');
   await choose('Columns', 'region');
@@ -153,20 +183,67 @@ await offlineReport(routeReport, async page => {
   assert.deepEqual(dashboard.tiles[0].pivot, totals);
   console.log('Author save, reopen, swap, totals update and fresh query passed');
 
+  mode = 'partial';
+  await press('Edit Sales by channel');
+  await choose('Saved measure', 'Average sale');
+  await expect(editor).toContainText('all filtered records in its group');
+  await press('Apply & run');
+  await expect(card).toContainText('Partial preview');
+  assert.deepEqual(dashboard.tiles[0].measure, { id: 'avg', modelRevision: 1 });
+  await card.press('Enter');
+  await expect(at('r0-right')).toHaveText('20');
+  await expect(at('bottom-c0')).toHaveText('15');
+  await expect(at('r1-c1')).toHaveAccessibleName('Not loaded');
+  await expect(at('bottom-c1')).toHaveText('72');
+  await expect(at('r1-right')).toHaveText('62');
+  await expect(at('bottom-right')).toHaveAccessibleName('Grand total 34');
+  await at('r0-c0').press('Control+End');
+  await capture('average');
+  await press('Close expanded tile');
+  mode = 'complete';
   model.revision = 2;
   await page.reload();
   await page.locator('#update-dashboard-model').press('Enter');
   await press('Repair tiles');
   await expect(editor).toContainText('Saved with model v1');
-  await choose('Saved measure', 'Net sales');
+  await expect(editor).toContainText('Review “Average sale”');
+  await choose('Saved measure', 'Unique buyers');
+  await page.getByRole('tab', { name: 'Drill-through columns' }).press('Enter');
+  await expect(editor).toContainText('COUNT DISTINCT');
+  await choose('Add drill-through columns', 'buyer');
   await press('Stage changes');
   await page.locator('.dashboard-repair').getByRole('button', { name: 'Update to v2' }).press('Enter');
   await expect(card.locator('.pivot-table')).toBeVisible();
-  assert.equal(dashboard.tiles[0].measure.modelRevision, 2);
+  assert.deepEqual(dashboard.tiles[0].measure, { id: 'buyers', modelRevision: 2 });
   assert.deepEqual(dashboard.tiles[0].dimensions, dimensions);
   assert.deepEqual(dashboard.tiles[0].pivot, totals);
-  console.log('Stale model repair retained structure and repinned the saved measure');
+  await card.press('Enter');
+  await expect(dialog.locator('.pivot-summary')).toContainText('COUNT DISTINCT');
+  await expect(at('r0-right')).toHaveText('2');
+  await expect(at('bottom-c0')).toHaveText('2');
+  await expect(at('bottom-right')).toHaveAccessibleName('Grand total 3');
+  await at('r0-c0').press('Control+End');
+  await capture('distinct');
+  await press('Close expanded tile');
+  permissions.edit = false;
+  await page.reload();
+  await expect(card).toContainText('Unique buyers');
+  await card.press('Enter');
+  await at('bottom-right').press('Enter');
+  await expect(dialog.locator('.drill-body tr[data-result-index] td:last-child')).toHaveText(['A', 'A', 'B', 'A', 'B', 'C']);
+  await expect(dialog.locator('.drill-pane')).toContainText('repeated rows may differ');
+  await capture('distinct-drill');
+  await press('Close expanded tile');
+  console.log('Uneven averages, stale pin repair, shared distinct values and raw contributors passed');
 
+  permissions.edit = true;
+  await page.reload();
+  await press('Edit Sales by channel');
+  await choose('Saved measure', 'Net sales');
+  await page.getByRole('tab', { name: 'Drill-through columns' }).press('Enter');
+  await press('Remove Drill-through columns 2');
+  await press('Apply & run');
+  await expect(card).toContainText('Net sales');
   await card.press('Enter');
   await expect(grid.locator('thead tr')).toHaveCount(2);
   assert.ok(await grid.evaluate(table => [...table.querySelectorAll('td[headers]')].every(cell =>

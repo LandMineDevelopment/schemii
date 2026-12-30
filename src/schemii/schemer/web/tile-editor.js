@@ -9,7 +9,7 @@ import { timeDimensions } from './time-analysis.js';
 import { renderTimeAnalysis } from './time-analysis-editor.js';
 import { TILE_TYPES, tileErrors, fieldChoices, fieldKey, drillSourceCount, dimensionLimit, isKpiMeasure, savedMeasure, pivotMeasure } from './dashboard-state.js';
 import { pivotFields } from './pivot-editor.js';
-import { pivotSettings } from './pivot.js';
+import { distinctDrillHint, pivotSettings } from './pivot.js';
 import { measurePicker } from './tile-measures.js';
 import { fieldProblems } from './repair-state.js';
 import { comparisonEditor } from './kpi-comparison.js';
@@ -212,7 +212,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
     if (tab === 'fields') {
       if (current.kind === 'detail') body.append(element('p', { className: 'hint', text: 'Return raw joined rows using these columns. No grouping or aggregation is applied.' }), fieldList('Detail columns', 'detailFields'));
       else {
-        if (pivot) body.append(element('p', { className: 'hint', text: 'Compare a saved additive sum or count across two different fields.' }));
+        if (pivot) body.append(element('p', { className: 'hint', text: 'Compare a saved sum, count, average or distinct count across two different fields.' }));
         else if (!stale) body.append(element('p', { className: 'hint', text: current.kind === 'aggregate' ? 'Dimensions become GROUP BY columns. Measures calculate one value per group.' : current.kind === 'kpi' ? 'Choose one measure across all matching records.' : current.kind === 'line' ? 'The first dimension is the horizontal axis. Additional dimensions define separate lines for each measure. Put the date first for time trends. Missing points break lines.' : current.kind === 'donut' ? 'Choose one or more dimensions and one numeric measure. Each complete dimension combination becomes a slice.' : 'Choose one or more dimensions and numeric measures. The first dimension groups the bars. Additional dimensions define the series.' }));
         const picker = measurePicker(current, model, catalog, selected, () => {
           render();
@@ -243,6 +243,7 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
       body.prepend(element('p', { className: 'hint', text: 'These filters apply only to this tile. Required model slicers are controlled by the dashboard.' }));
     } else {
       const guidance = selected?.operation ? 'Viewers choose a component to see its raw contributing records. Choose columns that keep one row per record.'
+        : pivot && selected?.aggregate === 'count_distinct' ? distinctDrillHint + '.'
         : current.measure ? 'Choose columns that keep one row per contributing record.' : 'Related columns can repeat contributing records.';
       body.append(element('p', { className: 'hint', text: stale ? 'Choose a measure to check the drill column limit.'
         : `${count} of 64 distinct source fields across this view and drill-through. ${guidance}` }));
