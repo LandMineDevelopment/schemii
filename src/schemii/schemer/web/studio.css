@@ -101,16 +101,25 @@ button:disabled { cursor: default; }
 #slicer-status:not(:empty) { margin-top: 10px; }
 
 /* Keep document order. A chart takes any remaining space on its own row. */
+.snapshot-summary {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 16px;
+  margin: -4px 0 12px; color: var(--muted); font-size: 13px;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.snapshot-summary > strong { color: var(--text); font-weight: 600; }
+.snapshot-summary:empty { display: none; }
 .tile-grid { display: flex; flex-wrap: wrap; gap: 16px; }
 .analytics-tile {
   -webkit-tap-highlight-color: transparent;
-  flex: 1 0 calc(50% - 8px); display: grid; grid-template-rows: auto minmax(0,1fr) auto;
-  min-width: 0; min-height: 0; height: 350px; border: 1px solid var(--line);
+  flex: 1 0 calc(50% - 8px); display: grid; grid-template-rows: auto minmax(252px,1fr) auto;
+  min-width: 0; min-height: 350px; border: 1px solid var(--line);
   background: var(--panel); border-radius: var(--radius-lg); cursor: pointer;
   box-shadow: 0 3px 8px rgb(0 5 13 / 12%);
 }
 .analytics-tile:is([data-kind=detail],[data-kind=aggregate]) { flex-basis: 100%; }
-.analytics-tile[data-kind=kpi] { height: auto; min-height: 350px; grid-template-rows: auto minmax(128px,1fr) auto; }
+/* A wrapped footer grows the card. Keep long charts and tables in their scroll area. */
+.analytics-tile:not([data-kind=kpi]) .tile-body { contain: size; }
+.analytics-tile[data-kind=kpi] { grid-template-rows: auto minmax(128px,1fr) auto; }
 .analytics-tile[data-kind=kpi]:not(:only-child) { flex: 0 0 calc((100% - 32px) / 3); }
 .analytics-tile[data-kind=kpi] .tile-header { flex-wrap: wrap; }
 .analytics-tile[data-kind=kpi] .tile-actions { margin-left: auto; }
@@ -125,14 +134,18 @@ button:disabled { cursor: default; }
 .tile-body, .expanded-chart-body { min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: auto; padding: 14px 18px; }
 .tile-body:has(.data-grid-viewport), .expanded-chart-body:has(.data-grid-viewport) { padding: 0; }
 .tile-footer { border-top: 1px solid var(--line); padding: 9px 16px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.tile-status { min-width: 0; }
+.tile-status { min-width: 0; overflow-wrap: anywhere; }
+.tile-status > span { display: block; }
+.tile-status > span + span { color: var(--text); text-wrap: balance; }
+[data-state=attention] .tile-status { color: var(--warning); }
+[data-state=attention] .tile-status > span { color: var(--muted); }
 .tile-status::before, .chart-legend span::before, .donut-entry::before, .bar-series-label::before {
   content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 8px; border-radius: 2px; background: var(--series-color, var(--faint));
 }
 .tile-status::before { border-radius: 50%; }
 [data-state=attention] .tile-status { --series-color: var(--warning); }
 [data-state=ready] .tile-status { --series-color: var(--green); }
-.expand-hint { display: inline-flex; align-items: center; gap: 6px; }
+.expand-hint { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .expand-hint svg { width: 14px; }
 /* Plot scales, labels and legends share the same bounded viewport. */
 .chart-legend, .donut-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; flex: none; max-height: 120px; overflow: auto; color: var(--muted); font-size: 12px; }
@@ -357,7 +370,7 @@ input, select, textarea { max-width: 100%; min-width: 0; min-height: 35px; paddi
   .filter-summary-chip + .filter-summary-chip { padding-left: 8px; }
   .slicer-panel > header .hint { display: block; margin-left: 0; }
   .tile-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
-  .analytics-tile { height: 362px; }
+  .analytics-tile { min-height: 362px; }
   .analytics-tile[data-kind=kpi] { min-height: 240px; }
   .tile-header { padding: 10px; }
   .tile-title { gap: 7px; }

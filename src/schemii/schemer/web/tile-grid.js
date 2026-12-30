@@ -2,9 +2,9 @@ import { element } from '#common/dom.js';
 import { createIconButton, createIconElement } from '#common/ui.js';
 import { TILE_TYPES } from './dashboard-state.js';
 import { renderVisualization } from './visualizations.js';
-import { updateStreamStatus, resultCount } from './scroll-results.js';
+import { updateStreamStatus } from './scroll-results.js';
+import { dashboardSnapshot, tileSnapshot } from './snapshot-status.js';
 
-const startTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 const kinds = new Map(TILE_TYPES);
 const icons = { bar: 'bar-chart', line: 'line-chart', detail: 'rows', aggregate: 'tables', kpi: 'kpi', donut: 'donut-chart' };
 
@@ -47,11 +47,11 @@ function tileHeader(entry, actions) {
 
 function createCard(id, actions) {
   const body = element('div', { className: 'tile-body' });
-  const status = element('span', { className: 'tile-status', attrs: { role: 'status' } });
+  const status = element('span', { className: 'tile-status', attrs: { id: 'snapshot-' + encodeURIComponent(id) } });
   const hint = element('span', { className: 'expand-hint' }, ['Expand', createIconElement('fit')]);
-  const card = element('article', { className: 'analytics-tile', dataset: { tileId: id }, attrs: { tabindex: 0 } },
+  const card = element('article', { className: 'analytics-tile', dataset: { tileId: id }, attrs: { tabindex: 0, 'aria-describedby': status.id } },
     [body, element('footer', { className: 'tile-footer' }, [status, hint])]);
-  const entry = { card, body, status };
+  const entry = { card, body, status, hint };
   card.onclick = event => {
     if (!event.target.closest('button,details,select,label,a')) actions.expand(entry.tile);
   };
@@ -61,28 +61,19 @@ function createCard(id, actions) {
   return entry;
 }
 
-function renderBody(entry, cache, actions, placeholder) {
-  const { body, status, card, tile } = entry;
-  const data = cache?.snapshot();
+function renderBody(entry, cache, data, actions, placeholder) {
+  const { body, tile } = entry;
   if (entry.cache === cache && entry.rowCount === data?.rows.length && entry.loading === data?.loading
     && entry.error === data?.error && entry.limited === data?.limitReached && entry.kind === tile.kind
     && entry.complete === data?.complete && entry.placeholder === placeholder && entry.snapshotAt === data?.snapshotAt) return;
-  if (entry.snapshotAt !== data?.snapshotAt) {
-    entry.snapshotAt = data?.snapshotAt;
-    status.title = data?.snapshotAt ? `Started ${new Date(data.snapshotAt).toLocaleString()}` : '';
-    entry.started = data?.snapshotAt ? startTime.format(new Date(data.snapshotAt)) : '';
-  }
   Object.assign(entry, { cache, rowCount: data?.rows.length, loading: data?.loading, error: data?.error,
-    limited: data?.limitReached, complete: data?.complete, kind: tile.kind, placeholder });
-  card.dataset.state = data?.error || data?.limitReached ? 'attention' : data?.loading ? 'loading' : data ? 'ready' : 'idle';
+    limited: data?.limitReached, complete: data?.complete, kind: tile.kind, placeholder, snapshotAt: data?.snapshotAt });
   if (!data) {
     body.replaceChildren(element('p', { className: 'empty-state', text: placeholder }));
-    status.textContent = 'Not run';
     return;
   }
   if (data.error && !data.rows.length) {
     const busy = data.failure?.busy;
-    status.textContent = busy ? 'Waiting for capacity' : 'Could not load';
     const panel = element('div', { className: 'empty-state' }, [element('p', {
       className: busy ? 'busy-note' : 'tile-error', text: busy ? 'Reports are busy. No query started.' : data.error,
     })]);
@@ -96,25 +87,59 @@ function renderBody(entry, cache, actions, placeholder) {
   }
   renderVisualization(body, tile, data, { compact: true, modelId: entry.modelId });
   if (tile.kind !== 'kpi') updateStreamStatus(body, data, true);
-  const state = data.error ? 'interrupted' : data.limitReached ? 'preview limit' : data.loading ? 'loading…' : 'complete';
-  const started = entry.started;
-  status.textContent = !data.rows.length && data.loading ? 'Running…'
-    : `${resultCount(tile, data)} · ${state}${started ? ' · ' + started : ''}`;
+}
+
+function renderTile(entry, cache, actions, placeholder) {
+  const shown = cache?.previous || cache;
+  const data = shown?.snapshot();
+  renderBody(entry, shown, data, actions, placeholder);
+  const chartTruncated = data?.complete && !!entry.body.querySelector('.chart-partial-notice');
+  const info = tileSnapshot(entry.tile, cache, data, chartTruncated);
+  entry.snapshot = info;
+  entry.card.dataset.state = info.tone;
+  const { status, hint } = entry;
+  status.replaceChildren(info.status);
+  for (const text of [info.stamp, info.comparison]) {
+    if (text) status.append(element('span', { text }));
+  }
+  // Expanding opens the active request. Drill and download never use a
+  // preview retained from the previous run.
+  const action = cache?.previous ? 'View run' : 'Expand';
+  hint.firstChild.textContent = action;
+  entry.card.setAttribute('aria-label', `${entry.tile.title}. ${cache?.previous ? 'View current run' : 'Expand tile'}`);
 }
 
 export function createTileGrid(host, streams, actions) {
-  const entries = new Map();
+  const summary = element('p', { className: 'snapshot-summary', attrs: { role: 'status', 'aria-label': 'Dashboard snapshots' } });
+  host.before(summary);
+  const entries = new Map(), dirty = new Set();
+  let frame;
+  function summarize() {
+    const labels = dashboardSnapshot(Array.from(entries.values(), entry => entry.snapshot));
+    if (summary.textContent === labels.join(' ')) return;
+    summary.replaceChildren();
+    labels.forEach((text, index) => {
+      if (index) summary.append(' ');
+      summary.append(element(index ? 'span' : 'strong', { text }));
+    });
+  }
   function schedule(id) {
-    const entry = entries.get(id);
-    if (!entry || entry.scheduled) return;
-    entry.scheduled = requestAnimationFrame(() => {
-      entry.scheduled = null;
-      if (entries.get(id) === entry) renderBody(entry, streams.main.get(id), actions, entry.placeholder);
+    if (!entries.has(id)) return;
+    dirty.add(id);
+    frame ??= requestAnimationFrame(() => {
+      frame = null;
+      for (const key of dirty) {
+        const entry = entries.get(key);
+        if (entry) renderTile(entry, streams.main.get(key), actions, entry.placeholder);
+      }
+      dirty.clear();
+      summarize();
     });
   }
   function clear() {
-    for (const entry of entries.values()) cancelAnimationFrame(entry.scheduled);
-    entries.clear(); host.replaceChildren();
+    cancelAnimationFrame(frame); frame = null;
+    entries.clear(); dirty.clear(); host.replaceChildren();
+    summary.replaceChildren();
   }
   // Reconcile structure only on document or filter edits. A result frame uses
   // the index above and cannot remount another tile or disturb its focus.
@@ -122,10 +147,11 @@ export function createTileGrid(host, streams, actions) {
     const existing = new Set(tiles.map(tile => tile.id));
     for (const [id, entry] of entries) {
       if (existing.has(id)) continue;
-      cancelAnimationFrame(entry.scheduled);
+      dirty.delete(id);
       entry.card.remove(); entries.delete(id);
     }
     if (!tiles.length) {
+      clear();
       host.replaceChildren(element('div', { className: 'empty-canvas' }, [
         createIconElement('schemer'), element('h2', { text: editable ? 'Add your first tile' : 'No tiles yet' }),
         editable ? 'Choose Add tile above to create a chart or report.' : 'New charts and reports will appear here.',
@@ -145,15 +171,16 @@ export function createTileGrid(host, streams, actions) {
         card.prepend(entry.header);
         card.dataset.kind = tile.kind;
         entry.body.querySelector('.line-chart, .donut-chart')?.setAttribute('aria-label', tile.title);
-        card.setAttribute('aria-label', `${tile.title}. Expand tile`);
+        entry.body.onchange = () => schedule(tile.id);
       }
       if (editable) {
         entry.earlier.disabled = index === 0;
         entry.later.disabled = index === tiles.length - 1;
       }
       if (host.children[index] !== card) host.insertBefore(card, host.children[index] || null);
-      renderBody(entry, streams.main.get(tile.id), actions, placeholder);
+      renderTile(entry, streams.main.get(tile.id), actions, placeholder);
     });
+    summarize();
   }
   return { schedule, clear, reconcile };
 }

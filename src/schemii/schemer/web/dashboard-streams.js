@@ -1,5 +1,5 @@
-import { CacheBudget, DashboardResultGroup, ResultCache, lostAccess, readResultStream } from './result-cache.js';
-import { sameQuery, sourceChanged } from './dashboard-refresh.js';
+import { CacheBudget, DashboardResultGroup, ResultCache, lostAccess, readResultStream, staleReport } from './result-cache.js';
+import { sameQuery, sourceChanged, verifyReportContext } from './dashboard-refresh.js';
 import { controlledDownload } from '#common/query-control.js';
 
 const MAX_DRILLS = 16;
@@ -15,16 +15,51 @@ export class DashboardStreams {
     this.active = new Set();
     this.budget = new CacheBudget();
   }
-  stop(keep = false) {
+  refresh(state, error) {
+    if (staleReport(error) || (error?.status >= 400 && error.status < 500)) {
+      this.stop();
+      return;
+    }
+    for (const [id, cache] of this.main) {
+      cache.refresh = state;
+      this.changed(id);
+    }
+  }
+  // A new context may still describe exactly the same authorized view. Only
+  // then can the grid keep its old previews until the replacement rows arrive.
+  revalidate(view) {
+    const old = this.view;
+    if (!old) return;
+    try { verifyReportContext(old, view); }
+    catch (error) {
+      this.stop();
+      if (!lostAccess(error)) throw error;
+      return;
+    }
+    if (old.url !== view.url || JSON.stringify(old.body) !== JSON.stringify(view.body)
+      || JSON.stringify(old.dashboard.optionalFilters) !== JSON.stringify(view.dashboard.optionalFilters)
+      || JSON.stringify(old.dashboard.tiles) !== JSON.stringify(view.dashboard.tiles)) {
+      this.stop();
+      return;
+    }
+    this.view = view;
+  }
+  sameView(view) {
+    const old = this.view;
+    return old?.dashboard === view.dashboard && old.permissions === view.permissions && old.url === view.url
+      && old.model === view.model && old.catalog === view.catalog
+      && JSON.stringify(old.body) === JSON.stringify(view.body);
+  }
+  stop(keep = false, keepDrills = keep) {
     const group = this.group, groupStop = group?.close();
     this.group = null;
-    for (const cache of this.main.values()) {
+    for (const [id, cache] of this.main) {
       if (keep) void cache.close(cache.group === group ? groupStop : null);
-      else cache.dispose();
+      else { cache.dispose(); this.changed(id); }
     }
     if (!keep) this.main.clear();
     for (const [key, cache] of this.drills) {
-      if (keep && cache.reusable && cache.complete) continue;
+      if (keepDrills && cache.reusable && cache.complete) continue;
       if (keep) void cache.close();
       cache.dispose();
       this.drills.delete(key);
@@ -68,11 +103,12 @@ export class DashboardStreams {
     this.drills.clear();
     this.view = view;
   }
-  remove(id) {
+  remove(id, replacement) {
     const cache = this.main.get(id);
     this.main.delete(id);
     if (this.group?.listeners.delete(id) && !this.group.listeners.size) void this.group.close();
-    cache?.dispose();
+    if (cache && replacement) replacement.replace(cache);
+    else cache?.dispose();
     this.active.delete(cache);
     for (const [key, drill] of this.drills) {
       if (drill.tileId === id) { drill.dispose(); this.drills.delete(key); }
@@ -80,7 +116,7 @@ export class DashboardStreams {
     this.running(this.active.size > 0);
   }
   async all(view) {
-    this.stop();
+    this.stop(this.sameView(view), false);
     this.view = view;
     const group = new DashboardResultGroup({
       start: (emit, signal, control) => readResultStream(`${view.url}/executions/stream`, view.body, emit, signal, control),
@@ -94,13 +130,13 @@ export class DashboardStreams {
     }
   }
   async run(view, tile, group = null) {
-    if (!group && this.view?.dashboard !== view.dashboard) {
+    if (!group && !this.sameView(view)) {
       this.stop();
       this.view = view;
     }
     const replacing = this.main.has(tile.id);
-    this.remove(tile.id);
     const cache = this.create(tile, null, group, replacing);
+    this.remove(tile.id, cache);
     this.main.set(tile.id, cache);
     this.active.add(cache);
     this.running(true);
@@ -132,6 +168,7 @@ export class DashboardStreams {
       },
       onChange: () => {
         if (lostAccess(cache.failure)) { this.denied(cache.failure); return; }
+        if (staleReport(cache.failure)) { this.denied(sourceChanged()); return; }
         if (cache.failure?.busy) this.busy(cache.failure, group ? null : id, selection);
         if (!selection) this.changed(id);
       },

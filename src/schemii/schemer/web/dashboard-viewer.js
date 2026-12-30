@@ -359,7 +359,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     if (document.hidden && !refresh) { deferredOpen = { id, options }; return; }
     const origin = dashboard, previousModel = model, wasViewer = !permissions.edit;
     if (refresh) {
-      stopRuns({ keepCache: true });
+      stopRuns({ keepCache: true }); streams.refresh('refreshing');
       setSaving(true);
       $('tile-grid').inert = $('slicers').inert = true;
     } else {
@@ -374,11 +374,12 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       const next = context.dashboard;
       if (next?.id !== id || !context.model || next.modelId !== context.model.id || !context.permissions
         || (refresh && next.ownerId !== origin.ownerId)) throw sourceChanged();
-      stopRuns(); labels.clear();
+      labels.clear();
       permissions = { ...context.permissions, edit: access().author && context.permissions.edit };
       dashboard = refresh && wasViewer && !permissions.edit
         ? { ...next, selections: refreshedSelections(origin, previousModel, next, context.model, savedSelections) } : next;
       model = context.model; catalog = context.catalog; maximumTiles = context.maximumTiles; savedSelections = next.selections;
+      if (refresh) streams.revalidate(currentView());
       changed(next, true);
       $('empty-dashboard').hidden = true; $('dashboard-content').hidden = false;
       history.replaceState(null, '', `/schemer?dashboard=${encodeURIComponent(id)}`);
@@ -391,8 +392,8 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     } catch (error) {
       if (controller.signal.aborted || contextRequest !== controller) return;
       if (lostAccess(error)) { revoke(error, id); return; }
-      const text = error.busy ? 'Reports are busy. Try again shortly.'
-        : refresh ? error.message : `The source model could not be loaded. ${error.message}`;
+      if (refresh) streams.refresh(error.busy ? 'waiting' : 'failed', error);
+      const text = error.busy ? 'Reports are busy. Try again shortly.' : refresh ? error.message : `The source model could not be loaded. ${error.message}`;
       retryMessage(confirmation + text, () => {
         if (refresh) { if (dashboard === origin) void refreshDashboard(); }
         else if (!dashboard) void openDashboard(id, false, options);
@@ -445,6 +446,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
       if (contextRequest) {
         contextRequest.abort();
         if (dashboard) {
+          streams.refresh('canceled');
           retryMessage('Refresh canceled while this tab was hidden.', refreshDashboard);
         } else deferredOpen = { id: contextRequest.dashboardId, options: contextRequest.options };
       }

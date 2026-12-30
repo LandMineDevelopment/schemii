@@ -12,6 +12,12 @@ export function lostAccess(error) {
   ].includes(error?.code);
 }
 
+// A revision conflict on a read can mean a new row or field restriction.
+// A rejected editor write has its own conflict recovery.
+export function staleReport(error) {
+  return ['dashboard_revision_conflict', 'model_revision_conflict'].includes(error?.code);
+}
+
 export function retryDelay(value) {
   if (/^\d+$/.test(value)) return Number(value) * 1000;
   const date = Date.parse(value);
@@ -62,11 +68,19 @@ async function readStream(url, body, onFrame, signal, fetcher, id) {
 
 /** Shared across main results and drills; accounts conservatively for parsed JS values. */
 export class CacheBudget {
+  previews = new Set();
   constructor({ bytes = 64 * 1024 * 1024, rows = 50000 } = {}) { this.limit = bytes; this.rowLimit = rows; this.bytes = 0; this.rows = 0; }
   take(row, remaining = this.limit) {
-    if (this.rows >= this.rowLimit || remaining <= 0) return 0;
+    if (remaining <= 0) return 0;
     const bytes = JSON.stringify(row).length * 2 + row.length * 32 + 64;
-    if (bytes > remaining || this.bytes + bytes > this.limit) return 0;
+    if (bytes > remaining) return 0;
+    // Previous previews stay charged, but must not crowd out the new batch.
+    for (const cache of this.previews) {
+      if (this.rows < this.rowLimit && this.bytes + bytes <= this.limit) break;
+      cache.dropPreview();
+      cache.notify();
+    }
+    if (this.rows >= this.rowLimit || this.bytes + bytes > this.limit) return 0;
     this.bytes += bytes; this.rows++;
     return bytes;
   }
@@ -82,10 +96,31 @@ export class ResultCache {
   }
   subscribe(callback) { this.listeners.add(callback); return () => this.listeners.delete(callback); }
   notify() { if (this.disposed) return; this.onChange(); for (const listener of this.listeners) listener(); }
+  // Only the grid may show this preview. It is never a result of the new
+  // request and cannot supply that request's SQL, drill or cached export.
+  replace(cache) {
+    if (cache.previous) {
+      this.previous = cache.previous;
+      cache.previous = null;
+      this.budget.previews.delete(cache);
+    } else if (cache.complete && !cache.error) {
+      void cache.close();
+      this.previous = cache;
+    }
+    if (this.previous !== cache) cache.dispose();
+    if (this.previous) this.budget.previews.add(this);
+  }
+  dropPreview() {
+    if (!this.previous) return;
+    this.previous.dispose();
+    this.previous = null;
+    this.budget.previews.delete(this);
+  }
   accept(frame) {
     if (this.closed) return;
     if (frame.type === 'start') { this.started = true; this.plan = frame.plan || {}; this.snapshotAt = frame.snapshotAt; }
     if (frame.type === 'rows' && !this.limitReached) {
+      if (frame.rows.length) this.dropPreview();
       if (!this.columns.length) this.columns = frame.columns.map((column, index) => ({ ...column, name: this.plan?.outputLabels?.[index] || column.name }));
       for (const row of frame.rows) {
         const bytes = this.rows.length < 10000 ? this.budget.take(row, 24 * 1024 * 1024 - this.bytes) : 0;
@@ -94,6 +129,8 @@ export class ResultCache {
       }
     }
     if (frame.type === 'complete') {
+      this.dropPreview();
+      this.snapshotAt ??= frame.snapshotAt;
       this.limitReached ||= frame.limitReached;
       this.reason ||= frame.reason;
       this.hasMore = this.loading = false;
@@ -102,6 +139,7 @@ export class ResultCache {
       } else this.complete = true;
     }
     if (frame.type === 'error') {
+      if (!this.started) this.dropPreview();
       this.fail(Object.assign(new Error(frame.message || 'The query failed.'), { code: frame.code }));
     }
     this.elapsedMs = Date.now() - this.startedAt; this.notify();
@@ -109,10 +147,12 @@ export class ResultCache {
   fail(error) {
     this.failure = error;
     this.loading = this.hasMore = this.complete = false;
-    if (lostAccess(error)) this.clearRows();
+    if (lostAccess(error) || staleReport(error)) this.clearRows();
+    else if (error.status >= 400 && error.status < 500) this.dropPreview();
     this.error = error.message + (this.rows.length ? ' Partial result. Refresh to run again.' : '');
   }
   clearRows() {
+    this.dropPreview();
     this.budget.release(this.bytes, this.rows.length);
     this.bytes = this.rows.length = 0;
     this.columns = []; this.plan = null; this.snapshotAt = undefined;
@@ -140,18 +180,18 @@ export class ResultCache {
     return this.snapshot();
   }
   async page(index) { await this.loadMore(); const offset = index * this.pageSize; return { ...this.snapshot(), rows: this.rows.slice(offset, offset + this.pageSize), pageOffset: offset }; }
-  snapshot() { return { complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
+  snapshot() { return { refresh: this.refresh, complete: !!this.complete, failure: this.failure, plan: this.plan, columns: this.columns, rows: this.rows, elapsedMs: this.elapsedMs, pageOffset: 0, hasMore: this.hasMore, loading: this.loading, limitReached: this.limitReached, reason: this.reason, snapshotAt: this.snapshotAt, warnings: this.plan?.warnings || [], cachedRows: this.rows.length, error: this.error }; }
   async close(groupStop) {
     if (this.closed) return;
     this.closed = true;
     this.controller.abort();
     this.hasMore = false;
     if (this.loading && !this.disposed) {
-      this.fail(new Error('Stopping…'));
+      this.fail(Object.assign(new Error('Stopping…'), { stopState: 'requested' }));
       this.notify();
       const state = await (groupStop || this.control.stop());
       if (!this.disposed) {
-        this.fail(new Error(stopText(state)));
+        this.fail(Object.assign(new Error(stopText(state)), { stopState: state }));
         this.notify();
       }
     }

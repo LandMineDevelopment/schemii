@@ -61,3 +61,22 @@ export function timeSeries(tile, metric = 'values', count = tile.measures.length
     return [{ column: offset + index, drill: index }, ...(comparison ? [{ column: computed, drill: null }] : [])];
   });
 }
+
+// A NULL percentage can mean either a missing comparison or a real zero
+// denominator. Read the prior values, never the derived change columns.
+export function comparisonNote(tile, rows) {
+  const comparison = tile.timeAnalysis?.comparison;
+  if (!comparison || comparison === 'none' || !rows.length) return '';
+  const prior = timeSeries(tile).filter(item => item.drill === null);
+  let missing = 0, zero = 0;
+  for (const row of rows) for (const { column } of prior) {
+    const value = row[column];
+    if (value === null) missing++;
+    else if (value === 0 || typeof value === 'string' && /^[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?$/.test(value)) zero++;
+  }
+  const period = comparison === 'prior_year' ? 'prior-year' : 'previous-period';
+  return [
+    missing && `${missing} missing ${period} value${missing === 1 ? '' : 's'}`,
+    zero && `${zero} zero baseline${zero === 1 ? '' : 's'} (% unavailable)`,
+  ].filter(Boolean).join(' · ');
+}
