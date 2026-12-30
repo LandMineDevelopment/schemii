@@ -241,12 +241,15 @@ test('insufficient impact, competing writes and permission changes cannot advanc
     await page.keyboard.press('Escape');
     await expect(review).toHaveCount(0);
     dashboard.optionalFilters = ['extra'];
+    dashboard.selections = { extra: { alternativeId: 'active', active: true, values: { floor: '6' } } };
     await page.reload();
     await update.press('Enter');
     await expect(save).toBeVisible();
     await review.getByText('Dashboard filters', { exact: true }).click();
     await input.press('ArrowDown');
-    await page.getByRole('option', { name: '12', exact: true }).click();
+    await expect(page.getByRole('option', { name: '12', exact: true })).toBeVisible();
+    await input.press('Enter');
+    await expect(input).toHaveValue('12');
     let warning;
     page.once('dialog', dialog => { warning = dialog.message(); return dialog.dismiss(); });
     await review.getByRole('button', { name: 'Cancel' }).click();
