@@ -13,6 +13,7 @@ from schemii.schemoo.preview_impact import (
 from schemii.schemoo.service import load_model, model_catalog
 from schemii.schemoo.store import ModelConflictError, check_documents
 
+from .dashboard_store import DashboardNotFoundError
 from .dashboard_validation import (
     dashboard_scope,
     tile_scope,
@@ -188,8 +189,15 @@ def _dashboard(analysis, dashboard, maximum):
     return result, _partial(result) or any(map(_partial, tiles))
 
 
-def _reports(services, owner, model, analysis):
-    owned = services.dashboards.for_model(owner, model.id, MAX_DASHBOARDS + 1)
+def _reports(services, owner, model, analysis, dashboard_id):
+    if dashboard_id is None:
+        owned = services.dashboards.for_model(owner, model.id, MAX_DASHBOARDS + 1)
+    else:
+        selected = services.dashboards.get(owner, dashboard_id)
+        if selected.model_id != model.id:
+            raise DashboardNotFoundError("Dashboard was not found")
+        owned = [selected]
+
     reports = []
     remaining = MAX_TILES
     partial = len(owned) > MAX_DASHBOARDS or analysis.blocked
@@ -257,10 +265,15 @@ def review_model(
             "This source is unavailable for impact review.",
         )
     analysis = ImpactAnalysis(model, catalog, body.definition)
-    dashboards, dashboard_coverage = _reports(services, owner, model, analysis)
-    previews, preview_coverage = _previews(
-        services, connections, owner, model, analysis
+    dashboards, dashboard_coverage = _reports(
+        services, owner, model, analysis, body.dashboard_id
     )
+    if body.dashboard_id is None:
+        previews, preview_coverage = _previews(
+            services, connections, owner, model, analysis
+        )
+    else:
+        previews, preview_coverage = [], "unavailable"
     current = services.models.get(owner, model_id)
     if current.revision != model.revision:
         raise ModelConflictError(current.revision)
