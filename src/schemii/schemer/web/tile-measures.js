@@ -4,6 +4,7 @@ import { fieldLabel } from '#model/model-columns.js';
 import { modelSelect } from '#model/select.js';
 import { visibleMeasures } from './dashboard-state.js';
 import { modelLink } from './metric-handoff.js';
+import { runningTotalIssue, savedCalendarIssue } from './time-analysis.js';
 
 // The saved definition stays in the author context. The tile owns only the
 // reference, even while the model has moved on and the author is repairing it.
@@ -46,6 +47,9 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
     } else {
       const aggregate = selected.aggregate.replaceAll('_', ' ').toUpperCase();
       note(`${aggregate} · ${fieldLabel(model.definition, catalog, selected.input)}`);
+      if (selected.timeField && tile.kind !== 'kpi' && !savedCalendarIssue(selected, selected.timeField)) {
+        note(`Calendar grouping uses ${fieldLabel(model.definition, catalog, selected.timeField)}.`);
+      }
     }
     const required = model.definition.scopes.filter(scope => selected.requiredScopeIds?.includes(scope.id));
     if (required.length) note(`Required filters · ${required.map(scope => scope.label || scope.id).join(', ')}`);
@@ -58,13 +62,17 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
 
   async function choose(id) {
     if (id) {
+      const next = available.find(item => item.id === id);
+      const removeGrouping = tile.timeAnalysis && savedCalendarIssue(next, tile.timeAnalysis);
+      const removeTotal = tile.timeAnalysis?.runningTotal && runningTotalIssue(next);
       const changes = [];
       if (tile.measures.length) changes.push('inline measures');
-      if (tile.timeAnalysis) changes.push('calendar grouping and comparisons');
+      if (removeGrouping) changes.push('calendar grouping and its calculations');
+      else if (removeTotal) changes.push('running total');
       if (changes.length) {
         const accepted = await confirmAction({
-          title: 'Use this saved measure?', message: `This replaces the tile’s ${changes.join(' and ')}.`,
-          details: 'Dimensions, filters and drill columns stay available for review.',
+          title: 'Use this saved measure?', message: `This removes the tile’s ${changes.join(' and ')}.`,
+          details: removeGrouping || removeTotal || 'Dimensions, filters and drill columns stay available for review.',
           confirmLabel: 'Use measure', busyLabel: 'Selecting…', destructive: false, onConfirm() {},
         });
         if (!section.isConnected) return;
@@ -72,7 +80,8 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
       }
       tile.measure = { id, modelRevision: model.revision };
       tile.measures = [];
-      delete tile.timeAnalysis;
+      if (removeGrouping) delete tile.timeAnalysis;
+      else if (removeTotal) tile.timeAnalysis.runningTotal = false;
     } else {
       // The API distinguishes a deliberate conversion from a client that
       // omitted a binding it did not understand.
