@@ -89,7 +89,9 @@ export class CacheBudget {
 
 // Retained results can be inspected locally only after the refresh settles.
 export function canExpand(cache) {
-  return !!cache && (!cache.refresh || (cache.complete && !cache.hasMore && ['failed', 'canceled'].includes(cache.refresh)));
+  if (!cache?.refresh) return !!cache;
+  const shown = cache.retainedPreview || cache;
+  return shown.complete && !shown.hasMore && ['failed', 'canceled'].includes(cache.refresh);
 }
 
 /** One eager stream; navigation only reads its bounded browser cache. */

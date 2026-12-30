@@ -146,6 +146,15 @@ await offlineReport(handle, async page => {
   await button('Close expanded tile').click();
   assert.deepEqual(reads, beforeExpand);
 
+  // A later context failure still displays that same completed tile.
+  mode = 'unavailable';
+  await refresh.click();
+  await expect(status).toContainText('Refresh failed · stale preview');
+  await expect(regions.locator('.bar-number').first()).toHaveText('45');
+  const afterContext = reads.slice();
+  await checkRetained('failed', 1440);
+  assert.deepEqual(reads, afterContext);
+
   catalog.connectionRevision++;
   mode = 'partial';
   const finishChanged = hold('/executions/stream');
