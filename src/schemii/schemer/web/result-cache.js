@@ -143,6 +143,13 @@ export class ResultCache {
       this.snapshotAt ??= frame.snapshotAt;
       this.limitReached ||= frame.limitReached;
       this.reason ||= frame.reason;
+      // A complete pivot requires every occupied pair. Keep the cached
+      // export, dashboard snapshot and matrix consistent on a short stream.
+      if (this.plan?.pivot && !this.plan.drill && !this.limitReached
+        && (frame.rowCount !== this.rows.length || this.rows[0]?.[16] > this.rows.length)) {
+        this.limitReached = true;
+        this.reason = 'incomplete_pivot';
+      }
       this.hasMore = this.loading = false;
       if (this.plan?.scalar && !this.limitReached && frame.rowCount !== this.rows.length) {
         this.fail(new Error('The KPI did not receive all result rows.'));
@@ -157,7 +164,7 @@ export class ResultCache {
   fail(error) {
     this.failure = error;
     this.loading = this.hasMore = this.complete = false;
-    if (lostAccess(error) || staleReport(error)) this.clearRows();
+    if (lostAccess(error) || staleReport(error) || error.code === 'invalid_pivot_result') this.clearRows();
     else if (error.status >= 400 && error.status < 500) this.dropPreview();
     this.error = error.message + (this.rows.length ? ' Partial result.' : '');
   }

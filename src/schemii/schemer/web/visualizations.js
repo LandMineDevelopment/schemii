@@ -7,6 +7,7 @@ import { timeSeries } from './time-analysis.js';
 import { completeDrillRoles, isKpiMeasure, kpiGuidance, markSelection, resultMeasureCount } from './dashboard-state.js';
 import { repetitionNotice } from '#model/repetition.js';
 import { compareKpi, comparisonSummary, savedKpiValue } from './kpi-comparison.js';
+import { pivotMatrix, renderPivot } from './pivot.js';
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const label = value => value === null ? 'NULL' : String(value);
 const numeric = value => value !== null && value !== '' && Number.isFinite(Number(value));
@@ -94,6 +95,14 @@ export function renderVisualization(host, tile, fullResult, settings = {}) {
   // Viewer projections hide the configured detail fields. The plan supplies
   // eligibility separately from the caller's current permission to drill.
   const plan = fullResult.plan;
+  if (tile.kind === 'pivot' && fullResult.rows.length) {
+    const matrix = pivotMatrix(tile, fullResult);
+    if (!matrix) {
+      host.replaceChildren(element('p', { className: 'empty-state', text: 'The result does not match this pivot. Refresh the dashboard.' }));
+      return;
+    }
+    return renderPivot(host, tile, fullResult, matrix, compact, !compact && plan.drillAvailable === true && settings.onDrill);
+  }
   const count = resultMeasureCount(tile, fullResult);
   const onDrill = count && plan?.drillAvailable === true && (!plan.drillComponents || completeDrillRoles(plan.drillComponents))
     ? settings.onDrill : null;

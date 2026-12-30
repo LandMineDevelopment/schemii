@@ -69,7 +69,7 @@ export function summaryOf({ id, name, tiles }) {
 // Only a confirmed author save may carry an existing result into the revision
 // it just created. A context read (even of the same ID) always starts clean.
 export function sameQuery(previous, next) {
-  const query = ({ title, kind, ...fields }) => [kind === 'detail', kind === 'kpi', fields];
+  const query = ({ title, kind, ...fields }) => [kind === 'detail', kind === 'kpi', kind === 'pivot', fields];
   return JSON.stringify(query(previous)) === JSON.stringify(query(next));
 }
 

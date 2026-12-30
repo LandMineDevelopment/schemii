@@ -3,8 +3,9 @@ import { availableFields } from './report-state.js';
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { aggregateChoices, isNumericColumn, resolveField } from '#model/model-columns.js';
 import { comparisonError } from './kpi-comparison.js';
+import { pivotMatrix, pivotSettings } from './pivot.js';
 
-export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
+export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['pivot', 'Pivot table'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
 export { fieldKey };
 const aggregates = new Set(['count', 'count_distinct', 'sum', 'avg', 'min', 'max']);
 export function visibleMeasures(model) {
@@ -23,6 +24,22 @@ export function savedMeasure(tile, model) {
   if (tile.measure && model && tile.measure.modelRevision === model.revision) {
     return visibleMeasures(model).find(item => item.id === tile.measure.id);
   }
+}
+export function pivotMeasure(measure) {
+  return measure?.additivity === 'additive' && ['sum', 'count'].includes(measure.aggregate)
+    && !measure.operation && !measure.components && new Set(measure.dimensions?.map(fieldKey)).size >= 2;
+}
+function pivotErrors(tile, measure) {
+  const errors = [];
+  if (!pivotMeasure(measure)) errors.push('Choose a saved additive sum or count with at least two compatible dimensions.');
+  if (tile.dimensions.length !== 2 || fieldKey(tile.dimensions[0]) === fieldKey(tile.dimensions[1])) {
+    errors.push('Choose different fields for rows and columns.');
+  }
+  if (tile.timeAnalysis || tile.comparison || tile.measures?.length) {
+    errors.push('Pivot tables use one saved measure without time analysis, comparisons or inline fields.');
+  }
+  if (!pivotSettings(tile.pivot)) errors.push('Review the pivot total options.');
+  return errors;
 }
 export function drillSourceCount(tile, measure) {
   const sources = [...tile.dimensions, ...(tile.measures || []), ...(tile.detailFields || [])];
@@ -72,8 +89,11 @@ export function completeDrillRoles(components) {
 }
 // A shared tile has neither the pin nor the input field. Only the execution's
 // exact projection can establish one measure after the displayed dimensions.
-export function resultMeasureCount(tile, { plan, columns }) {
+export function resultMeasureCount(tile, result) {
+  const { plan, columns } = result;
   if (tile.kind === 'detail' || plan?.drill) return 0;
+  if (tile.kind === 'pivot') return pivotMatrix(tile, result) ? 1 : 0;
+  if (plan?.pivot) return 0;
   if (tile.measures?.length) return tile.measure || plan?.measure || plan?.drillComponents !== undefined ? 0 : tile.measures.length;
   const labels = plan?.outputLabels, index = tile.dimensions.length;
   const kinds = computedKinds(tile.timeAnalysis);
@@ -92,6 +112,7 @@ export function needsTileRepair(tile, model) {
   const measure = savedMeasure(tile, model);
   if (tile.measure && (!measure || incompatibleDimensions(tile, measure) || timeBindingIssue(tile, measure)
     || tile.dimensions.length > dimensionLimit(measure, tile.timeAnalysis))) return true;
+  if (tile.kind === 'pivot') return pivotErrors(tile, measure).length > 0;
   return (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
 }
 export function newTile() {
@@ -103,23 +124,25 @@ export function tileErrors(tile, model, catalog) {
   const measure = savedMeasure(tile, model);
   const chart = ['bar', 'line', 'donut'].includes(tile.kind);
   if (!tile.title.trim()) errors.push('Name this tile.');
+  const pivot = tile.kind === 'pivot';
+  if (pivot) errors.push(...pivotErrors(tile, measure));
   if (tile.measure) {
-    if (!measure) errors.push('Choose a saved measure again or switch to inline fields.');
-    else {
+    if (!measure && !pivot) errors.push('Choose a saved measure again or switch to inline fields.');
+    if (measure) {
       if (incompatibleDimensions(tile, measure)) {
-        errors.push('Remove incompatible dimensions or choose another measure.');
+        errors.push(pivot ? 'Replace incompatible row or column fields.' : 'Remove incompatible dimensions or choose another measure.');
       }
       if (chart && ['min', 'max'].includes(measure.aggregate) && !isNumericColumn(measure.input)) {
         errors.push('Choose a numeric measure for this chart or switch to an aggregation report.');
       }
     }
-    if (tile.kind === 'detail' || tile.measures?.length) {
+    if (!pivot && (tile.kind === 'detail' || tile.measures?.length)) {
       errors.push('Saved measures cannot be combined with detail reports or inline measures.');
     }
   }
   if (tile.kind === 'detail' && !tile.detailFields?.length) errors.push('Choose at least one detail column.');
   if (tile.kind === 'kpi' && !isKpiMeasure(tile)) errors.push(kpiGuidance);
-  if (tile.comparison) {
+  if (tile.comparison && !pivot) {
     const issue = comparisonError(tile.comparison);
     if (issue) errors.push(issue);
     const field = measure || tile.measures?.[0];
@@ -128,7 +151,7 @@ export function tileErrors(tile, model, catalog) {
       errors.push('Choose a numeric measure or turn off the KPI comparison.');
     }
   }
-  if (!['detail', 'kpi'].includes(tile.kind) && !count) errors.push('Choose at least one measure.');
+  if (!['detail', 'kpi', 'pivot'].includes(tile.kind) && !count) errors.push('Choose at least one measure.');
   if (chart && !tile.dimensions.length) errors.push(measure && !measure.dimensions?.length
     ? 'This measure has no compatible dimensions. Choose a KPI or an aggregation report.'
     : 'Choose at least one dimension for this chart.');
@@ -139,7 +162,7 @@ export function tileErrors(tile, model, catalog) {
     ? `Use up to ${limit} dimensions with these date options to stay within 64 output columns.`
     : `This calculation allows up to ${limit} dimensions.`);
   else if (drillSourceCount(tile, measure) > 64) errors.push('Tile and drill columns together can use at most 64 distinct source fields.');
-  if (!tile.measure || measure) errors.push(...timeAnalysisErrors(tile, model, catalog, measure));
+  if (!pivot && (!tile.measure || measure)) errors.push(...timeAnalysisErrors(tile, model, catalog, measure));
   return errors;
 }
 export function dashboardUpdate(dashboard, patch = {}) {
