@@ -4,7 +4,7 @@ import {
   badge, migrationDestination, renderExternalChanges, renderMessages, reviewSection, sentence,
 } from "./migration-status.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { sourceDescriptions } from "./workspace-sources.js";
+import { serverAddress, sourceDescriptions } from "./workspace-sources.js";
 
 const revision = value => Number.isSafeInteger(value) && value >= 0;
 const text = value => typeof value === "string" && Boolean(value.trim());
@@ -270,7 +270,7 @@ export function bindDesignTransfer({
       const options = { signal: request.signal };
       const live = () => current() && request.isCurrent();
       const target = { connectionId: profile.id, database: profile.database, namespace };
-      const authorized = () => state.connections.some(item => item.id === profile.id && item.canInspect
+      const authorized = (profiles = state.connections) => profiles.some(item => item.id === profile.id && item.canInspect
         && item.mode === "server" && item.revision === profile.revision && item.database === profile.database);
       const changed = () => screen("Connection changed", ["Choose the target again to check your access."], button("Change target", choose));
       let id = previous;
@@ -291,10 +291,16 @@ export function bindDesignTransfer({
         const plan = await api.previewDesignTransfer(source.id, body, options);
         if (!live()) return;
         if (!unchanged()) return check();
-        if (!authorized()) return changed();
+        // A first open can bind a new workspace to a profile edited after namespace discovery.
+        // Recheck the selected revision before showing the server-bound review.
+        const { connections } = await api.discoverConnections(options);
+        if (!live()) return;
+        if (!unchanged()) return check();
+        if (!authorized(connections) || !authorized()) return changed();
         validateReview(plan, source, target, body);
-        const { name } = sourceDescriptions(state.connections).get(profile.id);
-        const destination = migrationDestination({ workspace, connections: [{ id: profile.id, name }] });
+        const { name, engine } = sourceDescriptions(connections).get(profile.id);
+        const label = [name, engine, serverAddress(profile)].filter(Boolean).join(" · ");
+        const destination = migrationDestination({ workspace, connections: [{ id: profile.id, name: label }] });
         const change = button("Change target", choose);
         const summary = overview(plan, workspace, destination, created);
         const sections = [summary, ...differences(plan)];

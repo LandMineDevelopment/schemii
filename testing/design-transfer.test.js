@@ -10,7 +10,8 @@ const target = { ...destination, id: "ws_" + "b".repeat(32), name: "Regional ord
 const tableId = "table_" + "1".repeat(32);
 const root = "/api/v1/schemii/workspaces";
 const transfer = `${root}/${source.id}/design-transfer`;
-const change = { objectPath: "orders.status.default", before: null, after: "'pending'" };
+const change = { objectPath: "customers.status.default", before: null, after: "'pending'" };
+const addition = { objectPath: "tables.orders", before: null, after: { name: "orders", columns: ["id", "status"] } };
 const drift = { operation: "added", objectPath: "orders.region", summary: "A region column was added." };
 const profile = { id: "store", revision: 2, database: "sales", backend: "postgresql", host: "db.example", name: "Store" };
 const eligible = { profile, database: "sales", mode: "server", available: true, actions: ["list_namespaces", "inspect_catalog"] };
@@ -24,7 +25,7 @@ after(async () => { await browser?.close(); });
 function design(workspaceId, revision) {
   const columns = [{ id: "column_" + "1".repeat(32), name: "id", dataType: "integer", nullable: false },
     { id: "column_" + "2".repeat(32), name: "status", dataType: "text", nullable: true }];
-  const table = { id: tableId, name: "orders", columns, keys: [], checks: [], indexes: [] };
+  const table = { id: tableId, name: workspaceId === source.id ? "orders" : "customers", columns, keys: [], checks: [], indexes: [] };
   return { workspaceId, revision, fingerprint: String(revision).repeat(64),
     content: { tables: [table], types: [], relationships: [], functions: [], views: [], triggers: [] } };
 }
@@ -43,7 +44,8 @@ async function editor(t) {
     assert.deepEqual(errors, []);
   });
   const server = {
-    profiles: [eligible, { ...eligible, profile: { ...profile, id: "denied", name: "Restricted" }, actions: ["list_namespaces"] }],
+    profiles: [eligible, { ...eligible, profile: { ...profile, id: "other", host: "other.example" } },
+      { ...eligible, profile: { ...profile, id: "denied", name: "Restricted" }, actions: ["list_namespaces"] }],
     connectionRevision: 2, targetDesign: design(target.id, 4), workspace: { ...target },
     plan: {
       ...destination, sourceWorkspaceId: source.id, sourceDesignRevision: 7, targetWorkspaceId: target.id,
@@ -52,9 +54,9 @@ async function editor(t) {
         "PostgreSQL write privileges are unverified. A separate migration review is required to apply SQL.",
       ],
       sourceWarnings: [], existingChanges: [change],
-      copyChanges: [{ ...change, before: change.after, after: "'processing'" }], externalChanges: [],
+      copyChanges: [addition], externalChanges: [],
       driftStatus: "none", conflicts: [], blockingDifferences: [], warnings: [], canConfirm: true,
-      steps: [{ index: 1, operation: "alter_default", objectPath: change.objectPath, requiresLock: true }],
+      steps: [{ index: 1, operation: "create_table", objectPath: addition.objectPath, requiresLock: true }],
       reviewDigest: "digest", expiresAt: new Date(Date.now() + 60_000).toISOString(),
     },
     save(route) {
@@ -133,7 +135,8 @@ test("the local revision stays open through selection, cancellation, and copy un
   await expect(page.locator("#export-design-sql-button")).toBeEnabled();
   await trigger.press("Enter");
   await expect(connection).toBeFocused();
-  await expect(connection.locator("option")).toHaveCount(2);
+  await expect(connection.locator("option")).toHaveCount(3);
+  await expect(connection.locator("option").last()).toContainText("other.example");
   await expect(namespace).toBeDisabled();
   await connection.selectOption("store");
   await expect(namespace).toBeEnabled();
@@ -145,12 +148,14 @@ test("the local revision stays open through selection, cancellation, and copy un
     await capture("selected");
   }
   await button("Review copy").press("Enter");
-  await expect(dialog).toContainText('Store · sales."West Coast"');
+  const reviewed = 'Store · postgresql · db.example · sales."West Coast"';
+  await expect(dialog.locator(".migration-overview h3")).toHaveText(reviewed);
+  await expect(dialog.locator(".migration-confirmation")).toContainText(reviewed);
   await expect(dialog).toContainText("Migration review");
   await expect(dialog).toContainText("write privileges are unverified");
   await expect(dialog).toContainText("None");
-  await expect(dialog).toContainText("Alter default");
-  await expect(dialog.locator(".migration-adoption dd code")).toHaveText([null, change.after, change.after, "'processing'"].map(v => JSON.stringify(v)));
+  await expect(dialog).toContainText("Create table");
+  await expect(dialog.locator(".migration-adoption dd code")).toHaveText([null, change.after, null, addition.after].map(v => JSON.stringify(v, null, 2)));
   await expect(copy).toBeDisabled();
   for (const view of views) {
     await page.setViewportSize(view);
@@ -204,6 +209,22 @@ test("the local revision stays open through selection, cancellation, and copy un
   await expect(page.locator("#toast")).toContainText("current table changes");
   await expect(name).toHaveValue("unsaved");
   await expect(dialog).toHaveCount(0);
+});
+
+test("a server change after namespace selection invalidates even a first-time target", async t => {
+  const { server, trigger, dialog, connection, namespace, button, ack, saves } = await editor(t);
+  server.created = true;
+  await trigger.click();
+  await connection.selectOption("store");
+  await namespace.selectOption(destination.namespace);
+  server.profiles = [{ ...eligible, profile: { ...profile, revision: 3, host: "replacement.example" } }];
+  await button("Review copy").click();
+  await expect(dialog).toContainText("Connection changed");
+  await expect(ack).toHaveCount(0);
+  await expect(button("Copy design")).toHaveCount(0);
+  assert.equal(saves().length, 0);
+  await button("Change target").click();
+  await expect(connection.locator("option").last()).toContainText("replacement.example");
 });
 
 test("a denied, conflicting, mismatched or expired review never grants consent", async t => {
