@@ -20,7 +20,7 @@ const chat = { id: 'chat_one', dashboardId: dashboard.id, dashboardRevision: nul
   providerId: 'opencode', aiModelId: 'example', modes: { execute_tile: 'ask' },
   status: 'idle', messages: [], activity: [], availableActions: ['execute_tile'] };
 const reads = [], sent = [], cancellations = [], unexpected = [];
-let chatReads = 0, created = false, response = 'success', release;
+let chatReads = 0, created = false, response = 'success', release, stopResult;
 async function handle(route, path) {
   const request = route.request();
   const ok = json => route.fulfill({ json });
@@ -54,8 +54,20 @@ async function handle(route, path) {
   }
   if (path === ai + '/chats/chat_one') { chatReads++; return ok(chat); }
   if (path === ai + '/chats/chat_one/cancel') {
-    cancellations.push(request.postDataJSON());
-    return ok(chat);
+    const body = request.postDataJSON();
+    cancellations.push(body);
+    assert.equal(body.expectedRevision, chat.revision);
+    if (stopResult === 'lost') {
+      chat.status = 'working';
+      chat.revision++;
+      return route.abort();
+    }
+    chat.revision += stopResult === 'early' ? 1 : 2;
+    return ok({
+      requestId: stopResult === 'mismatch' ? 'unrelated' : body.requestId,
+      revision: stopResult === 'stale' ? body.expectedRevision : chat.revision,
+      ...(stopResult === 'unconfirmed' && { error: 'Untrusted backend text' }),
+    });
   }
   if (path === ai + '/chats/chat_one/explain') {
     const body = request.postDataJSON();
@@ -70,7 +82,8 @@ async function handle(route, path) {
       return route.fulfill({ status: 409, json: { error: { code: 'revision_conflict' } } });
     }
     if (chat.modes.execute_tile === 'ask' && !body.approval) return ok({ approval: 'opaque' });
-    return ok({ answer: 'Direct leads the sample.', revision: ++chat.revision, requestId: body.requestId });
+    chat.revision += 2;
+    return ok({ answer: 'Direct leads the sample.', revision: chat.revision, requestId: body.requestId });
   }
   unexpected.push(path);
   return route.abort();
@@ -159,29 +172,53 @@ await offlineReport(handle, async page => {
   await expect(button('Done')).toBeVisible();
   assert.equal(chatReads, beforeFailure + 1);
   assert.equal(sent.length, 3);
-  assert.equal(sent[2].expectedRevision, 2);
+  assert.equal(sent[2].expectedRevision, 3);
   assert.equal('acknowledgeProviderDataPolicy' in sent[2], false);
   await button('Done').click();
 
   response = 'hold';
-  await open();
-  await button('Send to provider').click();
-  await expect.poll(() => sent.length).toBe(4);
-  const beforeStop = chatReads;
-  await button('Stop').click();
-  await expect(button('Done')).toBeVisible();
-  assert.deepEqual(cancellations, [{ expectedRevision: 2, requestId: sent[3].requestId }]);
-  assert.equal(chatReads, beforeStop + 1);
-  release();
-  await button('Done').click();
-  await expect(page.locator('body')).not.toContainText('Late answer');
+  for (const [outcome, notice] of [
+    ['unconfirmed', 'Provider shutdown is unconfirmed.'],
+    ['early', 'Stopped. No automatic retry.'],
+    ['confirmed', 'Stopped. No automatic retry.'],
+    ['mismatch', 'Stop could not be confirmed.'],
+    ['stale', 'Stop could not be confirmed.'],
+    ['lost', 'Stop could not be confirmed.'],
+  ]) {
+    stopResult = outcome;
+    const expectedRevision = chat.revision, index = sent.length;
+    await open();
+    await button('Send to provider').click();
+    await expect.poll(() => sent.length).toBe(index + 1);
+    const beforeStop = chatReads;
+    await button('Stop').click();
+    await expect(button('Done')).toBeVisible();
+    assert.deepEqual(cancellations.at(-1), { expectedRevision, requestId: sent[index].requestId });
+    assert.equal(chatReads, beforeStop + 1);
+    release();
+    assert.ok((await dialog.textContent()).includes(notice), notice);
+    await expect(dialog).not.toContainText('Untrusted backend text');
+    if (outcome === 'unconfirmed') await capture('stop', 390);
+    await button('Done').click();
+    await expect(page.locator('body')).not.toContainText('Late answer');
+    if (outcome === 'lost') {
+      await expect(button('Explain displayed result')).toBeDisabled();
+      chat.status = 'idle';
+      chat.revision++;
+      chat.dashboardRevision++;
+      await expect(button('Explain displayed result')).toBeEnabled({ timeout: 3000 });
+      assert.equal(chatReads, beforeStop + 2);
+      assert.equal(sent.length, index + 1);
+    }
+  }
+  assert.equal(cancellations.length, 6);
   assert.deepEqual(reads, original);
 
   // Deliberately replace the cache under an active request. Even an identical
   // dashboard revision, tile ID, timestamp and row set have a new identity.
   await open();
   await button('Send to provider').click();
-  await expect.poll(() => sent.length).toBe(5);
+  await expect.poll(() => sent.length).toBe(10);
   const replacement = page.waitForResponse(response => response.url().endsWith('/executions/stream'));
   await page.locator('#refresh-dashboard').dispatchEvent('click');
   await replacement;
@@ -196,7 +233,7 @@ await offlineReport(handle, async page => {
   await button('Send to provider').click();
   await expect(dialog).toHaveCount(0);
   await expect(page.locator('#tile-grid')).toBeEmpty();
-  assert.equal(sent.length, 6);
+  assert.equal(sent.length, 11);
   assert.deepEqual(reads, [...original, api + '/orders/context', api + '/orders/executions/stream']);
   assert.deepEqual(unexpected, []);
   console.log('Displayed result, two-step consent, provider policy, disabled, automatic, Stop, chat-only recovery and denial passed at 390/1440.');

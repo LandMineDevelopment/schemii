@@ -188,8 +188,11 @@ function openExplanation({ action, api, choices, context, denied, draft, empty, 
     stop.disabled = true;
     status.textContent = 'Stopping…';
     try {
-      await requestJson(path + '/cancel', { method: 'POST', body: { expectedRevision, requestId } });
-      await recover('Stopped. No automatic retry.');
+      const result = await requestJson(path + '/cancel', { method: 'POST', body: { expectedRevision, requestId } });
+      // Early Stop fences one revision. A running turn has also claimed one.
+      if (result?.requestId !== requestId || ![expectedRevision + 1, expectedRevision + 2].includes(result.revision)) throw new Error();
+      await recover(result.error ? 'Response stopped. Provider shutdown is unconfirmed. No automatic retry.'
+        : 'Stopped. No automatic retry.');
     } catch (error) { await recover('Stop could not be confirmed. Check the conversation before trying again.', error); }
   }
   async function send() {
@@ -249,7 +252,7 @@ function openExplanation({ action, api, choices, context, denied, draft, empty, 
         present();
         return;
       }
-      if (response?.requestId !== body.requestId || !Number.isSafeInteger(response.revision) || response.revision < body.expectedRevision
+      if (response?.requestId !== body.requestId || !Number.isSafeInteger(response.revision) || response.revision !== body.expectedRevision + 2
         || typeof response.answer !== 'string' || !response.answer.trim() || encoder.encode(response.answer).length > 64 * 1024) throw new Error();
       chat.revision = response.revision;
       answer.append(textNode('h3', 'Explanation'), textNode('p', response.answer));

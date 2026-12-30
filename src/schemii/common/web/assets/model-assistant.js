@@ -42,7 +42,7 @@ export function createProductAssistant({
   let busy = false, contextId = null, generation = 0, loadFailed = false, draftRevision = 0;
   let pendingWrite = null, draftTarget = null, streamNode = null;
   let elapsedTimer = null, activityCard = null, activityRun = null, activityChatId = null;
-  let modelState = null, operationViews = new Map(), pollRequest = null, providerRequest = 0;
+  let modelState = null, operationViews = new Map(), pollRequest = null, providerRequest = 0, recoveryGeneration;
   let snapshotOrder = 0, appliedOrder = 0;
   const revisions = new Map(), observedMutations = new Map();
   const panel = element("dialog", { className: "model-ai", attrs: { id: "model-ai", "aria-label": title, "aria-hidden": "true", inert: "" } });
@@ -392,7 +392,7 @@ export function createProductAssistant({
       if (!canPoll() || pollRequest) return;
       const previous = appliedOrder;
       const request = pollRequest = new AbortController();
-      try { await refresh({ signal: request.signal }); }
+      try { await refresh({ signal: request.signal, chatOnly: recoveryGeneration === generation }); }
       catch {
         if (pollRequest !== request || chat?.status !== "working") return;
         if (previous === appliedOrder) {
@@ -446,7 +446,8 @@ export function createProductAssistant({
     if (!current()) return;
     if (snapshot.data?.id !== id || (chatOnly && snapshot.data[subjectKey] !== subject())) throw new Error("The conversation changed. Refresh the assistant.");
     await accept(snapshot, { checkingProviders: Boolean(editor) || chatOnly, chatOnly });
-    if (editor && current()) schedule();
+    if (chatOnly && current()) recoveryGeneration = chat.status === "working" ? ticket : undefined;
+    if ((chatOnly || editor) && current()) schedule();
   }
   async function newChat(ticket, id) {
     const choice = selected(); if (!choice || !hasContext()) throw new Error(`Choose a saved ${subjectLabel} and connect an AI provider first.`);
