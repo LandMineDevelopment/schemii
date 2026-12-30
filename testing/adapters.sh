@@ -24,6 +24,7 @@ CREATE SCHEMA ddl_refusal AUTHORIZATION writer;'
     --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
     --metrics:2)
       metric_options=(--env SCHEMER_PREVIEW_ROWS=1
+        --mount "type=bind,src=$ROOT_DIR/testing/metric_pivots.py,dst=/testing/metric_pivots.py,readonly"
         --mount "type=bind,src=$ROOT_DIR/testing/metric_roundtrip.py,dst=/testing/metric_roundtrip.py,readonly")
       seed_options=(--metrics)
       reader_tables+=', conversions'
@@ -52,6 +53,9 @@ RUN --mount=type=bind,source=pyproject.toml,target=/pyproject.toml \
     --mount=type=bind,source=constraints.docker.txt,target=/constraints.docker.txt \
     python -c 'import tomllib; print(*tomllib.load(open("/pyproject.toml","rb"))["project"]["optional-dependencies"]["dev"], sep="\n")' > /tmp/dev.txt \
     && pip install --no-cache-dir -c /constraints.docker.txt -r /tmp/dev.txt && pip check
+# Reuse compiled dependencies across probes and the suite. Neither /src nor
+# /testing exists in the cache, so every mounted source is read from scratch.
+RUN PYTHONPYCACHEPREFIX=/opt/fixture-cache python -m compileall -q -j 3 /opt/venv/lib /usr/local/lib/python3.12
 USER 10001:10001
 BUILD
   exit
@@ -205,7 +209,7 @@ SQL
   writable_check_identity
   suite=$(timeout -k 1 4 docker create "${fixture[@]}" --label "$label=runner" --network "container:$db" \
     --user 10001:10001 --group-add "$SCHEMII_WRITABLE_GID" \
-    --env PYTHONPATH=/src --env PYTHONPYCACHEPREFIX=/tmp --env SQLITE_TMPDIR=/tmp \
+    --env PYTHONPATH=/src --env PYTHONPYCACHEPREFIX=/opt/fixture-cache --env SQLITE_TMPDIR=/tmp \
     --env SCHEMII_SQLITE_SNAPSHOT_ROOT=/run/schemii/snapshots --env SCHEMII_SQLITE_WRITABLE_PIN \
     --env SCHEMII_SQLITE_WRITABLE_ROOT=/run/schemii/writable \
     --mount "type=bind,src=$root/managed,dst=/run/schemii/managed,readonly" \
