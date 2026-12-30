@@ -194,8 +194,11 @@ await offlineReport(handle, async page => {
   await expect(summary).toContainText('Refresh canceled');
   mode = 'busy'; held(); held = null;
   await open(regions);
-  await expect(dialog).toHaveCount(0);
-  check('Stop before query and reject stale expand', 'context');
+  await expect(dialog).toContainText('Refresh canceled · stale preview');
+  await expect(dialog.getByRole('button', { name: 'Refresh dashboard' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: /CSV|Download|SQL|Refresh tile/ })).toHaveCount(0);
+  await close();
+  check('Canceled refresh preserves read-only expansion without a new query', 'context');
   await button('Retry').click();
   await expect(summary).toContainText('Waiting for capacity');
   await expect(button('Retry')).toBeDisabled();

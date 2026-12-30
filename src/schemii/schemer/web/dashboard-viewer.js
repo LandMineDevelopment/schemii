@@ -2,7 +2,7 @@ import { sourceChanged, verifyReportContext, refreshedSelections, staleModelMess
 import { DashboardStreams } from './dashboard-streams.js';
 import { createTileGrid } from './tile-grid.js';
 import { bindReadControls } from './read-status.js';
-import { lostAccess, retryDelay } from './result-cache.js';
+import { canExpand, lostAccess, retryDelay } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { requestJson } from '#common/http.js';
 import { queryJson } from '#common/query-control.js';
@@ -276,13 +276,14 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   }
   function expand(tile) {
     const cache = streams.main.get(tile.id);
-    if (!cache || cache.refresh || !readyToRun()) return;
-    openExpanded({ tile, cache, modelId: permissions.edit ? dashboard.modelId : null, canExport: permissions.export === true,
-      verifyExport: permissions.edit ? verifyExport : null, canDrill: permissions.drill === true, canViewSql: permissions.edit === true,
-      refreshLabel: permissions.edit ? 'Refresh tile' : 'Refresh dashboard', onStop: stopDashboard,
+    if (!canExpand(cache) || !readyToRun()) return;
+    const current = !cache.refresh, editor = current && permissions.edit;
+    openExpanded({ tile, cache, modelId: editor ? dashboard.modelId : null, canExport: current && permissions.export === true,
+      verifyExport: editor ? verifyExport : null, canDrill: current && permissions.drill === true, canViewSql: editor,
+      refreshLabel: editor ? 'Refresh tile' : 'Refresh dashboard', onStop: stopDashboard,
       planDetail: (selection, current) => showTileSql(tile, selection, current),
       createDrillCache: (selection, refresh) => streams.drill(tile, selection, refresh),
-      hideDrill: cache => streams.hideDrill(cache), retryAt: () => retryAt, onRefresh: () => void runTile(tile) });
+      hideDrill: cache => streams.hideDrill(cache), retryAt: () => retryAt, onRefresh: () => editor ? runTile(tile) : refreshDashboard() });
   }
 
   async function showTileSql(tile, selection, current = () => true) {

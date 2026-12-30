@@ -1,3 +1,4 @@
+import { canExpand } from './result-cache.js';
 import { element } from '#common/dom.js';
 import { createIconButton, createIconElement } from '#common/ui.js';
 import { TILE_TYPES } from './dashboard-state.js';
@@ -99,11 +100,10 @@ function renderTile(entry, cache, placeholder) {
   for (const text of [info.stamp, info.comparison]) {
     if (text) status.append(element('span', { text }));
   }
-  // Expanding opens the active request. Drill and download never use a
-  // preview retained from the previous run.
+  // A retained snapshot opens read-only, with its original refresh warning.
   retry.hidden = !cache?.error || !!cache.refresh || !!cache.failure?.busy || cache.failure?.stopState === 'requested';
   if (!retry.hidden) retry.textContent = entry.editable ? 'Retry tile' : 'Retry dashboard';
-  hint.hidden = !cache || !!cache.refresh;
+  hint.hidden = !canExpand(cache);
   card.tabIndex = hint.hidden ? -1 : 0;
   hint.firstChild.textContent = cache?.previous ? 'View run' : 'Expand';
   const action = cache?.previous ? 'View current run' : 'Expand tile';

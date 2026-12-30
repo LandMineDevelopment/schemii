@@ -87,6 +87,11 @@ export class CacheBudget {
   release(bytes, rows) { this.bytes = Math.max(0, this.bytes - bytes); this.rows = Math.max(0, this.rows - rows); }
 }
 
+// Retained results can be inspected locally only after the refresh settles.
+export function canExpand(cache) {
+  return !!cache && (!cache.refresh || (cache.complete && !cache.hasMore && ['failed', 'canceled'].includes(cache.refresh)));
+}
+
 /** One eager stream; navigation only reads its bounded browser cache. */
 export class ResultCache {
   constructor({ start, pageSize = 100, onChange = () => {}, budget = new CacheBudget() }) {
