@@ -42,7 +42,7 @@ def viewer_plan(plan, *, can_drill=False):
     """Return result metadata only. Compiler warnings can quote the author's schema."""
     result = {key: plan[key] for key in (
         "outputLabels", "rowLimit", "grain", "scalar", "drillAvailable", "drill",
-        "timeAnalysis", "timeDimensionIndex", "computedOutputs"
+        "timeAnalysis", "timeDimensionIndex", "computedOutputs", "filterCoverage"
     ) if key in plan}
     if plan.get("measure", {}).get("calculation"):
         if plan["measure"]["outputIndex"]:

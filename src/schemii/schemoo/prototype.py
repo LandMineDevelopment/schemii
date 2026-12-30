@@ -711,11 +711,12 @@ class _PreviewCompiler:
         inner_fields = [{"table": owner, "column": name} for name in definition["groupBy"]]
         inner_fields.extend({"table": output.get("nodeId", owner), "column": output["column"]} for output in outputs)
         inner_request = {**request, "root": owner, "fields": inner_fields, "filters": [], "reportFilters": []}
-        physical = self.validated.prepared.physical
-        inner = physical.compile(
+        inner = self.validated.prepared.physical.compile(
             inner_request, summary={**definition, "outputs": outputs},
             bounded=False, today=self.validated.today, parameters=self.parameters,
         )
+        self.effective_scopes.update(inner.effective_scopes)
+        self.scope_inputs.update(inner.scope_inputs)
         self.aggregate_plans.append(inner.metadata)
         self.aggregate_relations[node] = inner.select
         return inner.select
@@ -947,8 +948,7 @@ class _PreviewCompiler:
             "requiredNodes": list(dict.fromkeys(required_nodes)),
             "activeScopes": list(dict.fromkeys(active_scopes)),
             "parameterValues": parameter_values,
-            "warnings": warnings,
-            "repetitionDiagnostics": output.repetition_diagnostics,
-            "grain": grain,
+            "warnings": warnings, "grain": grain, "repetitionDiagnostics": output.repetition_diagnostics,
         }, scalar=output.aggregated and not output.grouping and len(fields) == 1,
-            named_measure=self.named_measure, scope_inputs=frozenset(self.scope_inputs))
+            named_measure=self.named_measure, effective_scopes=frozenset(self.effective_scopes),
+            scope_inputs=frozenset(self.scope_inputs))

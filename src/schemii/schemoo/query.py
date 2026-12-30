@@ -36,6 +36,8 @@ class GeneratedQuery:
     scalar: bool = False
     named_measure: ResolvedMeasure | None = None
     scope_inputs: frozenset[tuple[str, str]] = frozenset()
+    # Includes literal-only predicates, excludes validation of pruned paths.
+    effective_scopes: frozenset[str] = frozenset()
 
     def render(self) -> QueryPlan:
         try:
