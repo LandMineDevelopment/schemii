@@ -99,7 +99,9 @@ def _tile(analysis, dashboard, tile, prompts, shared):
                     review.scope_change(key, "/selections/" + pointer(key))
             catalog = analysis.planner.catalog
             try:
-                validate_time_analysis(tile, catalog, analysis.definition)
+                validate_time_analysis(
+                    tile, catalog, analysis.definition, original.named_measure
+                )
             except ApiProblem:
                 review.add(
                     "invalid_time_analysis",

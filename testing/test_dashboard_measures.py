@@ -99,7 +99,6 @@ class DashboardMeasuresTest(DashboardFixture):
         for changes in (
             dict(measures=INLINE["measures"]),
             dict(kind="detail", detailFields=[INPUT]),
-            dict(kind="bar", dimensions=[REGION], timeAnalysis=REGION),
             dict(
                 kind="aggregate",
                 dimensions=[fixtures.field("sale", str(i)) for i in range(64)],
@@ -108,6 +107,11 @@ class DashboardMeasuresTest(DashboardFixture):
         ):
             with self.subTest(changes=changes), self.assertRaises(ValidationError):
                 self.dashboard(dict(KPI, **changes))
+        with self.assertRaises(ApiProblem) as non_date:
+            self.dashboard(
+                dict(KPI, kind="bar", dimensions=[REGION], timeAnalysis=REGION)
+            )
+        self.assertEqual(non_date.exception.code, "invalid_time_analysis")
         for ref in (pin(2), dict(pin(), id="calculation")):
             with self.assertRaises(ApiProblem):
                 self.dashboard(dict(KPI, measure=ref))

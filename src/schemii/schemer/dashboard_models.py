@@ -130,7 +130,9 @@ class DashboardTile(InlineDashboardTile):
         if self.measure and self.measures:
             raise ValueError("Choose either a saved measure or inline measures.")
         if self.measure and self.time_analysis:
-            raise ValueError("Time analysis is unavailable for saved measures.")
+            extra = (3 if self.time_analysis.comparison != "none" else 0) + int(self.time_analysis.running_total)
+            if len(self.dimensions) + self.measure_count + extra > 64:
+                raise ValueError("Choose fewer dimensions. Calendar results support at most 64 output fields.")
         return self
 
     @model_serializer(mode="wrap")

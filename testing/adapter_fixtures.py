@@ -49,11 +49,11 @@ SEED = (
 METRIC_SEED = (
     """CREATE TABLE conversions(tenant INTEGER NOT NULL, item INTEGER NOT NULL,
             region TEXT NOT NULL, units INTEGER, visits INTEGER, eligible INTEGER NOT NULL,
-            PRIMARY KEY (tenant, item))""",
+            sold_on DATE NOT NULL, PRIMARY KEY (tenant, item))""",
     """INSERT INTO conversions VALUES
-        (1,1,'East',1,2,1), (1,2,'East',0,NULL,1), (2,1,'East',NULL,0,1),
-        (2,2,'West',4,40,1), (1,3,'West',4,40,1), (2,3,'West',1,10,1),
-        (1,4,'Zero',0,0,1), (2,4,'East',100,1,0), (1,5,'West',200,2,1)""",
+        (1,1,'East',1,2,1,'2024-02-29'), (1,2,'East',0,NULL,1,'2024-02-29'), (2,1,'East',NULL,0,1,'2024-02-29'),
+        (2,2,'West',4,40,1,'2024-03-01'), (1,3,'West',4,40,1,'2024-02-29'), (2,3,'West',1,10,1,'2024-02-29'),
+        (1,4,'Zero',0,0,1,'2024-02-29'), (2,4,'East',100,1,0,'2024-02-29'), (1,5,'West',200,2,1,'2024-03-01')""",
 )
 
 
