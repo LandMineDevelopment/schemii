@@ -14,6 +14,9 @@ function isTimeField(field, model, catalog) {
 export function savedCalendarIssue(measure, field) {
   if (measure.operation) return 'Calculations cannot use calendar grouping. Choose a saved base measure.';
   if (!numericOutput(measure.input, measure.aggregate)) return 'Choose a numeric measure or count for time analysis.';
+  if (measure.timeField && !measure.dimensions?.some(item => sameField(item, measure.timeField))) {
+    return 'For calendar grouping, add the designated date to the measure’s compatible dimensions in Schemoo.';
+  }
   if (!measure.dimensions?.some(item => sameField(item, field))) return 'Choose a date dimension allowed by this measure.';
   if (measure.timeField && !sameField(measure.timeField, field)) return 'Choose the time field specified by this measure.';
   return '';
@@ -117,10 +120,10 @@ export function timeSeries(tile, metric = 'values', count = tile.measure ? 1 : t
 
 // A NULL percentage can mean either a missing comparison or a real zero
 // denominator. Read the prior values, never the derived change columns.
-export function comparisonNote(tile, rows) {
+export function comparisonNote(tile, rows, count) {
   const comparison = tile.timeAnalysis?.comparison;
   if (!comparison || comparison === 'none' || !rows.length) return '';
-  const prior = timeSeries(tile).filter(item => item.drill === null);
+  const prior = timeSeries(tile, 'values', count).filter(item => item.drill === null);
   let missing = 0, zero = 0;
   for (const row of rows) for (const { column } of prior) {
     const value = row[column];

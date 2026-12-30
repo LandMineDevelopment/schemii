@@ -47,8 +47,9 @@ export function measurePicker(tile, model, catalog, selected, render, canOpenMod
     } else {
       const aggregate = selected.aggregate.replaceAll('_', ' ').toUpperCase();
       note(`${aggregate} · ${fieldLabel(model.definition, catalog, selected.input)}`);
-      if (selected.timeField && tile.kind !== 'kpi' && !savedCalendarIssue(selected, selected.timeField)) {
-        note(`Calendar grouping uses ${fieldLabel(model.definition, catalog, selected.timeField)}.`);
+      if (selected.timeField && tile.kind !== 'kpi') {
+        note(savedCalendarIssue(selected, selected.timeField)
+          || `Calendar grouping uses ${fieldLabel(model.definition, catalog, selected.timeField)}.`);
       }
     }
     const required = model.definition.scopes.filter(scope => selected.requiredScopeIds?.includes(scope.id));

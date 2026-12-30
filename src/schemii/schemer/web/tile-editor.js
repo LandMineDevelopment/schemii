@@ -37,13 +37,15 @@ export function openTileEditor({ tile, model, catalog, onSave, onLoadDomain, ste
   async function changeType(value) {
     const removeMeasure = value === 'detail' && current.measure;
     const removeComparison = value !== 'kpi' && current.comparison;
-    if (removeMeasure || removeComparison) {
+    const removeTrend = value === 'kpi' && current.timeAnalysis;
+    if (removeMeasure || removeComparison || removeTrend) {
       // A modal's close event runs after focus returns. Finish restoring the
       // picker before a quick save can lock the previous set of controls.
       save.disabled = true;
       const accepted = await confirmAction({
-        title: removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
-        message: removeMeasure ? 'This removes the saved measure and grouping from this tile.' : 'Only KPIs can show a comparison.',
+        title: removeTrend ? 'Switch to a KPI?' : removeMeasure ? 'Switch to a detail report?' : 'Remove the KPI comparison?',
+        message: removeTrend ? 'This removes the dimensions, calendar grouping and period calculations from this tile.'
+          : removeMeasure ? 'This removes the saved measure and grouping from this tile.' : 'Only KPIs can show a comparison.',
         details: [removeMeasure && 'The saved measure stays in the model. Drill columns become detail columns.',
           removeComparison && 'Switching views removes the ' + current.comparison.kind + ' and its favorable direction.'].filter(Boolean).join(' '),
         confirmLabel: removeMeasure ? 'Switch to detail' : 'Switch view', busyLabel: 'Switching…', destructive: false, onConfirm() {},

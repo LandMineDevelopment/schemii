@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { markSelection, needsTileRepair, resultMeasureCount, tileErrors } from '../src/schemii/schemer/web/dashboard-state.js';
 import { timeSeries } from '../src/schemii/schemer/web/time-analysis.js';
+import { tileSnapshot } from '../src/schemii/schemer/web/snapshot-status.js';
 
 const field = (column, table = 'o') => ({ table, column });
 const date = field('ordered'), other = field('ordered', 'delivery'), region = field('region');
@@ -79,6 +80,11 @@ test('author and shared trends require the exact period, base and computed proje
       measure: current.measure && { ...current.measure, aggregate: 'sum', outputIndex: 2 } };
     const count = changes => resultMeasureCount(current, { columns, plan: { ...plan, ...changes } });
     assert.equal(count({}), 1);
+    const rows = [['East', '2026-03-01', 0, null, null, null, 0], ['East', '2026-03-08', 4, '0E-8', 4, null, 4]];
+    const data = { columns, plan, rows, complete: true };
+    assert.equal(tileSnapshot(current, data, data).comparison,
+      '1 missing previous-period value · 1 zero baseline (% unavailable)');
+    assert.equal(tileSnapshot(current, data, { ...data, plan: { ...plan, computedOutputs: [] } }).comparison, '');
     assert.equal(count({ measure: current.measure ? undefined : { ...tile.measure, outputIndex: 2 } }), 0);
     for (const invalid of [{ timeAnalysis: undefined }, { timeAnalysis: { ...time, timezone: 'UTC' } },
       { timeDimensionIndex: 0 }, { computedOutputs: undefined }, { computedOutputs: computedOutputs.slice(1) },

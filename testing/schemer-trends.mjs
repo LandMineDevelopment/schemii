@@ -18,7 +18,8 @@ const sales = { id: 'sales', label: 'Sales', aggregate: 'sum', visibility: 'visi
 const distinct = { ...sales, id: 'regions', label: 'Distinct regions', aggregate: 'count_distinct',
   additivity: 'non_additive', input: { ...region, family: 'text' } };
 const model = { id: 'm', revision: 4, name: 'Orders', database: 'snapshot', namespace: 'main', connectionId: 'archive',
-  definition: { nodes: [{ id: 'o', label: 'Orders', table: 'orders' }], measures: [sales, distinct], scopes: [] } };
+  definition: { nodes: [{ id: 'o', label: 'Orders', table: 'orders' }], measures: [sales, distinct,
+    { ...sales, id: 'restricted', label: 'Restricted', dimensions: [field('delivered')] }], scopes: [] } };
 const dashboard = { id: 'a', name: 'Weekly report', modelId: 'm', modelRevision: 4, revision: 1, selections: {}, tiles: [] };
 const timeAnalysis = { ...date, granularity: 'week', weekStart: 'sunday', timezone: 'America/Puerto_Rico',
   comparison: 'previous_period', runningTotal: true };
@@ -93,6 +94,8 @@ await offlineReport(response, async page => {
   await button('Add tile').click();
   await page.getByLabel('Tile title').fill('Weekly sales');
   await choose('Analytics view', 'Line chart');
+  await choose('Saved measure', 'Restricted');
+  await expect(editor).toContainText('add the designated date to the measure’s compatible dimensions');
   await choose('Saved measure', 'Sales');
   await choose('Add dimensions', 'ordered_at');
   await choose('Add dimensions', 'delivered');
@@ -129,6 +132,12 @@ await offlineReport(response, async page => {
   await options.click();
   await expect(running).toBeChecked();
   await expect(combo('Week starts on')).toHaveValue('Sunday');
+  await choose('Analytics view', 'KPI');
+  await expect(page.locator('.ui-confirmation')).toContainText('calendar grouping');
+  await page.locator('.ui-confirmation').getByText('Cancel').click();
+  await expect(combo('Analytics view')).toHaveValue('Line chart');
+  await expect(editor.getByLabel('Time zone')).toHaveValue(timeAnalysis.timezone);
+  await expect(running).toBeChecked();
   await choose('Saved measure', 'Distinct regions');
   await expect(page.locator('.ui-confirmation')).toContainText('running total');
   await page.locator('.ui-confirmation').getByText('Cancel').click();
@@ -141,6 +150,9 @@ await offlineReport(response, async page => {
   await expect(running).toBeDisabled();
   await expect(running).not.toBeChecked();
   await expect(combo('Compare with')).toHaveValue('Previous period');
+  await choose('Analytics view', 'KPI');
+  await button('Switch view').click();
+  await expect(options).toHaveCount(0);
   page.once('dialog', dialog => dialog.accept());
   await button('Cancel').press('Enter');
   await expect(editor).toHaveCount(0);
@@ -149,6 +161,7 @@ await offlineReport(response, async page => {
   // Shared previews retain time metadata, but neither the saved pin nor source fields.
   shared = true;
   await page.reload();
+  await expect(page.locator('.tile-status')).toContainText('1 missing previous-period value');
   await page.locator('.tile-header h2').click();
   await expect(viewer.locator('.comparison-points circle')).toHaveCount(2);
   await expect(viewer.locator('circle.drill-mark')).toHaveCount(3);
