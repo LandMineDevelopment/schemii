@@ -21,6 +21,7 @@ from schemii.common.backends.design import (
 from schemii.common.backends.registry import design_dialect
 from schemii.schemii.workspaces.models import PortableWarnings, SchemiiWorkspace, WorkspaceName
 
+from .identity import remap_content
 from .models import DesignRevision, SchemiiDesign
 
 MAX_FILE_BYTES = 4 * 1024 * 1024
@@ -213,22 +214,8 @@ def fresh_content(content: SchemiiDesignContent) -> SchemiiDesignContent:
             mapping[old] = old.split("_", 1)[0] + "_" + secrets.token_hex(16)
         return mapping[old]
 
-    def remap(value: Any) -> None:
-        if isinstance(value, list):
-            for item in value:
-                remap(item)
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                if key == "id" or key.endswith("_id"):
-                    value[key] = fresh(item)
-                elif key.endswith("_ids"):
-                    value[key] = [fresh(identity) for identity in item]
-                else:
-                    remap(item)
-
-    document = authored_content_document(content)
-    remap(document)
+    remapped = remap_content(content, fresh)
     new_ids = set(mapping.values())
     if mapping.keys() & new_ids or len(new_ids) != len(mapping):
         raise ApiProblem(409, "design_id_conflict", "Review the file again to create fresh IDs.")
-    return SchemiiDesignContent.model_validate(document)
+    return remapped

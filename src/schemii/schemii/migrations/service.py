@@ -31,7 +31,7 @@ from schemii.schemii.designs.models import (
     DesignHistoryState,
     DesignHistoryTransitionRequest,
     DesignWorkspaceSnapshot,
-    SchemiiDesignReplace,
+    SchemiiDesign, SchemiiDesignReplace,
 )
 from schemii.schemii.designs.store import (
     DesignConflictError,
@@ -51,7 +51,7 @@ from schemii.schemii.workspaces.store import (
 from schemii.schemii.workspaces.models import SchemiiWorkspace, WorkspaceCreateRecord
 
 from .adoption import adoption_preview, check_grant
-from .errors import MigrationServiceError, migration_storage_error
+from .errors import MigrationServiceError, migration_repository_conflict, migration_storage_error
 from .execution import (
     TARGET_ERRORS,
     MigrationExecutionCoordinator,
@@ -75,8 +75,10 @@ from .models import (
 from .planner import import_warnings, reconcile_designs
 from .reconciliation import reconcile_review
 from .review import review_digest
+from .transfer import transfer_design
+from .transfer_models import TransferInputs, TransferPreview, TransferRequest, TransferResult
 from .repository import (
-    ExecutionRecord,
+    BaselineRecord, ExecutionRecord,
     MigrationConflictError,
     MigrationNotFoundError,
     MigrationRepository,
@@ -389,19 +391,31 @@ class MigrationService:
             raise MigrationServiceError(409, code, str(error), details=error.details) from error
         return self._history_mutation(owner_id, workspace_id)
 
-    def create_plan(
-        self,
-        owner_id: str,
-        workspace_id: str,
-        request: MigrationPlanCreate,
-        *,
-        expected: TargetBinding | None = None,
-        sources: tuple[ApprovedSource, ...] = (),
-        check_turn: WriteCheck | None = None,
-    ) -> MigrationPlan:
-        """An assistant-supplied binding also requires AI read access throughout review."""
+    def transfer_design(
+        self, owner_id: str, source_id: str, request: TransferRequest,
+        *, check_session: WriteCheck | None = None,
+    ) -> TransferPreview | TransferResult:
+        source = self._workspace(owner_id, source_id)
+        if source.connection_id is not None or source_id == request.target_workspace_id:
+            raise MigrationServiceError(409, "detached_design_required", "Choose a detached source design.")
+        original = self._design(owner_id, source_id)
+        if original.revision != request.expected_design_revision:
+            raise MigrationServiceError(409, "design_changed", "Reload the saved source and review again.")
+        target = self._review_target(
+            owner_id, request.target_workspace_id, request.expected_target_workspace_revision,
+            request.expected_target_design_revision,
+        )
+        return transfer_design(
+            TransferInputs(source, original, *target), request, access=self._connections,
+            repository=self._repository, workspaces=self._workspaces, designs=self._designs,
+            clock=self._clock, ttl=self._plan_ttl, check_session=check_session,
+        )
+
+    def _review_target(
+        self, owner_id: str, workspace_id: str, workspace_revision: int, design_revision: int,
+    ) -> tuple[SchemiiWorkspace, SchemiiDesign, BaselineRecord]:
         workspace = self._workspace(owner_id, workspace_id)
-        if workspace.revision != request.expected_workspace_revision:
+        if workspace.revision != workspace_revision:
             raise MigrationServiceError(409, "workspace_changed", "The workspace changed. Refresh the review.")
         if (
             workspace.connection_id is None
@@ -418,7 +432,7 @@ class MigrationService:
                 owner_id, workspace_id
             )
         except MigrationStorageUnavailableError as error:
-            raise self._storage_error(error) from error
+            raise migration_storage_error(error) from error
         if execution_unsettled:
             raise MigrationServiceError(
                 409,
@@ -426,7 +440,7 @@ class MigrationService:
                 "Finish or reconcile the current migration execution before creating another review",
             )
         design = self._design(owner_id, workspace_id)
-        if design.revision != request.expected_design_revision:
+        if design.revision != design_revision:
             raise MigrationServiceError(
                 409,
                 "design_changed",
@@ -437,7 +451,7 @@ class MigrationService:
         try:
             baseline = self._repository.current_baseline(owner_id, workspace_id)
         except MigrationStorageUnavailableError as error:
-            raise self._storage_error(error) from error
+            raise migration_storage_error(error) from error
         if baseline is None:
             raise MigrationServiceError(
                 409,
@@ -445,16 +459,30 @@ class MigrationService:
                 "The database-derived workspace is missing its original PostgreSQL baseline",
                 details={"workspaceId": workspace_id},
             )
-        self._validate_baseline_target(
-            baseline.connection_id,
-            baseline.database,
-            baseline.namespace,
-            workspace.connection_id,
-            workspace.database,
-            workspace.namespace,
-        )
-        if (baseline.connection_owner_id or owner_id) != (workspace.connection_owner_id or owner_id):
+        if (
+            baseline.owner_id != owner_id or baseline.workspace_id != workspace_id
+            or baseline.connection_id != workspace.connection_id
+            or baseline.database != workspace.database or baseline.namespace != workspace.namespace
+            or (baseline.connection_owner_id or owner_id) != (workspace.connection_owner_id or owner_id)
+        ):
             raise MigrationServiceError(409, "workspace_target_changed", "The workspace PostgreSQL identity differs from its baseline")
+        return workspace, design, baseline
+
+    def create_plan(
+        self,
+        owner_id: str,
+        workspace_id: str,
+        request: MigrationPlanCreate,
+        *,
+        expected: TargetBinding | None = None,
+        sources: tuple[ApprovedSource, ...] = (),
+        check_turn: WriteCheck | None = None,
+    ) -> MigrationPlan:
+        """An assistant-supplied binding also requires AI read access throughout review."""
+        workspace, design, baseline = self._review_target(
+            owner_id, workspace_id, request.expected_workspace_revision, request.expected_design_revision,
+        )
+        assert workspace.connection_id and workspace.database and workspace.namespace
 
         # Admission checks run before the target is yielded and again on
         # the resolved binding after a gateway wait.
@@ -634,7 +662,7 @@ class MigrationService:
             created_at=now,
             expires_at=now + self._plan_ttl,
         )
-        plan = MigrationPlan(**fields, review_digest=review_digest(fields, authority, baseline.id))
+        plan = MigrationPlan.model_validate(fields | {"review_digest": review_digest(fields, authority, baseline.id)})
 
         def authorize_review(locked: LockedConnection | None = None) -> None:
             self._connections.check_operation(
@@ -660,16 +688,16 @@ class MigrationService:
         except TARGET_ERRORS as error:
             raise migration_target_error(error) from error
         except MigrationConflictError as error:
-            raise self._repository_conflict(error) from error
+            raise migration_repository_conflict(error) from error
         except MigrationStorageUnavailableError as error:
-            raise self._storage_error(error) from error
+            raise migration_storage_error(error) from error
 
     def analyze_column_type(self, owner_id: str, workspace_id: str, request: ColumnTypeAnalysisRequest) -> ColumnTypeAnalysis:
         workspace = self._workspace(owner_id, workspace_id)
         try:
             baseline = self._repository.current_baseline(owner_id, workspace_id) if workspace.connection_id else None
         except MigrationStorageUnavailableError as error:
-            raise self._storage_error(error) from error
+            raise migration_storage_error(error) from error
         source = next((column for table in baseline.content.tables for column in table.columns if column.id == request.column_id), None) if baseline else None
         if baseline is None or source is None:
             return ColumnTypeAnalysis(requires_conversion=False, source_type=None, target_type=request.target_type, reason="This column has no live baseline to convert.")
@@ -822,7 +850,7 @@ class MigrationService:
         try:
             target = self._repository.current_baseline(owner_id, workspace_id)
         except MigrationStorageUnavailableError as error:
-            raise self._storage_error(error) from error
+            raise migration_storage_error(error) from error
         if target is not None:
             return (
                 DesignHistoryBaseline(
@@ -886,31 +914,3 @@ class MigrationService:
             return self._repository.get_plan(owner_id, plan_id)
         except MigrationNotFoundError as error:
             raise MigrationServiceError(404, "migration_plan_not_found", str(error)) from error
-
-    @staticmethod
-    def _validate_baseline_target(
-        baseline_connection: str,
-        baseline_database: str,
-        baseline_namespace: str,
-        connection: str,
-        database: str,
-        namespace: str,
-    ) -> None:
-        if (baseline_connection, baseline_database, baseline_namespace) != (
-            connection,
-            database,
-            namespace,
-        ):
-            raise MigrationServiceError(
-                409,
-                "workspace_target_changed",
-                "The workspace target differs from its synchronization baseline",
-            )
-
-    @staticmethod
-    def _repository_conflict(error: MigrationConflictError) -> MigrationServiceError:
-        return MigrationServiceError(409, error.code, str(error), details=error.details)
-
-    @staticmethod
-    def _storage_error(error: MigrationStorageUnavailableError) -> MigrationServiceError:
-        return migration_storage_error(error)

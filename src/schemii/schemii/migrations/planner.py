@@ -13,6 +13,7 @@ from schemii.common.backends import BackendUnavailableError, registry
 from schemii.common.backends.ddl import DDLDialect, DDLPlanningError, MigrationWarning
 from schemii.common.backends.design import DesignValidationError, SchemiiDesignContent
 from schemii.common.backends.schema import SchemaModel
+from schemii.schemii.designs.identity import aligned_content
 from schemii.schemii.designs.importer import ImportedDesign, import_catalog
 
 from .models import MigrationConflict, MigrationExternalChange
@@ -239,7 +240,7 @@ class _Merger:
             desired_items = _item_map(desired)
             live_items = _item_map(live)
             order = dict.fromkeys((*desired_items, *baseline_items, *live_items))
-            result = []
+            items = []
             for identifier in order:
                 merged = self.merge(
                     baseline_items.get(identifier, _MISSING),
@@ -248,8 +249,8 @@ class _Merger:
                     f"{path}[{identifier}]",
                 )
                 if merged is not _MISSING:
-                    result.append(merged)
-            return result
+                    items.append(merged)
+            return items
 
         if _equivalent_value(path, desired, baseline, self.dialect, self.check_column_types):
             if not _equivalent_value(path, live, baseline, self.dialect, self.check_column_types):
@@ -312,117 +313,12 @@ class _Merger:
         return _copy(desired)
 
 
-def _identity_maps(content: dict[str, Any]) -> dict[str, dict[Any, str]]:
-    maps: dict[str, dict[Any, str]] = {
-        "types": {},
-        "tables": {},
-        "functions": {},
-        "views": {},
-        "triggers": {},
-        "relationships": {},
-    }
-    table_names: dict[str, str] = {}
-    for item in content.get("types", []):
-        maps["types"][(item.get("kind"), item.get("name"))] = item["id"]
-    for table in content.get("tables", []):
-        maps["tables"][table.get("name")] = table["id"]
-        table_names[table["id"]] = table.get("name")
-        for category in ("columns", "keys", "checks", "indexes"):
-            maps.setdefault(category, {})[(table.get("name"),)] = {
-                child.get("name"): child["id"] for child in table.get(category, [])
-            }
-    for item in content.get("functions", []):
-        maps["functions"][(
-            item.get("kind"), item.get("name"), item.get("identity_arguments")
-        )] = item["id"]
-    for item in content.get("views", []):
-        maps["views"][(item.get("kind"), item.get("name"))] = item["id"]
-    for item in content.get("triggers", []):
-        maps["triggers"][(item.get("relation_name"), item.get("name"))] = item["id"]
-    for item in content.get("relationships", []):
-        source_name = table_names.get(item.get("source_table_id"))
-        maps["relationships"][(source_name, item.get("name"))] = item["id"]
-    return maps
-
-
-def _aligned_content(
-    source: SchemiiDesignContent,
-    *references: SchemiiDesignContent,
-) -> SchemiiDesignContent:
-    """Align live imported IDs to baseline/desired identities by source names."""
-
-    document = source.model_dump(mode="json")
-    reference_maps = [
-        _identity_maps(reference.model_dump(mode="json")) for reference in references
-    ]
-    replacements: dict[str, str] = {}
-
-    def candidate(category: str, key: Any) -> str | None:
-        for mapping in reference_maps:
-            found = mapping.get(category, {}).get(key)
-            if isinstance(found, str):
-                return found
-        return None
-
-    live_table_names = {table["id"]: table.get("name") for table in document["tables"]}
-    for item in document["types"]:
-        replacement = candidate("types", (item.get("kind"), item.get("name")))
-        if replacement:
-            replacements[item["id"]] = replacement
-    for table in document["tables"]:
-        table_name = table.get("name")
-        replacement = candidate("tables", table_name)
-        if replacement:
-            replacements[table["id"]] = replacement
-        for category in ("columns", "keys", "checks", "indexes"):
-            for child in table.get(category, []):
-                matched = None
-                for mapping in reference_maps:
-                    names = mapping.get(category, {}).get((table_name,), {})
-                    if isinstance(names, dict) and isinstance(names.get(child.get("name")), str):
-                        matched = names[child.get("name")]
-                        break
-                if matched:
-                    replacements[child["id"]] = matched
-    for item in document["functions"]:
-        replacement = candidate(
-            "functions",
-            (item.get("kind"), item.get("name"), item.get("identity_arguments")),
-        )
-        if replacement:
-            replacements[item["id"]] = replacement
-    for item in document["views"]:
-        replacement = candidate("views", (item.get("kind"), item.get("name")))
-        if replacement:
-            replacements[item["id"]] = replacement
-    for item in document["triggers"]:
-        replacement = candidate("triggers", (item.get("relation_name"), item.get("name")))
-        if replacement:
-            replacements[item["id"]] = replacement
-    for item in document["relationships"]:
-        source_name = live_table_names.get(item.get("source_table_id"))
-        replacement = candidate("relationships", (source_name, item.get("name")))
-        if replacement:
-            replacements[item["id"]] = replacement
-
-    def replace(value: Any) -> Any:
-        if isinstance(value, str):
-            return replacements.get(value, value)
-        if isinstance(value, list):
-            return [replace(item) for item in value]
-        if isinstance(value, dict):
-            return {key: replace(item) for key, item in value.items()}
-        return value
-
-    return SchemiiDesignContent.model_validate(replace(document))
-
-
 def catalog_design(
     catalog: SchemaModel,
     *references: SchemiiDesignContent,
 ) -> tuple[SchemiiDesignContent, list[MigrationWarning], bool]:
     imported = import_catalog(catalog)
-    content = _aligned_content(imported.content, *references)
+    content = aligned_content(imported.content, *references)
     return content, import_warnings(imported), imported.summary.complete
 
 

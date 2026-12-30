@@ -1,11 +1,13 @@
 """Server-authoritative migration planning and execution routes."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 
 from schemii.common.api.errors import ApiProblem
+from schemii.common.auth.service import COOKIE
+from schemii.common.auth.sessions import SessionEndedError, WriteSession
 from schemii.common.metadata.models import Principal, get_current_principal
 
 from .models import (
@@ -20,6 +22,7 @@ from .models import (
     MigrationReconciliationRequest,
 )
 from .service import MigrationService, MigrationServiceError
+from .transfer_models import TransferConfirm, TransferPreview, TransferRequest, TransferResult
 from .working_routes import router as working_router
 
 
@@ -193,3 +196,46 @@ def list_workspace_migration_executions(
         )
     except MigrationServiceError as error:
         raise _problem(error) from error
+
+
+def _transfer(
+    workspace_id: str, body: TransferRequest, request: Request, actor: str,
+) -> TransferPreview | TransferResult:
+    auth = getattr(request.app.state, "auth", None)
+    token = request.cookies.get(COOKIE)
+
+    def check_session(cursor: Any | None) -> None:
+        if auth is None or not auth.enabled:
+            return
+        try:
+            if cursor is None:
+                user = auth.resolve(token)
+                if not user or user["id"] != actor:
+                    raise SessionEndedError()
+            else:
+                WriteSession(auth, token).require_on_cursor(cursor, actor, pin=True)
+        except SessionEndedError:
+            raise MigrationServiceError(401, "session_ended", "Sign in and review the copy again.") from None
+
+    try:
+        return _service(request).transfer_design(actor, workspace_id, body, check_session=check_session)
+    except MigrationServiceError as error:
+        raise _problem(error) from error
+
+
+@router.post("/workspaces/{workspace_id}/design-transfer/preview", response_model=TransferPreview)
+def preview_design_transfer(
+    workspace_id: str, body: TransferRequest, request: Request,
+    principal: Principal = Depends(get_current_principal),
+) -> TransferPreview | TransferResult:
+    """Review a saved detached design against an existing destination and its live catalog."""
+    return _transfer(workspace_id, body, request, principal.user_id)
+
+
+@router.post("/workspaces/{workspace_id}/design-transfer/confirm", response_model=TransferResult)
+def confirm_design_transfer(
+    workspace_id: str, body: TransferConfirm, request: Request,
+    principal: Principal = Depends(get_current_principal),
+) -> TransferPreview | TransferResult:
+    """Save only the reviewed destination edit. Applying SQL requires a separate migration review."""
+    return _transfer(workspace_id, body, request, principal.user_id)

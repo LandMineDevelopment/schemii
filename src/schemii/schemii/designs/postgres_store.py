@@ -138,82 +138,81 @@ class PostgresDesignRepository:
     ) -> SchemiiDesign:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                self._ensure_rows(cursor, owner_id, workspace_id)
-                current_row = self._locked_design_row(cursor, owner_id, workspace_id)
-                current_revision = int(current_row["revision"])
-                if current_revision != request.expected_design_revision:
-                    raise DesignConflictError(current_revision)
-                self._guard_mutation(cursor, owner_id, workspace_id, operation_kind)
-                current_content = SchemiiDesignContent.model_validate(
-                    self._json(current_row["content"])
+                return self.replace_on_cursor(
+                    cursor, owner_id, workspace_id, request,
+                    operation_kind=operation_kind, expected_baseline_id=expected_baseline_id,
                 )
-                updated = DesignService.authored(current_content).edit(request.content)
-                fingerprint = design_fingerprint(updated)
-                serialized = canonical_content(updated)
-                if (
-                    operation_kind == "edit"
-                    and design_fingerprint(current_content) == fingerprint
-                ):
-                    return SchemiiDesign(
-                        workspace_id=workspace_id,
-                        revision=current_revision,
-                        content=current_content,
-                        fingerprint=fingerprint,
-                    )
-                if expected_baseline_id is not None:
-                    self._check_baseline(cursor, owner_id, workspace_id, expected_baseline_id)
-                self._ensure_history(cursor, owner_id, workspace_id, current_row)
-                next_revision = current_revision + 1
-                cursor.execute(
-                    """
-                    UPDATE schemii.workspace_designs
-                    SET revision = %s, content = %s::jsonb, fingerprint = %s,
-                        updated_at = clock_timestamp()
-                    WHERE owner_id = %s AND workspace_id = %s
-                    """,
-                    (next_revision, serialized, fingerprint, owner_id, workspace_id),
-                )
-                cursor.execute(
-                    """
-                    SELECT cursor_id FROM schemii.workspace_design_history_state
-                    WHERE owner_id = %s AND workspace_id = %s FOR UPDATE
-                    """,
-                    (owner_id, workspace_id),
-                )
-                parent_id = int(cursor.fetchone()["cursor_id"])
-                cursor.execute(
-                    """
-                    INSERT INTO schemii.workspace_design_history_entries (
-                        workspace_id, owner_id, parent_id, source_design_revision,
-                        operation_kind, operation_group_id, content, fingerprint
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
-                    RETURNING id
-                    """,
-                    (
-                        workspace_id, owner_id, parent_id, next_revision,
-                        operation_kind, request.history_group_id, serialized, fingerprint,
-                    ),
-                )
-                entry_id = int(cursor.fetchone()["id"])
-                cursor.execute(
-                    """
-                    UPDATE schemii.workspace_design_history_state
-                    SET cursor_id = %s, active_tip_id = %s, updated_at = clock_timestamp()
-                    WHERE owner_id = %s AND workspace_id = %s
-                    """,
-                    (entry_id, entry_id, owner_id, workspace_id),
-                )
-                prune_postgres_history(
-                    cursor, owner_id, workspace_id, self._history_action_limit
-                )
-                design = SchemiiDesign(
-                    workspace_id=workspace_id,
-                    revision=next_revision,
-                    content=updated.model_copy(deep=True),
-                    fingerprint=fingerprint,
-                )
-                self._advance_layout(cursor, owner_id, workspace_id, design)
-                return design
+
+    def replace_on_cursor(
+        self, cursor: Any, owner_id: str, workspace_id: str, request: SchemiiDesignReplace,
+        *, operation_kind: str = "edit", expected_baseline_id: str | None = None,
+    ) -> SchemiiDesign:
+        self._ensure_rows(cursor, owner_id, workspace_id)
+        current_row = self._locked_design_row(cursor, owner_id, workspace_id)
+        current_revision = int(current_row["revision"])
+        if current_revision != request.expected_design_revision:
+            raise DesignConflictError(current_revision)
+        self._guard_mutation(cursor, owner_id, workspace_id, operation_kind)
+        current = self._design(workspace_id, current_row)
+        updated = DesignService.authored(current.content).edit(request.content)
+        fingerprint = design_fingerprint(updated)
+        serialized = canonical_content(updated)
+        if operation_kind == "edit" and current.fingerprint == fingerprint:
+            return current
+        if expected_baseline_id is not None:
+            self._check_baseline(cursor, owner_id, workspace_id, expected_baseline_id)
+        self._ensure_history(cursor, owner_id, workspace_id, current_row)
+        next_revision = current_revision + 1
+        cursor.execute(
+            """
+            UPDATE schemii.workspace_designs
+            SET revision = %s, content = %s::jsonb, fingerprint = %s,
+                updated_at = clock_timestamp()
+            WHERE owner_id = %s AND workspace_id = %s
+            """,
+            (next_revision, serialized, fingerprint, owner_id, workspace_id),
+        )
+        cursor.execute(
+            """
+            SELECT cursor_id FROM schemii.workspace_design_history_state
+            WHERE owner_id = %s AND workspace_id = %s FOR UPDATE
+            """,
+            (owner_id, workspace_id),
+        )
+        parent_id = int(cursor.fetchone()["cursor_id"])
+        cursor.execute(
+            """
+            INSERT INTO schemii.workspace_design_history_entries (
+                workspace_id, owner_id, parent_id, source_design_revision,
+                operation_kind, operation_group_id, content, fingerprint
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+            RETURNING id
+            """,
+            (
+                workspace_id, owner_id, parent_id, next_revision,
+                operation_kind, request.history_group_id, serialized, fingerprint,
+            ),
+        )
+        entry_id = int(cursor.fetchone()["id"])
+        cursor.execute(
+            """
+            UPDATE schemii.workspace_design_history_state
+            SET cursor_id = %s, active_tip_id = %s, updated_at = clock_timestamp()
+            WHERE owner_id = %s AND workspace_id = %s
+            """,
+            (entry_id, entry_id, owner_id, workspace_id),
+        )
+        prune_postgres_history(
+            cursor, owner_id, workspace_id, self._history_action_limit
+        )
+        design = SchemiiDesign(
+            workspace_id=workspace_id,
+            revision=next_revision,
+            content=updated.model_copy(deep=True),
+            fingerprint=fingerprint,
+        )
+        self._advance_layout(cursor, owner_id, workspace_id, design)
+        return design
 
     def history_state(
         self,

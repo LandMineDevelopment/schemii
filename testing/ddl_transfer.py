@@ -72,3 +72,52 @@ def reopen(request, source, revision, *, check_deletion=False):
         request("GET", path, status=404)
         return None
     return path
+
+
+def transfer(db, request, open_workspace, plan, execute):
+    """An offline design can cross an export boundary but cannot apply itself."""
+    local = request("POST", WORKSPACES, {"name": "Offline inventory"}, 201)
+    path = WORKSPACES + "/" + local["id"]
+    design = request("GET", path + "/design")
+    column = dict(id="column_" + "1" * 32, name="sku", dataType="integer", nullable=False)
+    table = dict(id="table_" + "2" * 32, name="inventory", columns=[column])
+    body = dict(expectedDesignRevision=design["revision"], content=dict(tables=[table]))
+    revision = request("PUT", path + "/design", body)["revision"]
+    source = reopen(request, path, revision)
+    original = request("GET", source + "/design")
+    namespace = "Transfer.New"
+    target, initial = open_workspace(namespace)
+    workspace = request("GET", target)
+    payload = dict(
+        expectedDesignRevision=original["revision"],
+        targetWorkspaceId=workspace["id"],
+        expectedTargetWorkspaceRevision=workspace["revision"],
+        expectedTargetDesignRevision=initial["revision"],
+    )
+    api = source + "/design-transfer"
+    preview = request("POST", api + "/preview", payload)
+    assert preview["canConfirm"] and preview["namespace"] == namespace
+    assert preview["copyChanges"] and preview["steps"] and not preview["existingChanges"]
+    confirmation = dict(**payload, reviewDigest=preview["reviewDigest"], expiresAt=preview["expiresAt"])
+    request("POST", api + "/confirm", dict(**confirmation, confirmCopy=False), 409)
+    assert request("GET", target + "/design") == initial
+    committed = request("POST", api + "/confirm", dict(**confirmation, confirmCopy=True))
+    assert committed["designRevision"] == initial["revision"] + 1
+    assert request("GET", source + "/design") == original
+    assert db.execute("""SELECT to_regclass('"Transfer.New".inventory')""").fetchone() == (None,)
+    saved = request("GET", target + "/design")
+    assert saved["fingerprint"] == committed["designFingerprint"]
+    assert saved["content"]["tables"][0]["id"] != original["content"]["tables"][0]["id"]
+    fresh = plan(target)
+    assert fresh["reviewDigest"] != preview["reviewDigest"]
+    receipt = execute(request, fresh)
+    assert receipt["status"] == receipt["syncStatus"] == "succeeded"
+    assert receipt["commitOutcome"] == "committed"
+    columns = db.execute("""
+        SELECT column_name, data_type, is_nullable FROM information_schema.columns
+        WHERE table_schema = 'Transfer.New' AND table_name = 'inventory'
+    """).fetchall()
+    assert columns == [("sku", "integer", "NO")]
+    again = plan(target)
+    assert again["complete"] and not again["steps"] and not again["blockingDifferences"]
+    assert again["driftStatus"] == "none"
