@@ -114,6 +114,8 @@ const designEditors = createDesignEditorControllers({
 });
 
 const assistant = mountAssistant({
+  initialWorkspace: state.activeWorkspace?.id ?? null,
+  openWorkspaces: () => picker.openWorkspaces(),
   onDesignSaved: id => state.activeWorkspace?.id === id ? loadActiveDesign() : undefined,
 });
 const changeCues = createTransientCueManager({ root: document });

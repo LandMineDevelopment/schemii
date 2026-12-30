@@ -183,7 +183,7 @@ export async function openModelLibrary(onOpen, options = {}) {
     const form = element("form", { className: "model-create-form" });
     const name = element("input", { attrs: { "aria-label": "Model name", maxlength: "128", required: "", placeholder: "Organization model" } });
     name.oninput = () => name.setCustomValidity("");
-    let source, namespace = "", namespaceRequest;
+    let source, namespace = "", namespaceRequest, lastSelection;
     const namespaceHost = element("div");
     const create = element("button", { type: "submit", className: "ui-button primary", text: "Choose tables and fields" });
     const refreshCreate = () => { create.disabled = !namespace || !canWrite(); };
@@ -238,15 +238,22 @@ export async function openModelLibrary(onOpen, options = {}) {
         if (!catalog.tables.some(table => table.columns.length))
           throw new Error("No readable tables or views in this schema. Choose another source or ask for access.");
         status.textContent = "";
+        // Keep choices across Back, never the old catalog. Creation uses this fresh inspection.
+        const key = JSON.stringify([connectionId, catalog.connectionRevision, catalog.database, namespace,
+          catalog.sourceToken, catalog.fingerprint]);
+        const changed = lastSelection && lastSelection.key !== key;
         const picker = sourceSelection({
           catalog, name: name.value.trim(), source: sourceLabel(source, catalog), onBack, onCreate,
+          initialSelection: changed ? new Map() : lastSelection?.fields,
         });
+        if (changed) alert.textContent = "The source or schema changed. Your previous selection was cleared.";
         saved.hidden = form.hidden = true;
         status.before(picker);
         dialog.scrollTop = 0;
         picker.querySelector("input").focus({ preventScroll: true });
 
-        function onBack() {
+        function onBack(fields) {
+          lastSelection = fields && { key, fields };
           picker.remove();
           saved.hidden = form.hidden = false;
           status.textContent = alert.textContent = "";
@@ -279,7 +286,7 @@ export async function openModelLibrary(onOpen, options = {}) {
               alert.textContent = `${error.message} Refresh models to check whether the model was saved before trying again.`;
               refresh.focus();
             } else {
-              if (error.status === 403 || error.code === "model_source_changed") onBack();
+              if (error.status === 403 || error.code === "model_source_changed") onBack(fields);
               alert.textContent = error.message;
             }
             dialog.scrollTop = 0;
