@@ -1,9 +1,10 @@
 // Offline, mounted Schemoo → Schemer flow. Run with node testing/schemer-handoff.mjs.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { modelFromCatalog } from '#model/model-draft.js';
 import { desktop, editor, expect, phone, table } from './model-editor-fixture.js';
-import { savedModelImpact } from './schemer-fixture.mjs';
+import { offlineReport, savedModelImpact } from './schemer-fixture.mjs';
 
 const apiPath = '/api/v1/schemer/dashboards';
 const id = 'model_' + 'a'.repeat(32), modelPath = '/api/v1/schemoo/models/' + id;
@@ -298,4 +299,108 @@ for (const viewport of [desktop, phone]) test(`Explore starts an unsaved pinned 
     assert.deepEqual(writes, []);
   }
   assert.deepEqual(errors, []);
+});
+
+test('Dashboard configuration uses a fresh owner context and never runs or saves', async () => {
+  const source = { connectionId: 'source', database: 'private-db', namespace: 'main' };
+  const dashboard = { id: 'owned', name: 'Regional sales', revision: 8, modelId: id, modelRevision: 3,
+    ownerId: 'tester', selections: {}, tiles: [{ id: 'regional', title: 'Units by region', kind: 'bar',
+      dimensions: [region], measures: [{ ...units.input, aggregate: 'sum' }], detailFields: [], limit: 100,
+      reportFilters: [{ mode: 'rows', conditions: [{ ...region, operator: 'ne', value: 'private-value' }] }] }] };
+  const saved = { dashboard, permissions: { edit: true, export: false, drill: false },
+    model: { ...source, id, ownerId: 'tester', name: 'Orders', revision: 3, definition: { scopes: [] } },
+    catalog: { ...source, connectionRevision: 2, fingerprint: 'private-fingerprint', tables: [], relationships: [] } };
+  const frames = [{ type: 'start', tiles: [{ tileId: 'regional', plan: { sql: 'private-sql' } }] },
+    { type: 'rows', tileId: 'regional', columns: [{ name: 'Region' }, { name: 'Units' }],
+      rows: [['North', 542], ['East', 430], ['West', 315], ['South', 264]] },
+    { type: 'complete', tileId: 'regional', rowCount: 4 }, { type: 'end' }];
+  let context = saved, pause, failure, author = true;
+  await offlineReport(async (route, path) => {
+    const ok = json => route.fulfill({ json });
+    if (path.endsWith('/auth/me')) return ok({ user: { id: 'tester', username: 'tester' },
+      capabilities: author ? ['schemer:access', 'schemer:author'] : ['schemer:access'] });
+    if (path === apiPath) return ok({ dashboards: [{ id: dashboard.id, name: dashboard.name, tileCount: 1 }] });
+    if (path === apiPath + '/owned/context') {
+      if (pause) await pause;
+      if (failure) return route.fulfill({ status: failure, json: { error: { message: 'private-error' } } });
+      return ok(context);
+    }
+    if (path.endsWith('/executions/stream')) return route.fulfill({ body: frames.map(row => JSON.stringify(row)).join('\n') });
+    if (path.endsWith('/ai/status')) return ok({ providers: [] });
+    return route.abort();
+  }, async page => {
+    const action = button(page, 'Download dashboard configuration');
+    const dialog = page.getByRole('dialog', { name: 'Dashboard handoff' });
+    const confirm = button(page, 'Download JSON');
+    const downloads = [], requests = [];
+    await expect(page.locator('.tile-status')).toContainText(/\bcomplete\b/i);
+    page.on('download', file => downloads.push(file));
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (url.pathname.startsWith('/api/')) requests.push([request.method(), url.pathname + url.search]);
+    });
+    for (const viewport of [desktop, phone]) {
+      await page.setViewportSize(viewport);
+      await capture(page, page.locator('.dashboard-tools'), 'handoff-tools');
+      await action.press('Enter');
+      await expect(dialog).toContainText('Saved revision 8');
+      await expect(dialog).toContainText('reauthorize');
+      await expect(confirm).toBeInViewport({ ratio: 1 });
+      await capture(page, dialog, 'handoff-dialog');
+      await page.keyboard.press('Escape');
+      await expect(action).toBeFocused();
+    }
+    assert.deepEqual(requests, []);
+    await action.click();
+    let resume;
+    pause = new Promise(resolve => { resume = resolve; });
+    await Promise.all([page.waitForRequest('**/owned/context?*'), confirm.press('Enter')]);
+    await expect(confirm).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await expect(action).toBeFocused();
+    resume(); pause = null;
+    await action.press('Enter');
+    failure = 503;
+    await confirm.press('Enter');
+    await expect(dialog.getByRole('status')).toContainText('Try again');
+    await expect(confirm).toBeFocused();
+    failure = null;
+    const [download] = await Promise.all([page.waitForEvent('download'), confirm.press('Enter')]);
+    assert.equal(download.suggestedFilename(), 'dashboard-configuration.json');
+    const data = await readFile(await download.path(), 'utf8');
+    assert.doesNotMatch(data, /private-|owned|tester|Regional sales|orders|North|542/);
+    assert.equal(JSON.parse(data).tiles[0].kind, 'bar');
+    await expect(action).toBeFocused();
+    assert.deepEqual(requests, Array(3).fill(['GET', apiPath + '/owned/context?includeDashboard=true']));
+
+    for (const change of [
+      c => { c.dashboard.revision++; }, c => { c.model.revision++; }, c => { c.dashboard.ownerId = 'another'; },
+      c => { c.catalog.tables.push({ name: 'different' }); }, c => { c.model.definition.scopes.push({}); },
+      c => { c.permissions.edit = false; },
+      () => { failure = 403; },
+    ]) {
+      await action.press('Enter');
+      context = structuredClone(saved);
+      change(context);
+      await confirm.press('Enter');
+      await expect(dialog).toHaveCount(0);
+      await expect(action).toBeHidden();
+      context = saved; failure = null;
+      await page.reload();
+      await expect(action).toBeVisible();
+    }
+    await action.press('Enter');
+    pause = new Promise(resolve => { resume = resolve; });
+    await Promise.all([page.waitForRequest('**/owned/context?*'), confirm.press('Enter')]);
+    await page.evaluate(() => window.dispatchEvent(new Event('schemii:sessionchange')));
+    await expect(dialog).toHaveCount(0);
+    await expect(action).toBeHidden();
+    resume(); pause = null;
+    author = false;
+    context = { ...saved, permissions: { edit: false, export: true, drill: true } };
+    await page.reload();
+    await expect(page.locator('#dashboard-status')).toContainText('View only');
+    await expect(action).toBeHidden();
+    assert.equal(downloads.length, 1);
+  });
 });

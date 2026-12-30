@@ -84,7 +84,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
     const remaining = retryAt - Date.now();
     for (const button of document.querySelectorAll('.dashboard-link, .report-retry')) button.disabled = remaining > 0;
     filters.setBlocked(saving || remaining > 0);
-    for (const id of ['refresh-dashboard', 'update-dashboard-model']) $(id).disabled = saving || remaining > 0;
+    for (const id of ['refresh-dashboard', 'update-dashboard-model', 'handoff-dashboard']) $(id).disabled = saving || remaining > 0;
     clearTimeout(retryTimer);
     if (remaining > 0) retryTimer = setTimeout(syncCapacity, Math.min(remaining, 2147483647));
     else retryAt = 0;
@@ -134,7 +134,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
   function setSaving(value) {
     saving = value;
     filters.setBlocked(value);
-    for (const id of ['create-dashboard', 'welcome-create', 'rename-dashboard', 'duplicate-dashboard', 'delete-dashboard', 'manage-dashboard-filters', 'add-tile', 'refresh-dashboard', 'update-dashboard-model']) $(id).disabled = value;
+    for (const id of ['create-dashboard', 'welcome-create', 'rename-dashboard', 'duplicate-dashboard', 'handoff-dashboard', 'delete-dashboard', 'manage-dashboard-filters', 'add-tile', 'refresh-dashboard', 'update-dashboard-model']) $(id).disabled = value;
     if (retryAt) syncCapacity();
   }
 
@@ -192,6 +192,7 @@ export function createDashboardViewer({ API, signal, message, revoke, renderAcce
 
   function renderHeading() {
     renderAccess(); renderModelUpdate();
+    $('handoff-dashboard').hidden = permissions.edit !== true;
     $('dashboard-name').textContent = dashboard.name;
     $('dashboard-source').textContent = model ? `${model.name} · ${model.connectionName || model.database}.${model.namespace}` : 'Model unavailable';
     $('dashboard-source').title = model?.connectionName ? `${model.database}.${model.namespace}` : '';
