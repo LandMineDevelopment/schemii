@@ -16,8 +16,8 @@ const created = {
   ...modelFromCatalog("Notes", "a", "main", inspected),
   id: "current", revision: 3, layoutRevision: 5, exploreRevision: 7, database: "archive",
 };
-async function editor(current = created) {
-  const session = createModelSession();
+async function editor(current = created, options) {
+  const session = createModelSession(options);
   await session.open(current.id, { created: current, inspected, description });
   session.captureLayout();
   session.track();
@@ -89,6 +89,74 @@ test("a layout save keeps the live editor, a later Explore conflict keeps the ac
   assert.equal(session.conflicted, true);
   assert.equal(session.dirty("Public notes"), true);
   assert.equal(session.draft.limit, 5);
+});
+
+test("review gates the whole definition save, leaving independent layout and Explore writes alone", async t => {
+  let saved = created;
+  const reviewDefinition = t.mock.fn(() => false);
+  const session = await editor(saved, { reviewDefinition });
+  const writes = [];
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    const { expectedRevision, ...body } = JSON.parse(options.body);
+    const key = body.layout ? "layoutRevision" : "exploreRevision";
+    writes.push(key);
+    saved = { ...saved, ...body, [key]: expectedRevision + 1 };
+    return Promise.resolve(Response.json(saved));
+  });
+  Object.assign(session.draft.nodes[0], { x: 1, y: 2 });
+  session.track({ layoutOnly: true });
+  await session.save(saved.name);
+  session.draft.limit = 20;
+  session.track({ exploreOnly: true });
+  await session.save(saved.name);
+  assert.equal(reviewDefinition.mock.callCount(), 0);
+  const draft = session.draft;
+  draft.nodes[0].x++;
+  draft.limit = 30;
+  draft.exposedFields.pop();
+  session.track();
+  assert.equal(await session.save(saved.name), null);
+  assert.equal(reviewDefinition.mock.callCount(), 1);
+  assert.deepEqual(writes, ["layoutRevision", "exploreRevision"]);
+  assert.equal(session.draft, draft);
+  assert.equal(session.pendingExplore() && session.pendingLayout() && session.definitionDirty(saved.name), true);
+});
+
+test("declining a legacy catalog refresh prevents layout and Explore writes", async t => {
+  const current = { ...created, catalogFingerprint: "old" };
+  const reviewDefinition = t.mock.fn(() => false);
+  const transport = t.mock.method(globalThis, "fetch", async path => {
+    assert.match(path, /\/catalog\?/);
+    return Response.json(inspected);
+  });
+  const session = await editor(current, { reviewDefinition });
+  Object.assign(session.draft.nodes[0], { x: 123, y: 45 });
+  session.draft.limit = 20;
+  session.track();
+  assert.equal(session.definitionDirty(current.name), false);
+  assert.equal(await session.save(current.name), null);
+  assert.equal(reviewDefinition.mock.callCount(), 1);
+  assert.equal(transport.mock.callCount(), 1); // Only the fresh catalog read.
+  assert.equal(session.pendingExplore() && session.pendingLayout(), true);
+});
+
+test("a superseded review cannot write into another source even if it later approves", async t => {
+  const pending = Promise.withResolvers();
+  let reviewing;
+  const session = await editor(created, { reviewDefinition(model, definition, signal) {
+    reviewing = signal;
+    return pending.promise;
+  } });
+  const transport = t.mock.method(globalThis, "fetch", assert.fail);
+  const saving = session.save("Renamed");
+  const other = { ...created, id: "another" };
+  await session.open(other.id, { created: other, inspected, description });
+  assert.equal(reviewing.aborted, true);
+  pending.resolve(true);
+  assert.equal(await saving, null);
+  assert.equal(transport.mock.callCount(), 0);
+  assert.equal(session.model.id, other.id);
+  assert.equal(session.dirty(other.name), false);
 });
 
 test("clearing outputs supersedes a delayed plan even when the transport ignores cancellation", async t => {

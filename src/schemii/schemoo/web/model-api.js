@@ -4,7 +4,7 @@ import { MAX_PLAN_NODES } from "#common/query-plan.js";
 import { queryJson } from "#common/query-control.js";
 import { readExecution } from "#common/query-execution.js";
 import { previewOutputs } from "./preview-state.js";
-import { changedParts, draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
+import { draftDefinition, draftLayout, draftExplore, sameDocument } from "./model-state.js";
 
 const API = "/api/v1/schemoo";
 const TIMEOUT = 900_000;
@@ -13,6 +13,12 @@ const consoleId = newConsoleId();
 const modelPath = id => `${API}/models/${encodeURIComponent(id)}`;
 
 export const getSavedModel = (id, signal) => requestJson(modelPath(id), { signal });
+
+export function modelImpact({ id, revision }, definition, signal) {
+  return requestJson(`/api/v1/schemer/dashboards/models/${encodeURIComponent(id)}/impact`, {
+    method: "POST", signal, body: { expectedRevision: revision, definition },
+  });
+}
 
 function fetchCatalog({ connectionId, namespace }, signal) {
   const search = new URLSearchParams({ connection_id: connectionId, namespace });
@@ -65,10 +71,8 @@ export function validateModel(model, draft, signal) {
 
 // Capture all three revisions before the first write. A definition response
 // must never authorize overwriting another tab's layout or preview.
-export async function persistModel({ model, draft, catalog, name, initialLayout, onSaved }) {
-  const changes = changedParts(model, draft, name, initialLayout);
-  const legacyRefresh = model.definition.sourceContract?.scope !== "model" && model.catalogFingerprint !== catalog.fingerprint;
-  const definition = changes.definition || legacyRefresh ? draftDefinition(draft) : null;
+export async function persistModel({ model, draft, catalog, name, changes, onSaved }) {
+  const definition = changes.definition ? draftDefinition(draft) : null;
   const layout = changes.layout && draftLayout(draft);
   const explore = changes.explore && draftExplore(draft, model.explore);
   const expected = { revision: model.revision, layoutRevision: model.layoutRevision, exploreRevision: model.exploreRevision };
