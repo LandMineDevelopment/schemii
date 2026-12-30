@@ -6,28 +6,11 @@ export { confirmModelDeletion } from "./model-deletion.js";
 import { namedAction } from "#common/named-action.js";
 import { modelSelect, disposeSelects } from "./select.js";
 import { offerAssistant } from "#common/model-creation.js";
-import { matchesCatalog, sourceLabel } from "./model-source.js";
+import { matchesCatalog, modelSource, sourceChoices, sourceLabel } from "#common/model-source.js";
 import { modelFromCatalog } from "./model-draft.js";
 import { sourceSelection } from "./source-selection.js";
 
 const API = "/api/v1/schemoo";
-
-function modelSource({ profile, database, available, actions, namespace }) {
-  return available === true && database && (!profile.database || database === profile.database) && actions.includes("model_read")
-    && actions.includes(profile.ownership === "schemii" ? "inspect_readable" : "inspect_catalog")
-    && (namespace || actions.includes("list_namespaces"));
-}
-
-function sourceChoices(connections) {
-  const counts = new Map();
-  const choices = connections.map(connection => {
-    const { profile } = connection;
-    const label = sourceLabel(connection, connection);
-    counts.set(label, (counts.get(label) || 0) + 1);
-    return [profile.id, label];
-  });
-  return choices.map(([id, label]) => [id, counts.get(label) > 1 ? `${label} · ${id}` : label]);
-}
 
 let libraryRequest;
 const refreshActions = new Set();

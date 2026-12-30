@@ -1,5 +1,5 @@
 import { requestJson } from "#common/http.js";
-import { matchesCatalog, sourceLabel } from "./model-source.js";
+import { matchesCatalog, sourceLabel } from "#common/model-source.js";
 import { MAX_PLAN_NODES } from "#common/query-plan.js";
 import { queryJson } from "#common/query-control.js";
 import { readExecution } from "#common/query-execution.js";

@@ -68,9 +68,12 @@ async function mount(t, viewport = desktop) {
         mode: "server", backend: "postgresql", canInspect: true, available: true, revision: 1 }],
     };
     window.opened = [];
+    const { bindWorkingData } = await import("/assets/working-data.js");
+    const openDialog = createDialogFocusController().open;
+    const working = window.working = bindWorkingData({ openDialog });
     const picker = window.picker = createWorkspacePicker({
-      api, state, signal: new AbortController().signal, openDialog: createDialogFocusController().open,
-      openConnections() {}, loadConnections() {}, snapshots: { refresh() {} }, working: { actions() {} },
+      api, state, signal: new AbortController().signal, openDialog,
+      openConnections() {}, loadConnections() {}, snapshots: { refresh() {} }, working,
       navigationIssue: () => window.block,
       flushLayoutBeforeTransition: async () => {
         if (window.duringFlush) window.block = "Table draft pending";
@@ -440,4 +443,48 @@ test("replacing or closing during review and retiring a pending write ignore sta
   await pending.fulfill({ status: 201, json: saved });
   await expect(trigger).toBeVisible();
   assert.deepEqual(await page.evaluate(() => [window.opened, state.workspaces.map(w => w.id)]), [[], ["original", "other"]]);
+});
+
+test("Connections and New workspace offer the same labeled repositories and row actions", async t => {
+  const { page } = await mount(t);
+  await page.evaluate(async () => {
+    const { createConnectionManager } = await import("/assets/workspace-connections.js");
+    const { workspaceElements } = await import("/assets/workspace-elements.js");
+    const { stateCard } = await import("/assets/workspace-display.js");
+    const { createDialogFocusController } = await import("/assets/common/ui.js");
+    const { state, picker, working } = window;
+    const login = { ...state.connections[0], ownership: "user", canTest: true, sslMode: "verify-full", credentialStored: true };
+    const file = { name: login.name, revision: 1, canInspect: true, available: true, namespace: "main", actorId: "user" };
+    state.connections = [login,
+      { ...file, id: "snapshot", database: "file1", mode: "read_only", backend: "duckdb", generation: "2" },
+      { ...file, id: "copy", database: "file2", mode: "read_write", backend: "sqlite", canBrowse: true },
+    ];
+    picker.renderWorkspaceConnectionOptions({});
+    const elements = workspaceElements();
+    createConnectionManager({
+      state, elements, working, stateCard, openDialog: createDialogFocusController().open,
+      renderWorkspaceConnectionOptions: picker.renderWorkspaceConnectionOptions, openWorkspaces: picker.openWorkspaces,
+      api: { discoverConnections: async () => ({ connections: state.connections }) },
+      renderSqlTarget() {}, connectionById: id => state.connections.find(item => item.id === id),
+    }).loadConnections();
+  });
+  for (const manager of [false, true]) {
+    if (manager) {
+      await page.keyboard.press("Escape");
+      await page.locator("#connections-button").press("Enter");
+    }
+    const list = page.locator(manager ? "#connections-list" : "#workspace-sources");
+    await expect(list.locator(".workspace-engine")).toHaveText(["postgresql", "duckdb", "sqlite"]);
+    await expect(list.getByRole("button", { name: /^Browse rows in Warehouse, sqlite/ })).toHaveCount(1);
+    await expect(list.getByRole("button", { name: /^Test / })).toHaveCount(manager ? 1 : 0);
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 844 });
+      await list.locator(".workspace-source").nth(1).press("Tab");
+      await expect(list.locator(".workspace-source").nth(2)).toBeFocused();
+      assert(await list.evaluate(node => node.scrollWidth <= node.clientWidth));
+      if (process.env.SCHEMII_SCREENSHOTS) await page.screenshot({
+        path: `${process.env.SCHEMII_SCREENSHOTS}/${manager ? "manager" : "workspaces"}-${width}.png`,
+      });
+    }
+  }
 });

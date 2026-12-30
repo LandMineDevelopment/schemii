@@ -45,3 +45,28 @@ test("one model source picker identifies engines, filters unsupported sources an
   await expect($(".model-create-form")).toContainText("Schema · warehouse");
   await expect(page.getByRole("combobox", { name: "Source schema" })).toHaveCount(0);
 });
+
+test("assisted creation uses the same labeled choices within its own grants", async t => {
+  const { page, api, $ } = await editor(t);
+  const base = api.connection;
+  const actions = [...base.actions, "ai_read"];
+  const allowed = id => ({ ...base, actions, profile: { ...base.profile, id, backend: "sample_engine" } });
+  const connections = [base, allowed("east"), allowed("west"), { ...allowed("offline"), available: false }];
+  await page.route("**/connections/discovery?product=schemoo", route => route.fulfill({ json: { connections } }));
+  api.providers = [{ id: "p", name: "Provider", available: true, models: [{ id: "a", name: "Local", status: "active" }] }];
+  await page.goto("https://model.invalid/schemoo");
+  await page.getByRole("button", { name: "Create with model assistant" }).click();
+  const source = page.getByLabel("Source connection for the first model");
+  await expect(source.locator("option")).toHaveText([
+    "Choose connection", "Archive · sample_engine · Snapshot · main · east",
+    "Archive · sample_engine · Snapshot · main · west",
+  ]);
+  await source.selectOption("west");
+  await expect(source).toHaveValue("west");
+  await page.getByRole("button", { name: "Close assistant" }).click();
+  await $("#open-models").click();
+  connections.splice(1);
+  await page.getByRole("button", { name: "Create with model assistant" }).click();
+  await expect(source.locator("option")).toHaveText(["No connections with model and AI access"]);
+  await expect(source).toHaveValue("");
+});

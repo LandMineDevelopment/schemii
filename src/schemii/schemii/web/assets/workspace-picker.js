@@ -249,7 +249,9 @@ export function createWorkspacePicker({
     api, state, signal, dialog, openDialog, navigationIssue, flushLayoutBeforeTransition, remember, openWorkspace, loadWorkspaces,
   });
   function openWorkspaces({ create = false, connection, discovery } = {}) {
-    if (!dialog.open) {
+    // A fresh open retires any in-flight import. Only a manager selection
+    // can return to an already-open picker with the same discovery.
+    if (!connection || !dialog.open) {
       closeImport();
       generation++;
       closeDetailsMenus();

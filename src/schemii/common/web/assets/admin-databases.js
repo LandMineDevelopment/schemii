@@ -12,7 +12,8 @@ const API = '/api/v1/admin';
 
 // Only the managed login contract supports password edits and deletion here.
 export const loginProfile = ({ profile, mode, database }) => mode === 'server' &&
-  /^pg_[0-9a-f]{32}$/.test(profile.id) && typeof profile.credentialStored === 'boolean' &&
+  typeof profile.host === 'string' && Number.isInteger(profile.port) &&
+  typeof profile.username === 'string' && typeof profile.credentialStored === 'boolean' &&
   profile.database === database && Number.isSafeInteger(profile.revision) && profile.revision > 0;
 
 export function databaseWorkspace(context) {
@@ -52,7 +53,7 @@ export function databaseWorkspace(context) {
       return;
     }
     body.append(section('Installation-owned credential',
-      `Credential ${connection.credentialStored ? 'stored' : 'missing'}. PostgreSQL permissions and row policies apply to every user of this identity.`,
+      `Credential ${connection.credentialStored ? 'stored' : 'missing'}. Database permissions and row policies apply to every user of this identity.`,
       [test, testStatus]));
     const userNames = new Map(users.map(user => [user.id, user.display_name || user.username]));
     const memberships = rolesByUser(roles);

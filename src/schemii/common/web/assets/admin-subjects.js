@@ -48,10 +48,7 @@ export function editSubject(
   const accessTab = isRole ? 'permissions' : 'access';
   const directory = isRole ? 'roles' : 'users';
   const reviewingFile = ['read_only', 'read_write'].includes(selectedConnection?.mode);
-  // A failed lookup still identifies a saved SQLite grant by its profile ID.
-  const profileId = selectedConnection?.profile.id;
-  const fileKind = profileId?.startsWith('work_') ? 'working-copies' : profileId?.startsWith('sqlite_') ? 'snapshots' : null;
-  const returnTo = reviewingFile ? databaseRoute(selectedConnection) : fileKind ? `databases/${fileKind}/${profileId}` : directory;
+  const returnTo = reviewingFile ? databaseRoute(selectedConnection) : directory;
   let savedId = subject?.id;
   const name = field(isRole ? 'Role name' : 'Display name', {
     value: isRole ? subject?.name : subject?.display_name,

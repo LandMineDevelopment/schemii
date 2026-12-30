@@ -1,3 +1,4 @@
+import { modelSource, sourceChoices } from "./model-source.js";
 import { requestJson } from "./http.js";
 import { element } from "./dom.js";
 import { aiStatusPath, availableModels, modelIssue } from "./ai-presentation.js";
@@ -9,15 +10,15 @@ export const creationPrompts = {
 };
 
 export async function loadModelSources(select, current, hasDraft) {
-  const { connections } = await requestJson("/api/v1/connections?product=schemoo");
+  const { connections } = await requestJson("/api/v1/connections/discovery?product=schemoo");
   if (!current()) return;
   const previous = select.value;
-  select.replaceChildren(element("option", { text: "Choose connection", attrs: { value: "" } }),
-    ...connections.map(item => element("option", {
-      text: [item.name, item.database].filter(Boolean).join(" · "), attrs: { value: item.id },
-    })));
-  select.value = connections.some(item => item.id === previous) ? previous
-    : !hasDraft() && connections.length === 1 ? connections[0].id : "";
+  const choices = sourceChoices(connections.filter(item => modelSource(item) && item.actions.includes("ai_read")));
+  const prompt = choices.length ? "Choose connection" : "No connections with model and AI access";
+  select.replaceChildren(element("option", { text: prompt, attrs: { value: "" } }),
+    ...choices.map(([value, text]) => element("option", { text, attrs: { value } })));
+  select.value = previous ? (choices.some(([id]) => id === previous) ? previous : "")
+    : !hasDraft() && choices.length === 1 ? choices[0][0] : "";
 }
 
 export async function offerAssistant(host, onAssistant, signal) {
