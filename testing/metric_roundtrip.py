@@ -18,6 +18,7 @@ from working_reviews import stage
 MODELS = "/schemoo/models"
 DASHBOARDS = "/schemer/dashboards"
 REGION = dict(table="fact", column="region")
+DAY = dict(table="fact", column="sold_on")
 DETAIL = [
     REGION,
     dict(table="fact", column="units"),
@@ -53,7 +54,7 @@ def model_request(catalog):
             additivity="additive",
             input=dict(table="fact", column=key, family="integer"),
             factKey=["tenant", "item"],
-            dimensions=[REGION],
+            dimensions=[REGION, DAY],
             requiredScopeIds=["eligible"],
         )
         for key in ("units", "visits")
@@ -123,18 +124,26 @@ def save(api, author, fixture, reader):
         measure=relative,
         detailFields=DETAIL,
     )
+    units = dict(id="units", modelRevision=revision)
+    trend = dict(
+        grouped, id="trend", title="Units by month", kind="line", measure=units,
+        dimensions=[DAY], detailFields=DETAIL, timeAnalysis=dict(
+            DAY, granularity="month", timezone="America/New_York",
+            comparison="previous_period", runningTotal=True,
+        ),
+    )
     request = dict(
         name="Rates",
         modelId=model["id"],
         modelRevision=revision,
-        tiles=[kpi, grouped, comparison],
+        tiles=[kpi, grouped, trend, comparison],
     )
     saved = api(author, "POST", DASHBOARDS, request, 201)
     dashboard = api(author, "GET", DASHBOARDS + "/" + saved["id"])
     assert (
         dashboard["modelId"] == model["id"] and dashboard["modelRevision"] == revision
     )
-    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, relative]
+    assert [t["measure"] for t in dashboard["tiles"]] == [rate, rate, units, relative]
     return model, dashboard
 
 
@@ -214,8 +223,8 @@ def preview(viewer, path, body):
         and execution["executionId"]
         and end == {"type": "end"}
     )
-    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "relative"]
-    assert len(events) == 6
+    assert [t["tileId"] for t in start["tiles"]] == ["kpi", "grouped", "trend", "relative"]
+    assert len(events) == 8
     for index, tile in enumerate(start["tiles"]):
         page, done = events[2 * index : 2 * index + 2]
         assert (
@@ -239,6 +248,10 @@ def preview(viewer, path, body):
                 "units": "units per visit", "displayFormat": "percent"
             }
             ratio(row[0], WEIGHTED)
+        elif tile["tileId"] == "trend":
+            assert plan["timeDimensionIndex"] == 0 and plan["drillAvailable"]
+            assert row[0] == "2024-02-01" and float(row[1]) == float(row[-1]) == 1
+            assert row[2:5] == [None, None, None]
         else:
             assert "kpiPresentation" not in plan
             assert plan["rowLimit"] == 1 and row[:-1] == ["East"]
@@ -256,6 +269,21 @@ def download(viewer, path, body, labels):
     header, *rows = csv.reader(response.iter_lines(), strict=True)
     assert header == labels
     return rows
+
+
+def march_contributors(viewer, path, body):
+    # The one-row preview ends on leap day. March still compares against
+    # February, accumulates both months and drills into its own facts only.
+    labels = ["Fact.sold_on", "Units", "Units · Previous period", "Units · Change",
+              "Units · Change (%)", "Units · Running total"]
+    feb, mar = download(viewer, path, body, labels)
+    assert feb[0] == "2024-02-01" and mar[0] == "2024-03-01"
+    assert list(map(float, mar[1:])) == [9, 1, 8, 800, 10]
+    point = dict(dimensions=[dict(DAY, value=mar[0])], measureIndex=0)
+    drill = dict(body, selection=point)
+    rows = download(viewer, path, drill, ["Fact.region", "Fact.units", "Fact.visits"])
+    assert sorted(rows) == [["West", "1", "10"], ["West", "4", "40"], ["West", "4", "40"]]
+    return drill
 
 
 def contributors(viewer, path, body, components, csv_null):
@@ -341,11 +369,14 @@ def exercise(api, admin, author, viewer, fixture, reader, timings):
             empty=fixture.report_csv_null,
         )
     with stage(timings, "contributors"):
+        trend = path + "/tiles/trend"
+        march = march_contributors(viewer, trend, body)
         drill = contributors(
             viewer, relative, body, components, fixture.report_csv_null
         )
     with stage(timings, "refusals"):
         api(admin, "PATCH", "/admin/accounts/" + account["id"], access(can_drill=False))
+        api(viewer, "POST", trend + "/export", march, 403)
         denied = api(viewer, "POST", relative + "/export", drill, 403)
         assert denied["error"]["code"] == "report_action_forbidden"
         update = dict(
