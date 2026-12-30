@@ -3,7 +3,7 @@ import { availableFields } from './report-state.js';
 import { bindMeasure, fieldKey, measureIndex } from '#model/measure-choices.js';
 import { aggregateChoices, isNumericColumn, resolveField } from '#model/model-columns.js';
 import { comparisonError } from './kpi-comparison.js';
-import { pivotAdditivity, pivotMatrix, pivotSettings } from './pivot.js';
+import { pivotAdditivity, pivotMatrix, pivotSettings, validPivotFields } from './pivot-matrix.js';
 
 export const TILE_TYPES = [['detail', 'Detail report'], ['aggregate', 'Aggregation report'], ['pivot', 'Pivot table'], ['bar', 'Bar chart'], ['line', 'Line chart'], ['donut', 'Donut chart'], ['kpi', 'KPI']];
 export { fieldKey };
@@ -31,14 +31,13 @@ export function pivotMeasure(measure) {
 }
 function pivotErrors(tile, measure) {
   const errors = [];
-  if (!pivotMeasure(measure)) errors.push('Choose a saved sum, count, average or distinct count with two compatible dimensions.');
-  if (tile.dimensions.length !== 2 || fieldKey(tile.dimensions[0]) === fieldKey(tile.dimensions[1])) {
-    errors.push('Choose different fields for rows and columns.');
-  }
+  if (!pivotMeasure(measure)) errors.push('Choose a saved sum, count, average or distinct count with at least two compatible dimensions.');
+  const settings = pivotSettings(tile.pivot);
+  if (!settings) errors.push('Review the pivot levels and totals.');
+  else if (!validPivotFields(tile.dimensions, settings)) errors.push('Choose a different field for each row and column level.');
   if (tile.timeAnalysis || tile.comparison || tile.measures?.length) {
     errors.push('Pivot tables use one saved measure without time analysis, comparisons or inline fields.');
   }
-  if (!pivotSettings(tile.pivot)) errors.push('Review the pivot total options.');
   return errors;
 }
 export function drillSourceCount(tile, measure) {
@@ -112,7 +111,7 @@ export function needsTileRepair(tile, model) {
   const measure = savedMeasure(tile, model);
   if (tile.measure && (!measure || incompatibleDimensions(tile, measure) || timeBindingIssue(tile, measure)
     || tile.dimensions.length > dimensionLimit(measure, tile.timeAnalysis))) return true;
-  if (tile.kind === 'pivot') return pivotErrors(tile, measure).length > 0;
+  if (tile.kind === 'pivot' && pivotErrors(tile, measure).length) return true;
   return (tile.kind === 'kpi' && !isKpiMeasure(tile)) || drillSourceCount(tile, measure) > 64;
 }
 export function newTile() {

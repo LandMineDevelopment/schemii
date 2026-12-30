@@ -1,104 +1,47 @@
 import { element } from '#common/dom.js';
 
-const options = ['rowTotals', 'columnTotals', 'grandTotal'];
-// Keep the schema check beside the ordered unpacking. These are wire
-// names, never display labels or source column identifiers.
-const outputs = ['row', 'column', 'value', 'rowTotal', 'columnTotal', 'grandTotal', 'rowCount', 'columnCount',
-  'cellPresent', 'rowIsNull', 'columnIsNull', 'valueIsNull', 'rowTotalIsNull', 'columnTotalIsNull',
-  'grandTotalIsNull', 'oversized', 'occupiedCount'];
+export { pivotMatrix, pivotSettings } from './pivot-matrix.js';
 
 export const pivotTotalsHint = 'Each total is recalculated from all filtered records in its group';
 export const distinctDrillHint = 'Drill-through may repeat values counted once by COUNT DISTINCT';
 
-export function pivotAdditivity(aggregate) {
-  if (aggregate === 'sum' || aggregate === 'count') return 'additive';
-  if (aggregate === 'avg' || aggregate === 'count_distinct') return 'non_additive';
-}
+const scopeLabels = {
+  cell: 'Cell', row: 'Row total', column: 'Column total', grand: 'Grand total',
+  rowSubtotal: 'Row subtotal', columnSubtotal: 'Column subtotal', groupSubtotal: 'Group subtotal',
+  rowSubtotalTotal: 'Row group total', columnSubtotalTotal: 'Column group total',
+};
 
-export function pivotSettings(value = {}) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const settings = { rowTotals: true, columnTotals: true, grandTotal: true, ...value };
-  return Object.keys(settings).length === 3 && options.every(key => typeof settings[key] === 'boolean') ? settings : null;
-}
-
-function validProjection(tile, { plan, columns }) {
-  const pivot = plan?.pivot;
-  if (!pivot || plan.drill || plan.drillComponents || plan.timeAnalysis || tile.timeAnalysis || tile.comparison
-    || tile.measures?.length || tile.dimensions.length !== 2 || columns.length !== outputs.length
-    || plan.outputLabels?.length !== outputs.length || !outputs.every((name, i) => plan.outputLabels[i] === name)) return false;
-  const [row, column] = tile.dimensions;
-  if (!row.table || !row.column || !column.table || !column.column
-    || row.table === column.table && row.column === column.column) return false;
-  // A shared report has no measure pin. Use only the authorized display
-  // labels and ordered output, never the author's private definition.
-  const measure = plan.measure;
-  if (measure) {
-    const additivity = pivotAdditivity(measure.aggregate);
-    if (!tile.measure || measure.id !== tile.measure.id || measure.modelRevision !== tile.measure.modelRevision
-      || measure.outputIndex !== 2 || measure.calculation || !additivity
-      || (measure.additivity !== undefined && measure.additivity !== additivity)) return false;
+// A scope includes either all levels, just the parent or none of each axis.
+// Use the same ordered subset for the request and its human-readable chips.
+function scoped(scope, rows, columns) {
+  switch (scope) {
+    case 'cell': return [...rows, ...columns];
+    case 'row': return rows;
+    case 'column': return columns;
+    case 'grand': return [];
+    case 'rowSubtotal': return [rows[0], ...columns];
+    case 'columnSubtotal': return [...rows, columns[0]];
+    case 'groupSubtotal': return [rows[0], columns[0]];
+    case 'rowSubtotalTotal': return [rows[0]];
+    case 'columnSubtotalTotal': return [columns[0]];
   }
-  const settings = pivotSettings(tile.pivot);
-  return settings && options.every(key => typeof pivot[key] === 'boolean' && settings[key] === pivot[key])
-    && pivot.maxRows === 100 && pivot.maxColumns === 32 && pivot.maxCells === 1000
-    && [pivot.rowLabel, pivot.columnLabel, pivot.measureLabel].every(label => typeof label === 'string' && label.trim());
-}
-
-function validValue(value, index) {
-  if (value === null || Number.isFinite(value)) return true;
-  if (index < 2) return typeof value === 'string' || typeof value === 'boolean';
-  // Preserve exact decimals and integers supplied as strings.
-  return typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value);
-}
-
-// The source emits one row per occupied pair. Totals repeat at their own
-// grains. A clipped preview must never turn an unreceived pair into a gap.
-export function pivotMatrix(tile, result) {
-  if (!validProjection(tile, result)) return null;
-  const { pivot } = result.plan;
-  const rows = new Map(), columns = new Map();
-  const first = result.rows[0];
-  if (!result.rows.length) return { pivot, rows, columns };
-  if (!Array.isArray(first)) return null;
-  const rowCount = first[6], columnCount = first[7], occupiedCount = first[16];
-  if (![rowCount, columnCount, occupiedCount].every(n => Number.isSafeInteger(n) && n > 0)
-    || rowCount > pivot.maxRows || columnCount > pivot.maxColumns || rowCount * columnCount > pivot.maxCells
-    || occupiedCount > rowCount * columnCount || occupiedCount < Math.max(rowCount, columnCount)
-    || result.rows.length > occupiedCount) return null;
-  for (const record of result.rows) {
-    if (!Array.isArray(record) || record.length !== outputs.length) return null;
-    const [row, column, value, rowTotal, columnTotal, grandTotal] = record;
-    if (record[6] !== rowCount || record[7] !== columnCount || record[16] !== occupiedCount
-      || record[8] !== 1 || record[15] !== 0 || grandTotal !== first[5]) return null;
-    for (let i = 0; i < 6; i++) {
-      const enabled = i < 3 || pivot[options[i - 3]];
-      if (!validValue(record[i], i) || (!enabled && record[i] !== null)
-        || record[i + 9] !== Number(enabled && record[i] === null)) return null;
-    }
-    if (!rows.has(row)) rows.set(row, { total: rowTotal, cells: new Map() });
-    if (!columns.has(column)) columns.set(column, columnTotal);
-    const group = rows.get(row);
-    if (group.cells.has(column) || group.total !== rowTotal || columns.get(column) !== columnTotal
-      || rows.size > rowCount || columns.size > columnCount) return null;
-    group.cells.set(column, value);
-  }
-  if (result.rows.length === occupiedCount && (rows.size !== rowCount || columns.size !== columnCount)) return null;
-  const partial = !result.complete || !!result.limitReached || !!result.error || result.rows.length < occupiedCount;
-  return { pivot, rows, columns, rowCount, columnCount, occupiedCount, grandTotal: first[5], partial };
 }
 
 export function pivotSelection(tile, pivotScope, row, column) {
-  const dimensions = [];
-  const add = ({ table, column }, value) => dimensions.push({ table, column, value });
-  if (pivotScope === 'cell' || pivotScope === 'row') add(tile.dimensions[0], row);
-  if (pivotScope === 'cell' || pivotScope === 'column') add(tile.dimensions[1], column);
+  const split = tile.pivot?.rowLevels ?? 1;
+  const bind = (fields, key) => {
+    const values = Array.isArray(key) ? key : [key];
+    return fields.map(({ table, column }, i) => ({ table, column, value: values[i] }));
+  };
+  const dimensions = scoped(pivotScope, bind(tile.dimensions.slice(0, split), row), bind(tile.dimensions.slice(split), column));
   return { dimensions, measureIndex: 0, pivotScope };
 }
 
-const scopeLabels = { cell: 'Cell', row: 'Row total', column: 'Column total', grand: 'Grand total' };
 export function pivotScopeChips(selection, pivot) {
+  const labels = scoped(selection.pivotScope, [pivot.rowLabel, pivot.rowChildLabel].filter(Boolean),
+    [pivot.columnLabel, pivot.columnChildLabel].filter(Boolean));
   const values = selection.dimensions.map(({ value }, index) => {
-    const label = index || selection.pivotScope === 'column' ? pivot.columnLabel : pivot.rowLabel;
+    const label = labels[index];
     return element('span', { text: value === null ? label + ' is NULL' : label + ' = ' + JSON.stringify(value) });
   });
   return [scopeLabels[selection.pivotScope] + ' · ' + pivot.measureLabel, ...values];
@@ -106,7 +49,7 @@ export function pivotScopeChips(selection, pivot) {
 
 function dimensionName(value) {
   if (typeof value !== 'string') return value === null ? 'NULL' : String(value);
-  return !value.trim() || value === 'NULL' || Object.values(scopeLabels).includes(value) ? JSON.stringify(value) : value;
+  return !value.trim() || ['NULL', 'Subtotal'].includes(value) || Object.values(scopeLabels).includes(value) ? JSON.stringify(value) : value;
 }
 
 function navigate(viewport, previous) {
@@ -114,12 +57,12 @@ function navigate(viewport, previous) {
   const origin = grid.flat().find(item => item.dataset.position === previous?.position) || grid[0][0];
   let current = origin;
   current.tabIndex = 0;
-  viewport.onfocusin = ({ target }) => {
+  viewport.addEventListener('focusin', ({ target }) => {
     if (!target.dataset.position) return;
     current.tabIndex = -1;
     current = target;
     current.tabIndex = 0;
-  };
+  });
   viewport.onkeydown = event => {
     if (event.altKey || event.metaKey) return;
     let y = grid.findIndex(row => row.includes(current));
@@ -144,7 +87,7 @@ function navigate(viewport, previous) {
 
 let matrixId = 0;
 export function renderPivot(host, tile, result, matrix, compact, onDrill) {
-  const { pivot, rows, columns, grandTotal, partial, occupiedCount } = matrix;
+  const { pivot, rows, columns, rowGroups, columnGroups, grandTotal, partial, occupiedCount } = matrix;
   const previous = host.querySelector('.pivot-viewport');
   const active = previous?.querySelector('[tabindex="0"]');
   const cursor = { position: active?.dataset.position, focused: active === document.activeElement,
@@ -152,48 +95,86 @@ export function renderPivot(host, tile, result, matrix, compact, onDrill) {
   const selected = previous?.querySelector('[aria-pressed=true]')?.dataset.position;
   const prefix = 'matrix-' + (++matrixId) + '-';
   const viewport = element('div', { className: 'pivot-viewport' });
-  const table = element('table', { className: 'pivot-table', attrs: { 'aria-label': pivot.measureLabel + ' by ' + pivot.rowLabel + ' and ' + pivot.columnLabel } });
-  const header = (text, id, scope, attrs = {}) => element('th', { attrs: { id: prefix + id, scope, ...attrs }, title: text },
-    [element('span', { text })]);
-  const top = element('tr', {}, [
-    header(pivot.rowLabel, 'axis', 'col', { rowspan: 2 }),
-    header(pivot.columnLabel, 'group', 'colgroup', { colspan: columns.size }),
-  ]);
-  if (pivot.rowTotals) top.append(header(scopeLabels.row, 'right', 'col', { rowspan: 2 }));
-  const labels = element('tr', {}, [...columns.keys()].map((key, i) => header(dimensionName(key), 'c' + i, 'col')));
-  const body = element('tbody'), foot = element('tfoot');
-  table.append(element('colgroup'), element('colgroup', { attrs: { span: columns.size } }));
-  if (pivot.rowTotals) table.append(element('colgroup'));
-  table.append(element('thead', {}, [top, labels]), body, foot);
+  const rowDepth = pivot.rowLevels ?? 1, columnDepth = pivot.columnLevels ?? 1;
+  const rowName = [pivot.rowLabel, pivot.rowChildLabel].filter(Boolean).join(' › ');
+  const columnName = [pivot.columnLabel, pivot.columnChildLabel].filter(Boolean).join(' › ');
+  const table = element('table', { className: 'pivot-table', dataset: { rowDepth },
+    attrs: { 'aria-label': pivot.measureLabel + ' by ' + rowName + ' and ' + columnName } });
+  const ids = list => list.map(id => prefix + id).join(' ');
+  const header = (text, id, scope, attrs = {}, className) => element('th', {
+    attrs: { id: prefix + id, scope, ...attrs }, className, title: text,
+  }, [element('span', { text })]);
+  const rowspan = columnDepth + 1;
+  const top = element('tr', {}, [header(pivot.rowLabel, 'axis', 'col', { rowspan }, 'pivot-axis')]);
+  if (rowDepth === 2) top.append(header(pivot.rowChildLabel, 'detail', 'col', { rowspan }, 'pivot-axis pivot-inner'));
+  const width = columns.size + (pivot.columnSubtotals ? columnGroups.size : 0);
+  const heading = header(columnName, 'group', columnDepth === 1 ? 'colgroup' : null, { colspan: width }, 'pivot-heading');
+  if (columnDepth === 2) {
+    // Associate both levels with the table header, but announce each field
+    // next to its value. A column subtotal has no child dimension.
+    heading.firstChild.replaceChildren(
+      element('span', { text: pivot.columnLabel, attrs: { id: prefix + 'parent-name' } }), ' › ',
+      element('span', { text: pivot.columnChildLabel, attrs: { id: prefix + 'child-name' } }));
+  }
+  top.append(heading);
+  if (pivot.rowTotals) top.append(header(scopeLabels.row, 'right', 'col', { rowspan }));
+  const parents = element('tr'), labels = element('tr'), foot = element('tfoot');
+  table.append(element('colgroup', { attrs: { span: rowDepth } }));
+  const colgroup = span => table.append(element('colgroup', { attrs: { span } }));
+  if (columnDepth === 1) colgroup(width);
+
+  function members(group, subtotals) {
+    const items = [...group.leaves.values()];
+    if (subtotals) items.push(group);
+    return items;
+  }
+  const visibleColumns = [];
+  for (const group of columnGroups.values()) {
+    const items = members(group, pivot.columnSubtotals);
+    if (columnDepth === 2) {
+      colgroup(items.length);
+      parents.append(header(dimensionName(group.value), group.id, 'colgroup', { colspan: items.length }));
+    }
+    for (const item of items) {
+      const subtotal = item === group;
+      const id = subtotal ? group.id + 's' : item.id;
+      labels.append(header(subtotal ? 'Subtotal' : dimensionName(item.value), id, 'col', {}, subtotal ? 'pivot-subtotal' : ''));
+      const refs = columnDepth === 2 ? ['group', group.id, id] : ['group', id];
+      const names = columnDepth === 2 ? ['parent-name', group.id, ...(subtotal ? [] : ['child-name']), id] : refs;
+      visibleColumns.push({ item, id, refs, names, subtotal });
+    }
+  }
+  if (pivot.rowTotals) colgroup(1);
+  table.append(element('thead', {}, [top, columnDepth === 2 ? parents : null, labels]));
   viewport.append(table);
 
-  function cell(value, scope, row, column, rowId, colId) {
+  function cell(value, scope, row, column) {
     const missing = value === undefined;
     const text = missing ? partial ? '…' : '—' : value === null ? 'NULL' : String(value);
-    const refs = scope === 'grand' ? [rowId] : [
-      ...(scope === 'column' ? [] : ['axis']), rowId, ...(scope === 'row' ? ['right'] : ['group', colId]),
-    ];
-    const headers = refs.map(id => prefix + id).join(' ');
+    const refs = scope === 'grand' ? [row.id] : [...row.refs, ...column.refs];
+    const headers = ids(refs);
     const td = element('td', { dataset: { scope }, attrs: { headers } });
-    const position = rowId + '-' + colId;
+    const position = row.id + '-' + column.id;
     const label = missing ? partial ? 'Not loaded' : 'No records' : text;
     const valueLabel = element('span', { text, attrs: { id: prefix + position } });
-    const corner = scope === 'grand' && rowId === 'bottom';
+    const corner = scope === 'grand' && row.id === 'bottom';
     if (corner) valueLabel.prepend(element('small', { text: 'Grand total ' }));
+    const names = column.names ? ids([...row.refs, ...column.names]) : headers;
+    const labelledBy = corner ? valueLabel.id : names + ' ' + valueLabel.id;
     if (missing || value === null) td.classList.add('pivot-empty');
     if (missing) td.setAttribute('aria-label', label);
     td.title = label;
     let target = td;
     if (!missing && onDrill) {
       target = element('button', { type: 'button', className: 'drill-mark', title: 'Show contributing records',
-        attrs: { 'aria-labelledby': corner ? valueLabel.id : headers + ' ' + valueLabel.id, 'aria-pressed': position === selected } });
+        attrs: { 'aria-labelledby': labelledBy, 'aria-pressed': position === selected } });
       target.onclick = () => {
         table.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
         target.setAttribute('aria-pressed', 'true');
-        onDrill(pivotSelection(tile, scope, row, column));
+        onDrill(pivotSelection(tile, scope, row.item?.key, column.item?.key));
       };
       td.append(target);
-    }
+    } else if (!missing && !compact) td.setAttribute('aria-labelledby', labelledBy);
     target.append(valueLabel);
     if (!compact) {
       target.dataset.position = position;
@@ -202,28 +183,45 @@ export function renderPivot(host, tile, result, matrix, compact, onDrill) {
     return td;
   }
 
-  let index = 0;
-  for (const [row, group] of rows) {
-    const id = 'r' + index++;
-    const tr = element('tr', {}, [header(dimensionName(row), id, 'row')]);
-    let i = 0;
-    for (const column of columns.keys()) tr.append(cell(group.cells.get(column), 'cell', row, column, id, 'c' + i++));
-    if (pivot.rowTotals) tr.append(cell(group.total, 'row', row, undefined, id, 'right'));
-    body.append(tr);
+  const right = { id: 'right', refs: ['right'] }, bottom = { id: 'bottom', refs: ['bottom'] };
+  for (const group of rowGroups.values()) {
+    const items = members(group, pivot.rowSubtotals);
+    const body = element('tbody');
+    for (const item of items) {
+      const subtotal = item === group;
+      const id = subtotal ? group.id + 's' : item.id;
+      const tr = element('tr');
+      if (rowDepth === 2 && item === items[0]) {
+        tr.append(header(dimensionName(group.value), group.id, 'rowgroup', { rowspan: items.length }, 'pivot-axis'));
+      }
+      tr.append(header(subtotal ? 'Subtotal' : dimensionName(item.value), id, 'row', {},
+        'pivot-axis' + (rowDepth === 2 ? ' pivot-inner' : '') + (subtotal ? ' pivot-subtotal' : '')));
+      const refs = rowDepth === 1 ? ['axis', id] : subtotal ? ['axis', group.id, id] : ['axis', group.id, 'detail', id];
+      const row = { item, id, refs };
+      for (const column of visibleColumns) {
+        const scope = subtotal ? column.subtotal ? 'groupSubtotal' : 'rowSubtotal' : column.subtotal ? 'columnSubtotal' : 'cell';
+        tr.append(cell(item.cells.get(column.item.key), scope, row, column));
+      }
+      if (pivot.rowTotals) tr.append(cell(item.total, subtotal ? 'rowSubtotalTotal' : 'row', row, right));
+      body.append(tr);
+    }
+    table.append(body);
   }
   if (pivot.columnTotals) {
-    const tr = element('tr', {}, [header(scopeLabels.column, 'bottom', 'row')]);
-    let i = 0;
-    for (const [column, total] of columns) tr.append(cell(total, 'column', undefined, column, 'bottom', 'c' + i++));
-    if (pivot.rowTotals) tr.append(pivot.grandTotal ? cell(grandTotal, 'grand', undefined, undefined, 'bottom', 'right') : element('td'));
+    const tr = element('tr', {}, [header(scopeLabels.column, bottom.id, 'row', { colspan: rowDepth }, 'pivot-axis')]);
+    for (const column of visibleColumns) {
+      tr.append(cell(column.item.total, column.subtotal ? 'columnSubtotalTotal' : 'column', bottom, column));
+    }
+    if (pivot.rowTotals) tr.append(pivot.grandTotal ? cell(grandTotal, 'grand', bottom, right) : element('td'));
     foot.append(tr);
   }
   if (pivot.grandTotal && !(pivot.rowTotals && pivot.columnTotals)) {
     foot.append(element('tr', {}, [
-      header(scopeLabels.grand, 'grand', 'row', { colspan: columns.size + Number(pivot.rowTotals) }),
-      cell(grandTotal, 'grand', undefined, undefined, 'grand', 'value'),
+      header(scopeLabels.grand, 'grand', 'row', { colspan: rowDepth + width + Number(pivot.rowTotals) - 1 }, 'pivot-axis'),
+      cell(grandTotal, 'grand', { id: 'grand' }, { id: 'value' }),
     ]));
   }
+  table.append(foot);
 
   const summary = element('div', { className: 'pivot-summary' }, [
     element('strong', { text: pivot.measureLabel }),
@@ -234,7 +232,7 @@ export function renderPivot(host, tile, result, matrix, compact, onDrill) {
   const hints = [];
   if (partial) hints.push('… Not loaded');
   else if (rows.size * columns.size > occupiedCount) hints.push('— No records');
-  if (pivot.rowTotals || pivot.columnTotals || pivot.grandTotal) hints.push(pivotTotalsHint);
+  if (pivot.rowTotals || pivot.columnTotals || pivot.grandTotal || pivot.rowSubtotals || pivot.columnSubtotals) hints.push(pivotTotalsHint);
   if (onDrill && result.plan.measure?.aggregate === 'count_distinct') hints.push(distinctDrillHint);
   if (!compact) hints.push('Use arrow keys to move' + (onDrill ? ' and Enter to see records' : ''));
   if (result.error) summary.append(element('span', { className: 'pivot-partial', text: result.error }));
@@ -245,8 +243,10 @@ export function renderPivot(host, tile, result, matrix, compact, onDrill) {
   const resize = new ResizeObserver(() => {
     if (!viewport.isConnected) { resize.disconnect(); return; }
     more.hidden = viewport.scrollWidth <= viewport.clientWidth;
-    viewport.style.setProperty('--pivot-axis-width', top.cells[0].offsetWidth + 'px');
-    viewport.style.scrollPaddingTop = table.tHead.offsetHeight + 'px';
+    const firstWidth = top.cells[0].offsetWidth;
+    viewport.style.setProperty('--pivot-first-width', firstWidth + 'px');
+    viewport.style.setProperty('--pivot-axis-width', firstWidth + (rowDepth === 2 ? top.cells[1].offsetWidth : 0) + 'px');
+    viewport.style.setProperty('--pivot-head-height', table.tHead.offsetHeight + 'px');
     if (viewport.contains(document.activeElement)) {
       document.activeElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }

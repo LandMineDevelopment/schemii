@@ -5,7 +5,11 @@
   align-items: start;
 }
 .pivot-axes .stack { overflow-wrap: anywhere; }
-.pivot-axes button { align-self: end; min-height: 36px; }
+.pivot-axes > .stack { gap: 12px; }
+.pivot-axes > button { margin-top: 20px; min-height: 36px; }
+.pivot-field { display: flex; align-items: center; gap: 4px; }
+.pivot-field .ui-searchable-select { flex: 1; min-width: 0; }
+.pivot-field [data-ui-icon=earlier] svg { transform: rotate(90deg); }
 .pivot-totals { display: flex; flex-wrap: wrap; gap: 0 22px; margin: 16px 0 6px; }
 .pivot-totals label { font-size: var(--ui-type-control); cursor: pointer; }
 .pivot-totals input { min-height: 18px; accent-color: var(--accent); }
@@ -32,6 +36,7 @@
   overflow: auto;
   overscroll-behavior: contain;
   scroll-padding-left: var(--pivot-axis-width);
+  scroll-padding-top: var(--pivot-head-height);
   border-top: 1px solid var(--line);
   scrollbar-color: var(--control-line) var(--panel);
 }
@@ -56,13 +61,16 @@
   text-align: right;
 }
 .pivot-table thead { position: sticky; top: 0; z-index: 2; }
-.pivot-table th:is([scope=row], [rowspan]:first-child) {
+.pivot-table .pivot-axis {
   position: sticky;
   left: 0;
   z-index: 1;
   text-align: left;
   border-right-color: var(--control-line);
 }
+.pivot-table .pivot-inner { left: var(--pivot-first-width); }
+.pivot-table [scope=rowgroup] { vertical-align: top; }
+.pivot-table [scope=rowgroup] > span { position: sticky; top: var(--pivot-head-height); }
 .pivot-table th > span {
   display: block;
   min-width: 88px;
@@ -72,9 +80,18 @@
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.pivot-table th:is([scope=row], [rowspan]:first-child) > span { margin: 0; }
-.pivot-table [scope=colgroup] { color: var(--muted); text-align: left; }
-.pivot-table [scope=colgroup] > span { position: sticky; left: var(--pivot-axis-width); margin: 0; padding-block: 6px; }
+.pivot-table .pivot-axis > span { margin: 0; }
+.pivot-table[data-row-depth="2"] .pivot-axis:not([colspan]) > span { max-width: min(20vw, 200px); }
+.pivot-table :is(.pivot-heading, [scope=colgroup]) { text-align: left; }
+.pivot-table .pivot-heading { color: var(--muted); }
+.pivot-table :is(.pivot-heading, [scope=colgroup]) > span {
+  position: sticky;
+  left: var(--pivot-axis-width);
+  width: max-content;
+  margin: 0;
+  padding-block: 6px;
+}
+.pivot-table .pivot-heading > span { max-width: min(50vw, 480px); }
 .pivot-table td { min-width: 96px; background: var(--panel); }
 .pivot-table td > :is(button, span) {
   display: block;
@@ -92,19 +109,36 @@
 }
 .pivot-table .pivot-empty > :is(span, button) { color: var(--muted); }
 .pivot-table tbody tr:hover td { background: var(--panel-2); }
+.pivot-table .pivot-subtotal { color: var(--accent-bright); }
+.pivot-table :is(.pivot-subtotal, [data-scope*="Subtotal"]) {
+  background: color-mix(in srgb, var(--panel-2) 92%, var(--accent));
+  font-weight: 600;
+}
+.pivot-table :is([data-scope=rowSubtotal], [data-scope=groupSubtotal], [data-scope=rowSubtotalTotal]) {
+  border-bottom-color: var(--control-line);
+}
 .pivot-table :is(tfoot td, [data-scope=row]) { background: var(--panel-2); font-weight: 600; }
 .pivot-table tfoot :is(td, th) { border-top: 1px solid var(--control-line); }
+.pivot-table tfoot .pivot-axis > span { position: sticky; left: 0; width: max-content; }
 .pivot-table td[data-scope=grand] { background: var(--accent-bg); font-weight: 700; }
 .pivot-table small { color: var(--text); margin-right: 6px; white-space: nowrap; font-weight: 500; }
 .pivot-table :is(td, button):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 @media (max-width: 640px) {
   .pivot-axes { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .pivot-axes button { justify-self: start; min-height: 40px; }
+  .pivot-axes > button { justify-self: start; min-height: 40px; margin: 0; }
+  .pivot-axes > .stack { gap: 8px; }
+  .pivot-field .ui-icon-button { --icon-size: 40px; }
   .pivot-totals { gap: 0 14px; margin-top: 8px; }
   .pivot-totals label { min-height: 40px; }
   .pivot-summary { gap: 2px 10px; padding: 9px 10px; }
   .pivot-table th > span { max-width: 34vw; padding: 9px 10px; }
+  .pivot-table[data-row-depth="2"] .pivot-axis:not([colspan]) > span {
+    min-width: 20vw;
+    max-width: 22vw;
+    padding-inline: 7px;
+  }
+  .pivot-table .pivot-heading > span { max-width: 46vw; }
   .pivot-table td > :is(button, span) { padding: 12px 10px; min-height: 44px; }
   .pivot-table small { display: block; margin: 0; }
 }
