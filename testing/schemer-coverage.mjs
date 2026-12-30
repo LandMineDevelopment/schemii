@@ -197,6 +197,25 @@ await offlineReport(response, async page => {
   assert.deepEqual(runs.at(-1), { expectedRevision: 3, selections: dashboard.selections });
   assert.equal(writes.length, 2);
 
+  // An optional choice absent from the saved document stays inherited when
+  // the viewer turns it on and back off before Apply.
+  const savedMinimum = dashboard.selections.minimum;
+  delete dashboard.selections.minimum;
+  dashboard.revision++;
+  await button('Refresh dashboard').press('Enter');
+  await expect(active).not.toBeChecked();
+  await active.press('Space');
+  await active.press('Space');
+  await apply.press('Enter');
+  await expect(reset).toBeDisabled();
+  await expect(summary).not.toContainText('Personal choices');
+  dashboard.selections.minimum = savedMinimum;
+  dashboard.revision++;
+  await button('Refresh dashboard').press('Enter');
+  await expect(active).toBeChecked();
+  await expect(amount).toHaveValue('22');
+  assert.equal(writes.length, 2);
+
   state = 'failed';
   await button('Refresh dashboard').press('Enter');
   await expect(coverage).toContainText('Refresh to check again');

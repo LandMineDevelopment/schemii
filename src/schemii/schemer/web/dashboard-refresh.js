@@ -1,3 +1,7 @@
+export function selectedAlternative(scope, selection) {
+  return scope.alternatives.find(item => item.id === selection?.alternativeId) || scope.alternatives[0];
+}
+
 // The editor remembers values while switching alternatives. Only the chosen
 // alternative's inputs belong in a viewer request.
 export function viewerRequestSelections(scopes, selections) {
@@ -5,11 +9,27 @@ export function viewerRequestSelections(scopes, selections) {
   for (const scope of scopes) {
     if (scope.alternatives.length < 2 || !Object.hasOwn(applied, scope.id)) continue;
     const choice = applied[scope.id];
-    const option = scope.alternatives.find(item => item.id === choice.alternativeId) || scope.alternatives[0];
+    const option = selectedAlternative(scope, choice);
     const inputs = new Set(option.inputs.map(input => input.id));
     choice.values = Object.fromEntries(Object.entries(choice.values || {}).filter(([key]) => inputs.has(key)));
   }
   return applied;
+}
+
+// Inactive alternatives keep draft values for the editor. A measure may still
+// require the chosen alternative's inputs when the dashboard toggle is off.
+function effectiveChoice(scope, choice) {
+  const option = selectedAlternative(scope, choice);
+  const active = scope.requirement === 'optional' && choice?.active === true;
+  const values = option?.inputs.map(input => {
+    const value = choice?.values?.[input.id];
+    return value == null || value === '' || (Array.isArray(value) && !value.length) ? input.defaultValue : value;
+  });
+  return JSON.stringify([active, option?.id, values]);
+}
+
+export function personalChoice(scope, selections, saved) {
+  return effectiveChoice(scope, selections?.[scope.id]) !== effectiveChoice(scope, saved?.[scope.id]);
 }
 
 // Preserve personal viewer choices only while their filter contract is unchanged.
@@ -22,7 +42,7 @@ export function refreshedSelections(previous, previousModel, next, nextModel, pr
     const available = scope.kind === 'required' && scope.requirement !== 'optional' || offered.has(scope.id);
     // Shared scopes include an opaque bindingKey for conditions and domains hidden from viewers.
     if (available && Object.hasOwn(previous.selections || {}, scope.id)
-      && JSON.stringify(previous.selections[scope.id]) !== JSON.stringify(previousSaved?.[scope.id])
+      && personalChoice(scope, previous.selections, previousSaved)
       && JSON.stringify(previousScopes.get(scope.id)) === JSON.stringify(scope)) {
       selections[scope.id] = structuredClone(previous.selections[scope.id]);
     }

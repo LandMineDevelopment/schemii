@@ -1,5 +1,5 @@
 import { element } from '#common/dom.js';
-import { selectedAlternative } from './filter-summary.js';
+import { selectedAlternative } from './dashboard-refresh.js';
 
 // Only correlate the plan with this report's public prompts. A rule can be
 // required on a single tile even when its dashboard switch is off.

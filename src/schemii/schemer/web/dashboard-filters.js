@@ -1,9 +1,10 @@
+import { personalChoice, selectedAlternative } from './dashboard-refresh.js';
 import { element } from '#common/dom.js';
 import { confirmAction } from '#common/confirmation.js';
 import { renderParameterValues } from '#model/filter-controls.js';
 import { disposeSelects } from '#model/select.js';
 import { clearEditorValidation } from '#model/editor-validation.js';
-import { appliedFilterSummary, createSlicerDraft, filterIssues, renderFilterSummary, selectedAlternative, showFilterIssues } from './filter-summary.js';
+import { appliedFilterSummary, createSlicerDraft, filterIssues, renderFilterSummary, showFilterIssues } from './filter-summary.js';
 import { renderCoverage } from './filter-coverage.js';
 
 const $ = id => document.getElementById(id);
@@ -66,7 +67,7 @@ export function createDashboardFilters({ signal, context, labels, loadDomainOpti
 
   function hasPersonalChoices() {
     const { dashboard, saved, editable } = context();
-    return !editable && JSON.stringify(dashboard.selections) !== JSON.stringify(saved);
+    return !editable && draft.scopes.some(scope => personalChoice(scope, dashboard.selections, saved));
   }
 
   function disclose() {

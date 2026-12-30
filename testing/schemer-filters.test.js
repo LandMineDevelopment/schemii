@@ -101,3 +101,31 @@ test('reset preview includes inactive prompts without unbound data or hidden cho
   assert.deepEqual(appliedFilterSummary([optional], selections), []);
   assert.deepEqual(appliedFilterSummary([optional], selections, new Map(), true), ['First order · Start at: Off · 7']);
 });
+
+test('viewer refresh compares the selected alternative, activation and effective inputs', async () => {
+  const { refreshedSelections } = await import('../src/schemii/schemer/web/dashboard-refresh.js');
+  const other = { ...range, id: 'other', inputs: [{ ...start, id: 'max' }] };
+  const scope = { ...first, requirement: 'optional', alternatives: [range, other] };
+  const model = { definition: { scopes: [scope] } };
+  const saved = { first: { alternativeId: 'range', values: { min: '1' } } };
+  const previous = { modelId: 'm', selections: structuredClone(saved) };
+  const next = { modelId: 'm', optionalFilters: ['first'], selections: {
+    first: { active: true, alternativeId: 'range', values: { min: '9' } },
+  } };
+  const refresh = base => refreshedSelections(previous, model, next, model, base);
+  const choice = previous.selections.first;
+  choice.alternativeId = 'other';
+  choice.values.max = '8';
+  assert.deepEqual(refresh(saved), previous.selections);
+  choice.alternativeId = 'range';
+  assert.deepEqual(refresh(saved), next.selections);
+  choice.active = false;
+  assert.deepEqual(refresh({}), next.selections);
+  choice.values = {};
+  assert.deepEqual(refresh({}), next.selections);
+  choice.active = true;
+  assert.deepEqual(refresh({}), previous.selections);
+  choice.active = false;
+  choice.values.min = '2'; // A measure can force a prompt that is off on the dashboard.
+  assert.deepEqual(refresh({}), previous.selections);
+});

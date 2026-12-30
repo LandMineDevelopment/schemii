@@ -1,11 +1,8 @@
+import { selectedAlternative } from './dashboard-refresh.js';
 import { element } from '#common/dom.js';
 import { showEditorValidation } from '#model/editor-validation.js';
 
 const empty = value => value == null || value === '' || Array.isArray(value) && !value.length;
-
-export function selectedAlternative(scope, selection) {
-  return scope.alternatives.find(item => item.id === selection?.alternativeId) || scope.alternatives[0];
-}
 
 function filterChoices(scopes, selections, includeInactive = false) {
   return scopes.flatMap(scope => {
