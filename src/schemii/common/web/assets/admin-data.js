@@ -24,6 +24,7 @@ export const permissions = {
   allow_ai_write: 'AI schema apply',
 };
 export const canAssign = source => source?.available === true && source.actions.includes('assign_role');
+export const canTest = source => source?.available === true && source.actions.includes('test_connection');
 
 export function grantSummary(grant) {
   const rights = Object.entries(permissions).filter(([key]) => grant[key]).map(([, label]) => label);
@@ -35,10 +36,16 @@ export function missingProfileLabel(id, sources) {
   return `${sources ? 'Unavailable profile' : 'Profile status unknown'} · …${id.slice(-8)}`;
 }
 
-export function sourceLabel({ profile, mode, generation, available }) {
-  const type = mode === 'server' ? profile.username : mode === 'read_write' ? 'Working copy'
-    : generation ? `Read-only · generation ${generation}` : 'Read-only';
-  return [profile.name, type, `…${profile.id.slice(-8)}`, available === false && 'Unavailable'].filter(Boolean).join(' · ');
+export function sourceDetail({ profile, mode, database, generation, namespace, reference }) {
+  const details = mode === 'server'
+    ? [database, profile.username && profile.host ? `${profile.username}@${profile.host}:${profile.port}` : profile.username]
+    : [mode === 'read_write' ? 'Working copy' : 'Read-only', generation && `generation ${generation}`, namespace];
+  return [...details, reference].filter(Boolean).join(' · ');
+}
+
+export function sourceLabel(source) {
+  const status = !source.available ? 'Unavailable' : !canAssign(source) && 'No new grants';
+  return [source.profile.name, sourceDetail(source), source.profile.backend, status].filter(Boolean).join(' · ');
 }
 
 // Copy only grant fields, never credentials or derived rights.
@@ -150,6 +157,13 @@ const isProfile = (item, working) => validDataset(item, working) && typeof item.
   (working ? /^work_[0-9a-f]{32}$/ : /^sqlite_[0-9a-f]{32}$/).test(item.id) &&
   item.backend === 'sqlite' && item.ownership === 'schemii' && item.ownerId === POOL && safeNumber(item.revision);
 
+// Only legacy registrations have a matching provider-specific inventory.
+export function databaseRoute({ profile, mode }) {
+  if (mode === 'read_only' && isProfile(profile, false)) return `databases/snapshots/${profile.id}`;
+  if (mode === 'read_write' && isProfile(profile, true)) return `databases/working-copies/${profile.id}`;
+  return `databases/${encodeURIComponent(profile.id)}`;
+}
+
 async function sqliteList(kind, available, signal) {
   const working = kind === 'working-copies';
   try {
@@ -232,15 +246,14 @@ export async function removeSQLite(kind, profile, signal) {
   signal.throwIfAborted();
 }
 
-export async function testSQLite(profile, signal) {
-  if (!isProfile(profile, !!profile?.writableId) || !profile.available) {
-    throw new Error('Refresh to check this profile before testing.');
-  }
+export async function testProfile(source, signal) {
+  if (!canTest(source)) throw new Error('Refresh to check this profile before testing.');
   signal.throwIfAborted();
-  const result = await requestJson(`/api/v1/admin/schemii-connections/${profile.id}/test`, { method: 'POST', signal });
+  const id = encodeURIComponent(source.profile.id);
+  const result = await requestJson(`/api/v1/admin/schemii-connections/${id}/test`, { method: 'POST', signal });
   signal.throwIfAborted();
-  if (result?.ok !== true || result.database !== (profile.writableId || profile.snapshotId)) {
-    throw new Error('Couldn’t verify this SQLite profile.');
+  if (result?.ok !== true || !source.database || result.database !== source.database) {
+    throw new Error('Couldn’t verify this profile. Refresh to check the connection.');
   }
 }
 
@@ -327,12 +340,21 @@ async function readSources(signal) {
   const data = await optionalInventory('schemii-connections/discovery', signal);
   if (!Array.isArray(data?.connections)) return;
   const sources = new Map();
+  const labels = new Map();
   for (const source of data.connections) {
     const profile = source?.profile;
-    if (profile?.ownerId !== POOL || profile.ownership !== 'schemii' || typeof profile.id !== 'string' || !profile.id ||
+    if (profile?.ownerId !== POOL || profile.ownership !== 'schemii' || typeof profile.id !== 'string' || !/^[\w-]+$/.test(profile.id) ||
+        typeof profile.backend !== 'string' || !profile.backend || typeof profile.name !== 'string' ||
         !['server', 'read_only', 'read_write'].includes(source.mode) || !Array.isArray(source.actions) ||
         sources.has(profile.id)) return;
-    sources.set(profile.id, source);
+    const entry = { ...source, reference: `…${profile.id.slice(-8)}` };
+    const label = sourceLabel(entry).toLowerCase().replace(/\s+/g, ' ');
+    const duplicate = labels.get(label);
+    if (duplicate) {
+      duplicate.reference = duplicate.profile.id;
+      entry.reference = profile.id;
+    } else labels.set(label, entry);
+    sources.set(profile.id, entry);
   }
   return sources;
 }
@@ -359,9 +381,8 @@ export async function readSection(tab, id, mode, signal) {
     ]);
     return { inventory, roles, users, sources };
   }
-  if (id && mode === 'edit') return { profile: await read(`schemii-connections/${encodeURIComponent(decodeURIComponent(id))}`) };
-  const [managed, roles, users, sources] = await Promise.all([
-    read('schemii-connections'), read('roles'), id ? read('accounts') : undefined, id ? readSources(signal) : undefined,
+  const [sources, roles, users] = await Promise.all([
+    readSources(signal), mode !== 'edit' ? read('roles') : undefined, id && mode !== 'edit' ? read('accounts') : undefined,
   ]);
-  return { managed, roles, users, sources };
+  return { roles, users, sources };
 }

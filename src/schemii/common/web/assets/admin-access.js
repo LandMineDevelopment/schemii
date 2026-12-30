@@ -1,7 +1,7 @@
 import { element as el } from './dom.js';
 import { scopeIdentity } from './admin-policy.js';
 import { button, check, label } from './accounts-controls.js';
-import { paragraph, searchList, section } from './admin-components.js';
+import { paragraph, record, searchList, section } from './admin-components.js';
 import { POOL, canAssign, grantSummary, managedGrants, missingProfileLabel, permissions, sourceLabel } from './admin-data.js';
 
 const AI_PRODUCTS = [
@@ -25,7 +25,8 @@ export function wrappingChoice(caption, select) {
   select.addEventListener('change', sync);
   return { node: label(caption, el('span', { className: 'admin-choice' }, [select, value])), sync };
 }
-export const fileHelp = 'App tools allow direct access to the whole file. To share only a dashboard, enable Schemer viewing and Analytics, select the dashboard and leave App tools and AI off.';
+const fileHelp = 'App tools allow direct access to the whole file. To share only a dashboard, enable Schemer viewing and Analytics, select the dashboard and leave App tools and AI off.';
+const serverHelp = 'For server logins, check App tools for direct access. The database server controls data permissions.';
 const schemiiTools = ['allow_row_updates', 'allow_schema_changes', 'allow_schema_apply', 'allow_import', 'allow_ai_write'];
 const workingRequirements = 'Enable Schemii and App tools for row edits, imports or schema changes.';
 const workingHelp = 'Edit existing rows allows updates. Import data inserts up to 100 rows per committed batch. Apply schema requires Review schema and a verified backup. AI schema apply requires AI, Apply schema and confirmation of the reviewed rebuild.';
@@ -34,6 +35,46 @@ const writes = {
   allow_import: 'Insert rows', allow_ai_write: 'Apply confirmed rebuilds with AI',
 };
 const dashboardKey = (owner, id) => JSON.stringify([owner, id]);
+
+export function accessPanel({ users, roles, go }, profile, source) {
+  const assignable = canAssign(source);
+  const rows = [];
+  const select = el('select', { attrs: { 'aria-label': 'Role or user' } });
+  select.append(el('option', { text: 'Choose a role or user', attrs: { value: '' } }));
+  for (const [kind, subjects] of [['roles', roles], ['users', users]]) {
+    const role = kind === 'roles';
+    for (const subject of subjects) {
+      const access = role ? subject : directAccess(subject);
+      const label = role ? `Role · ${subject.name}` : `User · ${subject.display_name} (${subject.username})`;
+      const route = `${kind}/${encodeURIComponent(subject.id)}/${profile.id}`;
+      const grant = managedGrants(access).find(grant => grant.connection_id === profile.id);
+      if (grant) {
+        const scope = role ? `All members (${subject.user_ids.length})` : subject.disabled ? 'Disabled user' : 'Direct user access';
+        rows.push(record(label, scope, grantSummary(grant),
+          button(role ? 'Edit role' : 'Edit user', () => go(route))));
+      } else if (assignable && !subject.disabled) {
+        select.append(el('option', { text: label, attrs: { value: route } }));
+      }
+    }
+  }
+  const panel = section(source?.mode === 'read_only' ? 'Access to this generation' : 'Access through this profile',
+    source?.mode === 'server' ? serverHelp : fileHelp,
+    rows.length ? rows : [paragraph('No role or user has a saved grant for this profile.')]);
+  const grants = el('div', { className: 'account-list' });
+  if (assignable) {
+    const create = button('Create role', () => go(`roles/new/${profile.id}`));
+    if (select.length > 1) {
+      const choice = wrappingChoice('Grant access through', select);
+      choice.sync();
+      const review = button('Review access', () => go(select.value), true);
+      review.disabled = true;
+      select.onchange = () => { review.disabled = !select.value; };
+      grants.append(choice.node, el('div', { className: 'account-actions' }, [review, create]));
+    } else grants.append(create);
+    panel.append(grants);
+  } else panel.append(paragraph('New grants are unavailable. Refresh to check status or edit a saved grant to reduce access.'));
+  return { panel, grants, inUse: rows.length > 0 };
+}
 
 function profileGrant(id, sources, saved, preselected, onChange, schemii) {
   const source = sources?.get(id);
@@ -154,7 +195,8 @@ function dashboardGrant(dashboard, saved, profiles) {
 
 function grantRows(name, items) {
   const nodes = items.map(item => item.node);
-  return items.length > 5 ? [searchList(name, nodes, undefined, { searchText: i => items[i].name })] : nodes;
+  if (name === 'dashboards' && items.length <= 5) return nodes;
+  return [searchList(name, nodes, undefined, { searchText: i => items[i].name })];
 }
 
 export function accessEditor(access, { resources, sources, reload, direct }, selected) {
@@ -185,12 +227,10 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
   }
 
   const rows = [...profiles.values()];
-  const missing = rows.filter(item => !item.source);
   const target = profiles.get(selectedId);
-  const files = rows.filter(item => item !== target && item.source && item.source.mode !== 'server');
   const selectedFile = target?.source && target.source.mode !== 'server' ? target : null;
-  const servers = rows.filter(item => item.source?.mode === 'server');
-  const hasServer = servers.some(item => item.available);
+  const choices = rows.filter(item => item !== selectedFile);
+  const hasServer = rows.some(item => item.available && item.source.mode === 'server');
   const listed = new Map((resources?.dashboards || []).map(d => [dashboardKey(d.owner_id, d.id), d]));
   for (const key of new Set([...byDashboard.keys(), ...listed.keys()])) {
     const dashboard = listed.get(key);
@@ -210,18 +250,12 @@ export function accessEditor(access, { resources, sources, reload, direct }, sel
   }
   warn(!sources ? 'Profile lookup failed. Availability is unknown. You can still review or remove saved grants.'
     : !resources ? 'Some choices could not be loaded. Saved grants are shown for review or removal.' : '');
-  if (missing.length) databases.append(el('h3', { text: sources ? 'Unavailable profiles' : 'Status unknown' }),
-    ...grantRows('saved profiles', missing));
-  if (files.length) {
-    databases.append(el('h3', { text: 'Managed files' }));
-    if (!selectedFile) databases.append(paragraph(fileHelp));
-    if (selectedFile?.source.mode !== 'read_write' && files.some(item => item.source.mode === 'read_write')) {
-      databases.append(paragraph(`Working copies · ${workingRequirements} ${workingHelp}`));
-    }
-    databases.append(...grantRows('files', files));
+  if (choices.some(item => item.source?.mode === 'server')) databases.append(paragraph(serverHelp));
+  if (!selectedFile && choices.some(item => item.source && item.source.mode !== 'server')) databases.append(paragraph(fileHelp));
+  if (selectedFile?.source.mode !== 'read_write' && choices.some(item => item.source?.mode === 'read_write')) {
+    databases.append(paragraph(`Working copies · ${workingRequirements} ${workingHelp}`));
   }
-  if (servers.length) databases.append(el('h3', { text: 'PostgreSQL' }),
-    paragraph('Check App tools for direct access. PostgreSQL controls data permissions.'), ...grantRows('profiles', servers));
+  if (choices.length) databases.append(...grantRows('profiles', choices));
   if (!rows.length && sources) databases.append(paragraph('No profiles are available. Register one in Databases.'));
   const cards = [];
   if (!selectedFile || rows.length > 1) cards.push(databases);

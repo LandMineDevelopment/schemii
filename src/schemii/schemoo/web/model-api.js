@@ -1,5 +1,5 @@
 import { requestJson } from "#common/http.js";
-import { matchesCatalog, sourceLabel } from "./model-source.js";
+import { labeledSources, matchesCatalog, sourceLabel } from "#common/model-source.js";
 import { MAX_PLAN_NODES } from "#common/query-plan.js";
 import { queryJson } from "#common/query-control.js";
 import { readExecution } from "#common/query-execution.js";
@@ -53,7 +53,7 @@ export async function fetchModel(id, { source, created, inspected, signal, descr
   ]);
   const matches = hint && hint.connectionId === model.connectionId && hint.namespace === model.namespace;
   const catalog = matches ? pending : await fetchCatalog(model, signal);
-  const choice = description ?? discovery?.connections?.find(item => item.profile.id === model.connectionId);
+  const choice = description ?? labeledSources(discovery?.connections ?? []).find(item => item.profile.id === model.connectionId);
   const sourceInfo = matchesCatalog(choice, catalog) ? choice : null;
   const sourceName = sourceLabel(sourceInfo, catalog);
   const notice = sourceInfo && sourceInfo.mode !== "server"

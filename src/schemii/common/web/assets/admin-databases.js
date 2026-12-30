@@ -2,29 +2,59 @@ import { element as el } from './dom.js';
 import { requestJson } from './http.js';
 import { button as btn, dangerButton, field, label } from './accounts-controls.js';
 import { count, paragraph, section } from './admin-components.js';
-import { POOL, rolesByUser } from './admin-data.js';
-import { directAccess, roleAiScopes, wrappingChoice } from './admin-access.js';
+import { POOL, canAssign, canTest, denied, rolesByUser, sourceDetail, testProfile } from './admin-data.js';
+import { accessPanel, directAccess, roleAiScopes, wrappingChoice } from './admin-access.js';
 import { scopeIdentity } from './admin-policy.js';
 import { reasoningLabel } from './ai-reasoning.js';
 import { confirmAction } from './confirmation.js';
 
 const API = '/api/v1/admin';
 
-export function databaseWorkspace({
-  users,
-  roles,
-  sources,
-  body,
-  page,
-  editor,
-  go,
-  removed,
-  roleSummary,
-  appNames,
-  signal,
-  readPolicies,
-}) {
-  function databasePage(connection) {
+// Only the managed login contract supports password edits and deletion here.
+export const loginProfile = ({ profile, mode, database }) => mode === 'server' &&
+  typeof profile.host === 'string' && Number.isInteger(profile.port) &&
+  typeof profile.username === 'string' && typeof profile.credentialStored === 'boolean' &&
+  profile.database === database && Number.isSafeInteger(profile.revision) && profile.revision > 0;
+
+export function databaseWorkspace(context) {
+  const {
+    users, roles, sources, body, page, editor, go, removed, roleSummary, appNames, signal, readPolicies, reload,
+  } = context;
+  function databasePage(source) {
+    const { profile: connection } = source;
+    const login = loginProfile(source);
+    const access = login ? null : accessPanel(context, connection, source);
+    page(connection.name, `${connection.backend} · ${sourceDetail(source)}`, login
+      ? btn('Edit database profile', () => go(`databases/${encodeURIComponent(connection.id)}/edit`))
+      : btn('Refresh', reload, false, 'refresh'));
+    body.prepend(btn('Databases', () => go('databases'), false, 'earlier'));
+    const testStatus = paragraph(source.available ? '' : 'Unavailable. You can review or revoke saved access.');
+    testStatus.setAttribute('role', 'status');
+    const test = canTest(source) ? btn('Test connection', async (event) => {
+      const trigger = event.currentTarget;
+      trigger.disabled = true;
+      testStatus.textContent = 'Testing connection…';
+      try {
+        await testProfile(source, signal);
+        testStatus.textContent = `Connected to ${login ? source.database : connection.name}.`;
+        if (access) access.grants.hidden = false;
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!login && denied(error)) return context.leaveAdministration(error.status);
+        testStatus.textContent = `Connection failed: ${error.message}`;
+        if (access) access.grants.hidden = true;
+      } finally {
+        trigger.disabled = false;
+      }
+    }) : null;
+    if (access) {
+      if (test || !source.available) body.append(section('Connection status', '', [test, testStatus]));
+      body.append(access.panel);
+      return;
+    }
+    body.append(section('Installation-owned credential',
+      `Credential ${connection.credentialStored ? 'stored' : 'missing'}. Database permissions and row policies apply to every user of this identity.`,
+      [test, testStatus]));
     const userNames = new Map(users.map(user => [user.id, user.display_name || user.username]));
     const memberships = rolesByUser(roles);
     const owner = connection.ownerId || connection.owner_id || POOL;
@@ -32,40 +62,6 @@ export function databaseWorkspace({
     const scopedRoles = roles.filter((role) => role.connections.some(grantsDb));
     const directUsers = users.filter((user) => directAccess(user).connections.some(grantsDb));
     const policyCells = [];
-    page(
-      connection.name,
-      `PostgreSQL · ${connection.database} · ${connection.username}@${connection.host}:${connection.port}`,
-      btn('Edit database profile', () => go(`databases/${encodeURIComponent(connection.id)}/edit`)),
-    );
-    body.prepend(btn('Databases', () => go('databases'), false, 'earlier'));
-    const testStatus = paragraph('');
-    testStatus.setAttribute('role', 'status');
-    body.append(
-      section(
-        'Installation-owned credential',
-        `Credential ${
-          connection.credentialStored ? 'stored' : 'missing'
-        }. PostgreSQL permissions and row policies apply to every user of this identity.`,
-        [
-          btn('Test connection', async (event) => {
-            const trigger = event.currentTarget;
-            trigger.disabled = true;
-            testStatus.textContent = 'Testing connection…';
-            try {
-              const result = await requestJson(`${API}/schemii-connections/${encodeURIComponent(connection.id)}/test`, {
-                method: 'POST',
-              });
-              testStatus.textContent = `Connected to ${result.database}.`;
-            } catch (error) {
-              testStatus.textContent = `Connection failed: ${error.message}`;
-            } finally {
-              trigger.disabled = false;
-            }
-          }),
-          testStatus,
-        ],
-      ),
-    );
     const table = el('table', { className: 'admin-access-table' });
     const head = el('tr');
     ['Access source', 'Apps & database use', 'Credential', 'AI policies', 'Manage'].forEach((text) =>
@@ -135,11 +131,11 @@ export function databaseWorkspace({
           rows.children.length
             ? el('div', { className: 'admin-table-wrap' }, [table])
             : paragraph('No roles or users have access yet.'),
-          el('div', { className: 'account-actions' }, [
+          canAssign(source) ? el('div', { className: 'account-actions' }, [
             btn('Create role for this database', () => go(`roles/new/${encodeURIComponent(connection.id)}`), true),
             btn('Assign a role to users', () => assignRole(connection, scopedRoles)),
             btn('Grant direct user access', () => chooseUser(connection, directUsers)),
-          ]),
+          ]) : paragraph('New grants are unavailable. Edit a role or user to reduce saved access.'),
         ],
       ),
     );

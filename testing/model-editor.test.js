@@ -30,7 +30,7 @@ test("manual and assisted creation, catalog reuse, reopen and delete", async t =
   assert(!api.calls.includes("GET /catalog"));
   await create();
   assert.deepEqual(api.calls.filter(call => /catalog|POST .models$/.test(call)), ["GET /catalog", "POST /models"]);
-  await expect($("#target")).toHaveText("Archive · SQLite · Snapshot · main");
+  await expect($("#target")).toHaveText("Archive · sqlite · Snapshot · main");
   await expect($("#limitations")).toContainText("Snapshot");
   await expect($(".sc-node-detail")).toBeHidden();
   if (process.env.SCHEMII_SCREENSHOTS) await page.screenshot({ path: `${process.env.SCHEMII_SCREENSHOTS}/source.png` });

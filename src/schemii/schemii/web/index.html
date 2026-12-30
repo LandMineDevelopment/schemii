@@ -59,7 +59,7 @@
         <nav class="top-actions" aria-label="Application actions">
           <div id="product-navigation"></div>
           <button class="ui-icon-button" id="new-workspace-button" type="button" data-ui-icon="add" title="New workspace" aria-label="New workspace"></button>
-          <button class="ui-icon-button" id="connections-button" type="button" data-ui-icon="database" title="PostgreSQL connections" aria-label="PostgreSQL connections"></button>
+          <button class="ui-icon-button" id="connections-button" type="button" data-ui-icon="database" title="Connections" aria-label="Connections" aria-haspopup="dialog"></button>
           <button class="ui-icon-button" id="workspaces-button" type="button" data-ui-icon="workspaces" title="Workspaces" aria-label="Workspaces"></button>
           <button class="ui-icon-button" id="refresh-catalog-button" type="button" data-ui-icon="refresh" title="Refresh live catalog" aria-label="Refresh live catalog"></button>
           <button class="ui-icon-button" id="save-layout-button" type="button" data-ui-icon="save" title="Save layout" aria-label="Save layout" disabled></button>
@@ -317,7 +317,7 @@
 
     <dialog class="ui-dialog manager-dialog" id="connections-dialog" aria-labelledby="connections-title">
       <div class="ui-dialog__shell">
-        <header class="ui-dialog__head"><div><small>PostgreSQL</small><h2 id="connections-title">Connections</h2><p>Connection profiles are saved by this server. Passwords are encrypted and never returned to the browser.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close connections"></button></header>
+        <header class="ui-dialog__head"><div><h2 id="connections-title">Connections</h2><p>Choose a connection to open a schema or diagram. Use New connection to save a PostgreSQL profile.</p></div><button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close connections"></button></header>
         <div class="dialog-toolbar"><span id="connections-count">Loading connections</span><button class="ui-icon-button compact" id="reload-connections-button" type="button" data-ui-icon="refresh" aria-label="Reload connections"></button><button class="ui-button compact primary" id="add-connection-button" type="button">New connection</button></div>
         <div class="manager-list" id="connections-list" aria-live="polite"></div>
         <div id="connections-status" role="status"></div>
@@ -381,8 +381,6 @@
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head">
           <h2 id="workspaces-title">Workspaces</h2>
-          <button class="ui-button compact" id="open-working" type="button" data-ui-icon-leading="rows" aria-haspopup="dialog" hidden>Working copies</button>
-          <button class="ui-button compact" id="open-snapshots" type="button" data-ui-icon-leading="database" aria-haspopup="dialog" hidden>File diagrams</button>
           <button class="ui-icon-button compact" type="button" data-ui-icon="close" data-close-dialog aria-label="Close workspaces"></button>
         </header>
         <div class="workspace-picker">
@@ -429,12 +427,12 @@
     <dialog class="ui-dialog" id="working-dialog" aria-labelledby="working-title">
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head">
-          <button class="ui-icon-button" id="working-back" type="button" data-ui-icon="earlier" aria-label="Back to working copies" hidden></button>
+          <button class="ui-icon-button" id="working-back" type="button" data-ui-icon="earlier" aria-label="Back to connections" hidden></button>
           <div>
-            <small id="working-access">SQLite</small>
+            <small id="working-access">Working copy</small>
             <h2 id="working-title" tabindex="-1">Working copies</h2>
           </div>
-          <button class="ui-icon-button" id="working-reload" type="button" data-ui-icon="refresh" aria-label="Refresh working copies"></button>
+          <button class="ui-icon-button" id="working-reload" type="button" data-ui-icon="refresh" aria-label="Refresh rows"></button>
           <button class="ui-icon-button" id="working-close" type="button" data-ui-icon="close" aria-label="Close working copies"></button>
         </header>
         <div id="working-content">
@@ -443,7 +441,6 @@
             <select id="working-table"></select>
           </div>
           <div id="working-status" role="status" aria-atomic="true"></div>
-          <div id="working-list" hidden></div>
           <div id="working-empty" class="workspace-empty" role="status" hidden>
             <strong>This table is empty</strong>
             <span>Choose another table or refresh to check for new rows.</span>
@@ -472,7 +469,7 @@
     <dialog class="ui-dialog" id="snapshot-dialog" aria-labelledby="snapshot-title snapshot-generation">
       <div class="ui-dialog__shell">
         <header class="ui-dialog__head">
-          <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to diagrams" hidden></button>
+          <button class="ui-icon-button" id="snapshot-back" type="button" data-ui-icon="earlier" aria-label="Back to workspaces" hidden></button>
           <div>
             <small id="snapshot-generation">Managed files</small>
             <h2 id="snapshot-title">Database diagrams</h2>
@@ -487,7 +484,6 @@
           <button class="ui-button compact" id="snapshot-compare" type="button" data-ui-icon-leading="refresh" hidden>Compare</button>
           <button class="ui-button compact primary" id="snapshot-save" type="button" data-ui-icon-leading="save" hidden>Save layout</button>
         </div>
-        <div class="manager-list" id="snapshot-list"></div>
         <section class="tables-workspace" id="snapshot-diagram" aria-label="Saved database diagram" hidden>
           <aside class="table-browser" id="snapshot-browser" aria-label="Object explorer" hidden>
             <header>

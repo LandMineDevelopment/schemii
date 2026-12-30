@@ -10,9 +10,15 @@ const assets = new URL('../src/schemii/common/web/assets/', import.meta.url);
 const id = prefix => prefix + '_' + 'a'.repeat(32);
 const notes = { id: id('work'), name: 'Notes', writableId: id('writable'), backend: 'sqlite' };
 const archive = { id: id('sqlite'), name: 'Archive', snapshotId: id('snapshot'), generation: 1, mode: 'read_only', backend: 'sqlite' };
-const pg = { id: id('pg'), name: 'Books', host: 'example', username: 'reader', database: 'books', port: 5432 };
+const pg = { id: id('pg'), name: 'Books', backend: 'postgresql', credentialStored: true,
+  host: 'example', username: 'reader', database: 'books', port: 5432 };
+const report = { id: id('file'), name: 'Archive', backend: 'duckdb', resourceId: id('resource'), generation: 2 };
 const profile = p => ({ ...p, revision: 1, ownerId: POOL, ownership: 'schemii' });
-const source = (item, mode) => ({ profile: profile(item), mode, available: true, actions: ['assign_role'] });
+const source = (item, mode) => ({
+  profile: profile(item), mode, available: true, actions: ['assign_role', 'test_connection'],
+  database: item.database || item.snapshotId || item.writableId || item.resourceId,
+  namespace: mode === 'server' ? null : 'main', generation: item.generation ? String(item.generation) : null,
+});
 const grant = p => ({ owner_id: POOL, connection_id: p.id, allow_authoring: true });
 const access = () => ({ capabilities: ['schemii:access'], connections: [], dashboards: [] });
 const user = name => ({ id: name, username: name, display_name: name, disabled: false, is_admin: false,
@@ -27,8 +33,9 @@ const directory = () => {
     connections: [grant(archive), { ...grant(notes), allow_row_updates: true }, grant(pg)] };
   return {
     accounts: [alex, manager], roles: [role], resources: { connections: [], dashboards: [] },
-    'schemii-connections': { connections: [profile(pg)] },
-    'schemii-connections/discovery': { connections: [source(notes, 'read_write'), source(pg, 'server'), source(archive, 'read_only')] },
+    'schemii-connections/discovery': { connections: [
+      source(notes, 'read_write'), source(pg, 'server'), source(archive, 'read_only'), source(report, 'read_only'),
+    ] },
     'schemii-snapshots': { snapshots: [profile(archive)] },
     'schemii-snapshots/available': { snapshots: [{ ...archive, label: archive.name }] },
     'schemii-working-copies': { workingCopies: [profile(notes)] },
@@ -75,6 +82,108 @@ async function mount(t, route, intercept = () => {}) {
     checkbox: name => page.getByRole('checkbox', { name, exact: true }),
   };
 }
+
+test('one database directory routes each profile directly and keeps other adapters out of login and SQLite management', async t => {
+  let wrongDatabase = true;
+  const { page, calls, button } = await mount(t, 'databases', (path, method) => {
+    if (method === 'POST' && path === `schemii-connections/${report.id}/test`) {
+      return { json: { ok: true, database: wrongDatabase ? 'unexpected' : report.resourceId } };
+    }
+  });
+  const rows = page.locator('.admin-directory-row');
+  await expect(rows).toHaveCount(4);
+  await expect(rows).toContainText([/sqlite.*Working copy/, /postgresql.*reader@example/, /sqlite.*generation 1/, /duckdb.*generation 2/]);
+  await expect(page.locator('[data-section=databases] span')).toHaveText('4');
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.SCHEMII_SCREENSHOTS) await page.screenshot({ path: `${process.env.SCHEMII_SCREENSHOTS}/databases-${width}.png`, fullPage: true });
+  }
+  const setup = page.locator('.admin-page-heading summary');
+  await setup.press('ArrowDown');
+  await expect(button('Add PostgreSQL profile')).toBeFocused();
+  await expect(button('Register SQLite snapshot')).toBeVisible();
+  await expect(button('Register SQLite working copy')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(setup).toBeFocused();
+  const search = page.getByLabel('Search databases');
+  await search.fill('duckdb');
+  await search.press('Tab');
+  await expect(button(/^Manage access to Archive.*duckdb/)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(button('Edit database profile')).toHaveCount(0);
+  await button('Test connection').click();
+  await expect(page.locator('.admin-content')).toContainText('Couldn’t verify');
+  await expect(button('Create role')).toBeHidden();
+  wrongDatabase = false;
+  await button('Test connection').click();
+  await expect(page.locator('.admin-content')).toContainText('Connected to');
+  await page.getByLabel('Role or user').selectOption({ label: 'Role · Auditors' });
+  await button('Review access').click();
+  await expect(page.getByRole('group', { name: /Archive.*duckdb/ })).toContainText('Archive');
+  await button('Cancel').click();
+  await expect(page.locator('.admin-page-heading')).toContainText('duckdb');
+  assert.equal(new URL(page.url()).hash, '#databases/' + report.id);
+  await page.goto(`https://admin.test/admin#databases/${report.id}/edit`);
+  await expect(page.locator('.admin-page-heading h2')).toHaveText('Record unavailable');
+  assert(!calls.some(call => /schemii-(snapshots|working-copies)|^GET schemii-connections\/(?!discovery)/.test(call)));
+  for (const [name, path] of [[/Notes/, 'working-copies/' + notes.id], [/Archive.*sqlite/, 'snapshots/' + archive.id], [/Books/, pg.id]]) {
+    await page.getByRole('link', { name: 'Databases' }).click();
+    await rows.filter({ hasText: name }).getByRole('button').click();
+    await expect(button('Test connection')).toBeVisible();
+    assert.equal(new URL(page.url()).hash, '#databases/' + path);
+  }
+  await button('Edit database profile').click();
+  await expect(page.getByLabel('PostgreSQL username')).toHaveValue('reader');
+});
+
+test('discovery retry keeps retired and restricted profiles available only for safe management', async t => {
+  let fail = true;
+  const { page, button } = await mount(t, 'databases', (key, method, data) => {
+    if (!key.endsWith('/discovery')) return;
+    if (fail) {
+      fail = false;
+      return { status: 503, json: { error: { message: 'Busy' } } };
+    }
+    const entries = data[key].connections;
+    entries.find(item => item.profile.id === archive.id).available = false;
+    entries.find(item => item.profile.id === report.id).actions = [];
+  });
+  await button('Retry lookup').click();
+  await expect(page.locator('.admin-directory-row', { hasText: 'duckdb' })).toContainText('No new grants');
+  await button(/^Manage access to Archive.*sqlite.*Unavailable/).click();
+  await expect(button('Edit role')).toBeVisible();
+  await expect(button('Create role')).toHaveCount(0);
+  await expect(button('Test connection')).toHaveCount(0);
+  await expect(button('Remove profile')).toBeDisabled();
+  await button('Edit role').click();
+  await expect(page.getByRole('group', { name: /Archive.*Unavailable/ })).toContainText('reduce or remove');
+  await expect(page.getByRole('group', { name: /duckdb/ })).toHaveCount(0);
+});
+
+test('role and direct grants use a single filter and distinguish duplicate profiles even with the same ID suffix', async t => {
+  const other = { ...report, id: 'file_' + 'b'.repeat(24) + report.id.slice(-8) };
+  const { page, button } = await mount(t, 'roles/audit', (key, method, data) => {
+    if (key.endsWith('/discovery')) return { json: { connections: [...data[key].connections, source(other, 'read_only')] } };
+  });
+  for (const route of ['roles/audit', 'users/alex']) {
+    if (route.startsWith('users')) await page.goto('https://admin.test/admin#' + route);
+    const search = page.getByLabel('Search profiles');
+    await expect(search).toHaveCount(1);
+    if (process.env.SCHEMII_SCREENSHOTS && route.startsWith('roles')) {
+      await page.screenshot({ path: `${process.env.SCHEMII_SCREENSHOTS}/role-profiles.png`, fullPage: true });
+    }
+    await search.fill('duckdb');
+    await expect(page.getByRole('group', { name: /duckdb/ })).toHaveCount(2);
+    await expect(page.getByRole('group', { name: new RegExp(report.id) })).toBeVisible();
+    await expect(page.getByRole('group', { name: new RegExp(other.id) })).toBeVisible();
+    await search.fill('postgresql');
+    await search.press('Enter');
+    await expect(page.getByRole('group', { name: /Books.*postgresql/ })).toBeVisible();
+    await expect(page.getByRole('group', { name: /duckdb/ })).toHaveCount(0);
+    await expect(button(route.startsWith('roles') ? 'Save role' : 'Save user')).toBeDisabled();
+  }
+});
 
 test('a failed refresh can verify a committed save without replaying it', async t => {
   let fail = false;

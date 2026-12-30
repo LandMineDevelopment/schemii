@@ -45,7 +45,6 @@
 #working-empty { flex: 1; gap: 6px; padding: 20px; text-align: center; line-height: 1.5; }
 #working-empty strong { font-size: 16px; color: var(--text); }
 #working-status code, .working-pending code { color: var(--muted); font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere; }
-#working-list { padding: 4px 12px; overflow: auto; }
 .working-pending { grid-column: 1 / -1; padding: 0; justify-content: space-between; flex-wrap: wrap; }
 #working-grid { flex: 1 0 120px; }
 #working-grid :is(th, td) { vertical-align: middle; }
@@ -104,7 +103,6 @@
   #working-dialog .ui-dialog__head, #working-toolbar, #working-status { padding: 6px 10px; }
   #working-title { font-size: 16px; }
   #working-access { letter-spacing: .04em; }
-  #working-dialog .workspace-row { grid-template-columns: auto minmax(0, 1fr) auto; }
   #working-status summary { padding-block: 11px; }
   #working-grid thead small { display: block; margin-left: 0; }
   #working-grid tbody th .ui-button { min-width: 44px; }

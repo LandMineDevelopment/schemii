@@ -29,10 +29,10 @@ const createScene = `<div class="smq-stage smq-stage-create">
   ${topbar()}<div class="smq-workbench smq-empty"><div class="smq-empty-note">Choose a saved model or create one</div><div class="smq-created-graph">${graph()}</div></div>${toolbar()}
   <div class="smq-library-shade"></div><section class="smq-library">
     <header><strong>Semantic models</strong>${iconButton('close', 'Close model library')}</header>
-    <div class="smq-library-content"><div class="smq-library-hint">No saved models yet. Create one from an existing PostgreSQL connection.</div>
+    <div class="smq-library-content"><div class="smq-library-hint">No saved models yet. Create one from a saved connection.</div>
       <div class="smq-create-form"><h3>Create a model</h3>
         <label>Model name <span class="smq-input smq-model-name" data-quick-start-target="model-name"><i>Organization model</i><b>Orders model</b></span></label>
-        <label>Connection <span class="smq-input smq-select smq-connection" data-quick-start-target="source-connection"><i>Choose connection</i><b>Bookstore DB · schemii_test</b></span></label>
+        <label>Connection <span class="smq-input smq-select smq-connection" data-quick-start-target="source-connection"><i>Choose connection</i><b>Bookstore DB · postgresql · schemii_test</b></span></label>
         <label class="smq-schema-field">Source schema <span class="smq-input smq-select smq-schema" data-quick-start-target="source-schema"><i>Choose schema</i><b>bookstore</b></span></label>
         <button class="smq-primary smq-create" type="button" data-quick-start-target="create-model">Create model</button>
       </div>
@@ -40,7 +40,7 @@ const createScene = `<div class="smq-stage smq-stage-create">
   </section></div>`;
 
 const modelScene = `<div class="smq-stage smq-stage-model">
-  ${topbar('Orders model', 'Bookstore DB · schemii_test.bookstore')}
+  ${topbar('Orders model', 'Bookstore DB · postgresql · schemii_test · bookstore')}
   <div class="smq-workbench">${graph('orders-node')}
     <aside class="smq-inspector">${inspectorHeader('Model')}
       <div class="smq-pane smq-pane-model"><div class="smq-model-start"><strong>Starting object</strong><label>Start from<span class="smq-input smq-select smq-model-root" data-quick-start-target="model-start"><i>customers</i><b>orders</b></span></label></div><p>Choose the starting table and relationship paths here.</p><section><strong>Connections <em>1</em></strong><small>Toggle each connection independently.</small><div class="smq-connection-row"><span class="smq-connection-toggle" data-quick-start-target="connection-toggle">✓</span><span>orders.customer_id → customers.id</span></div></section></div>
@@ -51,7 +51,7 @@ const modelScene = `<div class="smq-stage smq-stage-model">
   </div>${toolbar('Draft unchanged')}</div>`;
 
 const filterScene = `<div class="smq-stage smq-stage-filter">
-  ${topbar('Orders model', 'Bookstore DB · schemii_test.bookstore')}
+  ${topbar('Orders model', 'Bookstore DB · postgresql · schemii_test · bookstore')}
   <div class="smq-workbench">${graph()}
     <aside class="smq-inspector">${inspectorHeader('Filters')}
       <div class="smq-pane smq-pane-model"><p>Choose the starting table and relationship paths here.</p><section><strong>Connections · 1</strong></section></div>
@@ -65,7 +65,7 @@ const filterScene = `<div class="smq-stage smq-stage-filter">
   </section><div class="smq-saved-badge">Saved model · filter ready for preview</div></div>`;
 
 const previewScene = `<div class="smq-stage smq-stage-preview">
-  ${topbar('Orders model', 'Bookstore DB · schemii_test.bookstore')}
+  ${topbar('Orders model', 'Bookstore DB · postgresql · schemii_test · bookstore')}
   <div class="smq-workbench smq-preview-workbench">${graph()}
     <aside class="smq-inspector">${inspectorHeader('Explore')}
       <div class="smq-pane smq-pane-model"><p>Choose the starting table and relationship paths here.</p><section><strong>Connections · 1</strong></section></div>
@@ -85,8 +85,8 @@ export const guide = {
   steps: [
     {
       title: 'Create a semantic model',
-      text: 'Open the model library from the folder button in the top bar. Enter a model name, choose an existing PostgreSQL connection, choose its source schema, then create the model. Schemoo imports its visible tables and relationships.',
-      tip: 'Use the Bookstore DB connection and bookstore schema from the Schemii guide, or your own PostgreSQL source.',
+      text: 'Open the model library from the folder button in the top bar. Enter a model name, choose a saved connection and select a schema if prompted. Review the visible tables and fields, then create the model.',
+      tip: 'Use the Bookstore DB connection and bookstore schema from the Schemii guide, or choose any source available for modeling.',
       scene: createScene,
       states: ['library', 'named', 'connection', 'schema', 'created'],
       actions: [
@@ -97,7 +97,7 @@ export const guide = {
         { target: 'create-model', caption: 'Create the model', state: 'created' },
       ],
       idleText: 'Watch a model get created from a saved connection.',
-      staticText: 'Open models → name → connection → schema → Create model.',
+      staticText: 'Open models → name → connection → schema if prompted → review fields → Create model.',
       completeText: 'The imported model opens on the canvas.',
     },
     {

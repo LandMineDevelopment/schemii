@@ -1,6 +1,7 @@
 import { ApiError, requestJson } from "#common/http.js";
 import { element, emptyPanel, errorPanel, replace } from "#common/dom.js";
 import { closeDetailsMenus } from "#common/ui.js";
+import { sourceDescriptions } from "./workspace-sources.js";
 import { connectionCard } from "./connection-card.js";
 import { createLatestRequestController } from "./request-coordinator.js";
 import { renderDependencyTreeBranch } from "./workspace-impact.js";
@@ -11,7 +12,7 @@ export function createConnectionManager({
   api, state, elements, connectionById, stateCard, openDialog, askConfirmation,
   showToast, errorToast, flushLayoutBeforeTransition, invalidateActiveCatalog,
   loadActiveDesign, openWorkspace, deleteWorkspaceRecord,
-  renderWorkspaceConnectionOptions, renderSqlTarget,
+  renderWorkspaceConnectionOptions, renderSqlTarget, openWorkspaces, working,
 }) {
   const local = {
     connectionsLoading: true,
@@ -48,6 +49,7 @@ export function createConnectionManager({
       const previousActiveConnection = activeConnectionId ? previousConnections.get(activeConnectionId) : null;
       const activeConnection = activeConnectionId ? connections.find(connection => connection.id === activeConnectionId) : null;
       state.connections = connections;
+      local.actorId = discovery.actorId;
       for (const connection of connections) {
         if (previousConnections.get(connection.id)?.revision !== connection.revision) local.connectionTests.delete(connection.id);
       }
@@ -76,8 +78,16 @@ export function createConnectionManager({
 
   function openConnections() {
     closeDetailsMenus();
-    renderConnections();
     openDialog(elements.connectionsDialog);
+    if (local.connectionsLoading || elements.workspacesDialog.open) renderConnections();
+    else void loadConnections();
+  }
+
+  function chooseConnection(connection) {
+    if (!elements.connectionsDialog.open || document.hidden || local.connectionsLoading || local.connectionsError
+        || !connection.canInspect || connectionById(connection.id) !== connection) return;
+    elements.connectionsDialog.close();
+    openWorkspaces({ connection, discovery: { actorId: local.actorId, connections: state.connections } });
   }
 
   function confirmChange(message) {
@@ -88,6 +98,7 @@ export function createConnectionManager({
   function renderConnections() {
     profileControls.clear();
     replace(elements.connectionsList);
+    if (!elements.connectionsDialog.open) return;
     if (local.connectionsLoading) {
       elements.connectionsCount.textContent = "Loading connections";
       elements.connectionsList.append(stateCard("…", "Loading connections", "Waiting for the active connections API.", null, null, true));
@@ -98,18 +109,20 @@ export function createConnectionManager({
       elements.connectionsList.append(errorPanel(local.connectionsError, { retryLabel: "Retry", onRetry: loadConnections }));
       return;
     }
-    const servers = state.connections.filter(item => item.mode === "server");
-    elements.connectionsCount.textContent = `${servers.length} ${servers.length === 1 ? "connection" : "connections"}`;
-    if (!servers.length) {
-      elements.connectionsList.append(emptyPanel("PG", "No connections", "Choose New connection to save a PostgreSQL profile."));
+    const { connections } = state;
+    elements.connectionsCount.textContent = `${connections.length} ${connections.length === 1 ? "connection" : "connections"}`;
+    if (!connections.length) {
+      elements.connectionsList.append(emptyPanel("+", "No connections", "Add a connection or ask for access to an existing one."));
       return;
     }
-    for (const connection of servers) {
+    const labels = sourceDescriptions(connections);
+    for (const connection of connections) {
       const controls = connectionCard(connection, {
+        label: labels.get(connection.id), onOpen: chooseConnection, working,
         onTest: testConnection, onEdit: openConnectionEditor, onDelete: loadConnectionDeletionImpact,
       });
-      profileControls.set(connection.id, controls);
-      controls.renderTest(local.connectionTests.get(connection.id));
+      if (controls.renderTest) profileControls.set(connection.id, controls);
+      controls.renderTest?.(local.connectionTests.get(connection.id));
       elements.connectionsList.append(controls.card);
     }
   }
@@ -225,7 +238,7 @@ export function createConnectionManager({
     replace(elements.connectionFormStatus, element("span", { text: "Reloading connection metadata…" }));
     try {
       const discovery = await loadConnections();
-      const connection = discovery?.connections.find(item => item.mode === "server" && item.id === connectionId);
+      const connection = discovery?.connections.find(item => item.mode === "server" && item.ownership === "user" && item.id === connectionId);
       if (!connection) throw local.connectionsError || new Error("The connection is no longer available. Close this editor to refresh.");
       if (editorGeneration === local.connectionEditorGeneration && local.connectionEditorId === connectionId) fillConnectionForm(connection);
     } catch (error) {
@@ -261,12 +274,7 @@ export function createConnectionManager({
       ? `Deleting this profile removes its encrypted credential and Schemii connection metadata. It never changes the PostgreSQL database.${impact?.dependencies.length ? " Select a workspace to open it, or use its trash action to delete it directly." : ""}`
       : "Review the resources retaining this connection.";
     elements.refreshConnectionImpact.disabled = local.connectionDeletionLoading || !connection;
-    elements.deleteReviewedConnection.disabled = (
-      local.connectionDeletionLoading
-      || !impact
-      || !impact.canDelete
-      || Boolean(local.connectionDeletionError)
-    );
+    elements.deleteReviewedConnection.disabled = local.connectionDeletionLoading || !impact?.canDelete || Boolean(local.connectionDeletionError);
 
     if (local.connectionDeletionLoading) {
       elements.connectionImpactList.append(stateCard("…", "Checking dependencies", "The server is reading the current connection and workspace lifecycle state.", null, null, true));
@@ -440,7 +448,12 @@ export function createConnectionManager({
     }
   }
 
-  listen(elements.connectionsDialog, "close", () => { elements.connectionsStatus.textContent = ""; });
+  listen(elements.connectionsDialog, "close", () => {
+    if (!elements.connectionsDialog.open) { elements.connectionsStatus.textContent = ""; renderConnections(); }
+  });
+  listen(document, "visibilitychange", () => {
+    if (!document.hidden && elements.connectionsDialog.open && !elements.workspacesDialog.open && !working.isOpen) void loadConnections();
+  });
   listen(elements.connectionImpactDialog, "close", () => {
     local.connectionDeletionGeneration += 1;
     local.connectionDeletionTarget = null;
@@ -468,7 +481,6 @@ export function createConnectionManager({
   listen(elements.removeCredential, "change", () => {
     if (elements.removeCredential.checked) elements.connectionPassword.value = "";
   });
-
 
   return {
     loadConnections, renderConnections, openConnections,

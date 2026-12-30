@@ -1,3 +1,4 @@
+import { publicText, serverAddress } from "#common/source-identity.js";
 import { validDiagramProfile } from "./workspace-state.js";
 
 export function publicConnection(value) {
@@ -49,12 +50,15 @@ function workspaceSource({ profile, database, namespace, mode, available, action
     canBrowse, allowRowUpdates: canBrowse && permits("update_row"), canCheckOutcome: canCheckOutcome === true };
 }
 
+// Pending save receipts remain checkable even when a working copy is offline.
+export function hasWorkingData(item) {
+  return item.mode === "read_write" && typeof item.actorId === "string" && Boolean(item.actorId)
+    && (item.canBrowse || item.canCheckOutcome);
+}
+
 export function workspaceDiscovery({ actorId, connections: descriptions }) {
   const connections = descriptions.map(item => workspaceSource(item, actorId)).filter(Boolean);
-  // Pending save receipts remain checkable even when a working copy is offline.
-  const working = typeof actorId === "string" && actorId
-    ? connections.filter(item => item.mode === "read_write" && (item.canBrowse || item.canCheckOutcome)) : [];
-  return { actorId, connections, working };
+  return { actorId, connections, working: connections.filter(hasWorkingData) };
 }
 
 export function sourceCaption({ backend, mode, generation }) {
@@ -67,20 +71,6 @@ export function sourceCount(items) {
   const unavailable = items.filter(item => !item.canInspect).length;
   const total = `${items.length} saved ${items.length === 1 ? "connection" : "connections"}`;
   return unavailable ? `${total} · ${unavailable} unavailable` : total;
-}
-
-// A saved host is user input. Accept simple hostnames and IP literals, never parse a DSN for display.
-export function serverAddress({ host, port }) {
-  const literal = typeof host === "string" && (/^[\w.-]+$/.test(host) || /^\[?[0-9a-f:]*:[0-9a-f:]+\]?$/i.test(host));
-  return literal && (Number.isInteger(port) ? `${host}:${port}` : host);
-}
-
-function serverSource(profile) {
-  return [serverAddress(profile), publicText(profile.database)].filter(Boolean).join(" · ") || "Server";
-}
-
-export function publicText(value) {
-  return typeof value === "string" && !/[\p{C}\\=]|:\S|\S@\S|^\/|\/\//u.test(value) ? value : "";
 }
 
 const shortReference = id => id.length > 16 ? `…${id.slice(-8)}` : id;
@@ -96,14 +86,16 @@ export function sourceDescriptions(connections) {
   for (const profile of connections) {
     const name = publicText(profile.name) || "Saved connection";
     const engine = profile.backend;
-    const source = profile.mode === "server" ? serverSource(profile) : fileSource(profile);
+    const server = profile.mode === "server";
+    const address = server && serverAddress(profile);
+    const source = server ? [address, publicText(profile.database)].filter(Boolean).join(" · ") || "Server" : fileSource(profile);
     const key = [name, engine, source].join("\n").replace(/\s+/g, " ").toLowerCase();
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(profile.id);
     const reason = !profile.available ? "Unavailable" : !profile.canInspect ? "No schema access" : "";
     const action = reason || (profile.mode === "server" ? "Choose schema"
       : profile.mode === "read_only" ? "Open snapshot diagram" : "Open diagram");
-    labels.set(profile.id, { name, engine, source, reason, action });
+    labels.set(profile.id, { name, engine, source, address, reason, action });
   }
   // Only disambiguate otherwise identical rows. Never rely on a unique ID suffix.
   for (const ids of groups.values()) {

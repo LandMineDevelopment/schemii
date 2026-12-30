@@ -2,7 +2,7 @@ import { requestJson } from "#common/http.js";
 import { element } from "#common/dom.js";
 
 // Dependency review is advisory; DELETE checks again atomically on the server.
-export function confirmModelDeletion(model) {
+export function confirmModelDeletion(model, source) {
   const previousFocus = document.activeElement;
   const path = `/api/v1/schemoo/models/${encodeURIComponent(model.id)}`;
   const controller = new AbortController();
@@ -14,7 +14,7 @@ export function confirmModelDeletion(model) {
   const confirm = element("button", { type: "button", className: "ui-button ui-confirmation__submit", text: "Delete model" });
   confirm.disabled = true;
   const body = element("div", { className: "ui-confirmation__body" }, [
-    element("p", { text: `Are you sure you want to delete “${model.name}”?` }),
+    element("p", { text: `Delete “${model.name}” from ${source}?` }),
     element("p", { className: "hint", text: "This permanently deletes the saved model, its layout, and saved previews. Your source tables and data stay unchanged. This cannot be undone." }),
     status, dependents, error,
   ]);

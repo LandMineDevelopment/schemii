@@ -1,8 +1,7 @@
 import { element, replace } from "#common/dom.js";
-import { createIconElement } from "#common/ui.js";
 import { discoverConnections, workingApi } from "./api.js";
 import { createLatestRequestController } from "./request-coordinator.js";
-import { sourceLabels } from "./workspace-state.js";
+import { hasWorkingData } from "./workspace-sources.js";
 import { editableField, readOnlyField, workingRowError } from "./working-fields.js";
 import { renderSnapshotPage, validInteger } from "./snapshot-results.js";
 
@@ -42,10 +41,7 @@ function receipts(copy) {
 
 export function bindWorkingData({ openDialog, askConfirmation }) {
   const get = id => document.getElementById(`working-${id}`);
-  const manager = document.getElementById("workspaces-dialog");
-  const entry = document.getElementById("open-working");
   const dialog = get("dialog");
-  const list = get("list");
   const grid = get("grid");
   const selector = get("table");
   const status = get("status");
@@ -79,20 +75,19 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     saving = false;
     if (!copy) replace(selector);
     replace(status);
-    replace(list);
     replace(grid);
     replace(fields);
     replace(get("current"));
     get("heading").textContent = row ? `${row.table} · Key ${row.key.value}` : "";
     get("title").textContent = copy?.name ?? "Working copies";
-    get("access").textContent = copy ? `SQLite · ${access(copy)}` : "SQLite";
-    get("back").hidden = !copy;
-    get("back").title = get("back").ariaLabel = row && selector.length ? "Back to rows" : "Back to working copies";
+    get("access").textContent = copy ? `${copy.backend} · ${access(copy)}` : "Working copy";
+    get("back").hidden = get("reload").hidden = !copy;
+    get("back").title = get("back").ariaLabel = row && selector.length ? "Back to rows" : "Back to connections";
     get("reload").title = get("reload").ariaLabel = row ? "Reload row" : copy ? "Refresh rows" : "Refresh working copies";
     get("close").disabled = get("back").disabled = get("reload").disabled = false;
     get("record").hidden = get("actions").hidden = !row;
     get("toolbar").hidden = !copy || !!row || !selector.length;
-    get("empty").hidden = get("paging").hidden = grid.hidden = list.hidden = save.hidden = true;
+    get("empty").hidden = get("paging").hidden = grid.hidden = save.hidden = true;
     get("cancel").disabled = false;
     get("cancel").textContent = "Back";
     get("count").textContent = get("range").textContent = "";
@@ -102,7 +97,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
 
   function revoke() {
     clear();
-    message("Access changed. Reload your available working copies.", refresh, "Reload");
+    message("Access changed. Close this view and reload connections.", close, "Back to connections");
     get("title").focus();
   }
 
@@ -120,53 +115,53 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     }
   }
 
-  const refresh = () => loadCopies();
-  function loadCopies(sources) {
-    if (ended) return;
-    screen();
-    message("Loading working copies…");
-    entry.hidden = !dialog.open;
-    return run(signal => sources ?? discoverConnections({ signal }), discovery => {
-      if (!discovery) throw new Error("Working copies unavailable");
-      list.hidden = false;
-      message("");
-      const label = sourceLabels(discovery.working);
-      for (const item of discovery.working) {
-        let pending = [];
-        try { if (item.canCheckOutcome) pending = receipts(item); }
-        catch { message("Browser storage is unavailable. You can browse but cannot save."); }
-        if (!item.canBrowse && !pending.length) continue;
-        const title = label(item);
-        const icon = createIconElement("database");
-        icon.classList.add("ui-leading-icon");
-        const card = element("article", { className: "workspace-row" }, [
-          icon, element("div", { className: "workspace-summary" }, [
-            element("strong", { text: title }), element("span", { text: access(item) }),
-          ]),
-        ]);
-        if (item.canBrowse) {
-          const open = action("Browse", () => openCopy(item));
-          open.ariaLabel = `Browse ${title}`;
-          card.append(open);
-        }
-        for (const receipt of pending) {
-          const check = action("Check outcome", () => {
-            screen(item, { table: receipt.table, key: receipt.key });
-            resolveSave(receipt.operationId);
-          });
-          card.append(element("div", { className: "working-pending" }, [
+  // Keep recovery next to the exact actor and revision that issued the save.
+  // The row browser owns its own mutable grants, separate from discovery.
+  function actions(item, label) {
+    if (ended || !hasWorkingData(item)) return null;
+    const target = [label.name, label.engine, label.source].join(", ");
+    const controls = element("div", { className: "working-controls" });
+    const pending = element("div");
+    function show(receipt) {
+      if (ended || dialog.open || document.hidden || !controls.isConnected) return;
+      openDialog(dialog);
+      if (item.canCheckOutcome) dialog.addEventListener("close", updatePending, { once: true });
+      get("title").focus();
+      const selected = { ...item, name: label.name };
+      if (!receipt) return openCopy(selected);
+      screen(selected, { table: receipt.table, key: receipt.key });
+      resolveSave(receipt.operationId);
+    }
+    if (item.canBrowse) {
+      const browseRows = action("Browse rows", () => show());
+      browseRows.setAttribute("aria-label", `Browse rows in ${target}, ${access(item)}`);
+      browseRows.setAttribute("aria-haspopup", "dialog");
+      controls.append(element("small", { text: access(item) }), browseRows);
+    }
+    function updatePending() {
+      const restore = pending.contains(document.activeElement);
+      replace(pending);
+      if (ended) return;
+      try {
+        for (const receipt of receipts(item)) {
+          const check = action("Check outcome", () => show(receipt));
+          check.setAttribute("aria-label", `Check outcome of save ${receipt.operationId} in ${target}`);
+          check.setAttribute("aria-haspopup", "dialog");
+          pending.append(element("div", { className: "working-pending" }, [
             element("code", { text: `Save · ${receipt.operationId}` }), check,
           ]));
         }
-        list.append(card);
+      } catch {
+        pending.append(element("small", { text: "Enable browser storage to save or check outcomes." }));
       }
-      entry.hidden = !list.childElementCount && !dialog.open;
-      if (!list.childElementCount) message("No working copies are shared with you.");
-      if (dialog.open) get("title").focus();
-    }, () => {
-      entry.hidden = false;
-      message("Working copies unavailable.", refresh);
-    });
+      controls.hidden = !item.canBrowse && !pending.childElementCount;
+      if (restore) (controls.querySelector("button") || controls.closest("dialog")?.querySelector("button"))?.focus();
+    }
+    if (item.canCheckOutcome) {
+      controls.append(pending);
+      updatePending();
+    }
+    return controls;
   }
 
   function openCopy(item) {
@@ -176,6 +171,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     message("Loading tables…");
     run(signal => workingApi.catalog(copy, signal), ({ tables, allowRowUpdates }) => {
       copy.allowRowUpdates &&= allowRowUpdates;
+      get("access").textContent = `${copy.backend} · ${access(copy)}`;
       if (!tables.length) return message("This working copy has no tables to browse.");
       replace(selector, ...tables.map(name => new Option(name, name)));
       browse(0);
@@ -190,7 +186,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     message("Loading rows…");
     run(signal => workingApi.browse(copy, { table, offset, limit: pageSize }, signal), page => {
       copy.allowRowUpdates &&= page.allowRowUpdates;
-      get("access").textContent = `SQLite · ${access(copy)}`;
+      get("access").textContent = `${copy.backend} · ${access(copy)}`;
       const editable = copy.allowRowUpdates && Number.isInteger(page.keyIndex) && !page.readOnlyReason;
       let target;
       function rowAction(row, index) {
@@ -315,7 +311,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
       get("count").textContent = "";
     } else if (!uncertain) forget(operationId);
     if (original && !fields.disabled) return save.focus();
-    if (!original) get("cancel").textContent = selector.length ? "Back to rows" : "Back to copies";
+    if (!original) get("cancel").textContent = selector.length ? "Back to rows" : "Back to connections";
     get("record").scrollTop = 0;
     get("heading").focus();
     if (copy.allowRowUpdates) refreshValues(committed ? operationId : null);
@@ -339,7 +335,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     if (!changes.size) return callback();
     confirming = true;
     askConfirmation({
-      title: "Discard row changes?", message: "Your draft will be cleared. Any pending save can still be checked from Working copies.",
+      title: "Discard row changes?", message: "Your draft will be cleared. You can still check pending saves on this connection.",
       label: "Discard changes", cancelLabel: "Keep editing",
       onCancel() { confirming = false; },
       callback() { confirming = false; callback(); },
@@ -347,7 +343,8 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
   }
 
   function back() {
-    leave(() => locator && selector.length ? browse(offset, locator.key.value) : refresh());
+    if (locator && selector.length) leave(() => browse(offset, locator.key.value));
+    else close();
   }
 
   function close() {
@@ -362,10 +359,7 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     const check = get("check");
     check.hidden = !dialog.open || !copy;
     get("content").hidden = !check.hidden;
-    if (check.hidden) {
-      if (dialog.open && !document.hidden) refresh();
-      return;
-    }
+    if (check.hidden) return;
     replace(check, "Checking access…");
     if (document.hidden) return;
     const request = verification.begin();
@@ -397,16 +391,11 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
 
   function endSession() {
     ended = true;
+    for (const controls of document.querySelectorAll(".working-controls")) controls.remove();
     clear();
-    entry.hidden = true;
     dialog.close();
   }
 
-  entry.addEventListener("click", () => {
-    if (ended) return;
-    openDialog(dialog);
-    get("title").focus();
-  });
   selector.addEventListener("change", () => browse(0));
   get("previous").addEventListener("click", () => browse(offset - pageSize));
   get("next").addEventListener("click", () => browse(offset + pageSize));
@@ -415,7 +404,6 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     else if (locator) edit(locator);
     else if (selector.length) browse(offset);
     else if (copy) openCopy(copy);
-    else refresh();
   }));
   save.addEventListener("click", submit);
   get("cancel").addEventListener("click", back);
@@ -432,19 +420,13 @@ export function bindWorkingData({ openDialog, askConfirmation }) {
     if (locator) back();
     else close();
   });
-  dialog.addEventListener("close", () => {
-    if (dialog.open) return;
-    if (!manager.open || document.hidden) clear();
-    else if (list.hidden) refresh();
-  });
-  manager.addEventListener("close", () => { if (!manager.open && !dialog.open) clear(); });
+  dialog.addEventListener("close", () => { if (!dialog.open) clear(); });
   document.addEventListener("visibilitychange", checkAccess);
   window.addEventListener("schemii:sessionchange", endSession);
   window.addEventListener("schemii:logout", endSession);
   window.addEventListener("pagehide", () => { clear(); dialog.close(); });
   return {
-    refresh(sources) { if (!dialog.open) return loadCopies(sources); },
-    close,
+    actions, close,
     get isOpen() { return dialog.open; },
     get hasDraft() { return changes.size > 0; },
   };

@@ -35,7 +35,7 @@ export function workspaceElements() {
     "catalog-stats", "views-list", "views-search", "view-detail", "browse-views-tool",
     "create-view-tool", "views-source-label",
 
-    "connections-dialog", "connections-count", "connections-list", "connections-status",
+    "workspaces-dialog", "connections-dialog", "connections-count", "connections-list", "connections-status",
     "reload-connections-button", "add-connection-button", "connection-editor-dialog", "connection-form",
     "connection-editor-title", "connection-editor-copy", "connection-name", "connection-host",
     "connection-port", "connection-database", "connection-username", "connection-password",
