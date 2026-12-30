@@ -193,6 +193,7 @@ test('insufficient impact, competing writes and permission changes cannot advanc
       return ok({ ...response, dashboardCoverage: coverage });
     }
     if (path.endsWith('/parameter-values')) {
+      if (dashboard.optionalFilters.includes('extra')) return ok({ rows: [[12]] });
       lookups++;
       return route.fulfill({ status: 403, json: { error: { code: 'report_parameter_forbidden' } } });
     }
@@ -236,10 +237,21 @@ test('insufficient impact, competing writes and permission changes cannot advanc
     await save.press('Enter');
     await expect(alert).toContainText('Refresh before updating');
     assert.equal(writes, 1);
+    page.once('dialog', dialog => dialog.accept());
     await page.keyboard.press('Escape');
+    await expect(review).toHaveCount(0);
+    dashboard.optionalFilters = ['extra'];
     await page.reload();
     await update.press('Enter');
     await expect(save).toBeVisible();
+    await review.getByText('Dashboard filters', { exact: true }).click();
+    await input.press('ArrowDown');
+    await page.getByRole('option', { name: '12', exact: true }).click();
+    let warning;
+    page.once('dialog', dialog => { warning = dialog.message(); return dialog.dismiss(); });
+    await review.getByRole('button', { name: 'Cancel' }).click();
+    assert.equal(warning, 'Discard your dashboard repairs?');
+    await expect(review).toBeVisible();
     edit = false;
     await save.press('Enter');
     await expect(review).toHaveCount(0);

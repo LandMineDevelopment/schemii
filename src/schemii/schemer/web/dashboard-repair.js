@@ -22,7 +22,7 @@ function confirmLosses(losses, name) {
   ]);
 }
 
-function dashboardFilters(draft, model, catalog, onLoadDomain) {
+function dashboardFilters(draft, model, catalog, onLoadDomain, changed) {
   const { scopes } = model.definition;
   const offered = scopes.filter(scope => scope.requirement === 'optional');
   const values = element('div', { className: 'repair-values' }), choices = element('div', { className: 'repair-choices' });
@@ -37,7 +37,7 @@ function dashboardFilters(draft, model, catalog, onLoadDomain) {
     values.replaceChildren();
     if (slicers.scopes.length) renderParameterValues(values, {
       draft: slicers, catalog, force: true, optionalSelectionLabel: 'Activate', onLoadDomain,
-      onChange: () => { draft.selections = slicers.selections; },
+      onChange: () => { draft.selections = slicers.selections; changed(); },
     });
   }
   for (const { id, label } of offered) {
@@ -189,7 +189,7 @@ export async function openDashboardRepair({ dashboard, model, catalog, selection
     if (draft.messages.length) content.append(list(draft.messages));
     if (draft.losses.length) content.append(confirmLosses(draft.losses, dashboard.name));
     if (model.definition.scopes.some(scope => scope.kind === 'required' || scope.requirement === 'optional')) {
-      content.append(dashboardFilters(draft, model, catalog, onLoadDomain));
+      content.append(dashboardFilters(draft, model, catalog, onLoadDomain, () => { dirty = true; }));
     }
     content.append(tiles);
     renderTiles();
