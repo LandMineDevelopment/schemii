@@ -69,6 +69,7 @@ class ObjectDependencies:
     types: set[str] = field(default_factory=set)
     relations: set[str] = field(default_factory=set)
     routines: set[str] = field(default_factory=set)
+    external_routine: bool = False
     external: set[str] = field(default_factory=set)
     unsupported: str | None = None
     ambiguous: str | None = None
@@ -110,9 +111,12 @@ class Dependencies:
         for routine in content.functions:
             if routine.kind == "function":
                 self._routines.setdefault(routine.name, set()).add(routine.id)
+        # Already qualified calls still have prerequisites, but only bare
+        # references need a destination prefix during SQL rendering.
+        self.trigger_targets: dict[str, str] = {}
         self.local_trigger_calls: set[str] = set()
         self._trigger_functions = {
-            f.name for f in content.functions if not f.identity_arguments
+            f.name: f for f in content.functions if not f.identity_arguments
         }
         self._declarations: dict[
             tuple[type, str],
@@ -154,6 +158,10 @@ class Dependencies:
         for parts in refs.routine_calls:
             if len(parts) == 1 or parts[:-1] == (self.namespace,):
                 uses.routines.update(self._routines.get(parts[-1], ()))
+                if len(parts) == 1 or parts[-1] in self.names.calls:
+                    continue
+            if parts[:-1] != ("pg_catalog",):
+                uses.external_routine = True
         bare = refs.bare_calls & self.names.calls
         bare.update(p[0] for p in refs.types if len(p) == 1 and p[0] in self.names.types)
         if bare:
@@ -323,11 +331,17 @@ class Dependencies:
                 and not statement.relation.schemaname
                 and statement.relation.relname == item.relation_name
             )
-            if (
-                len(statement.funcname) == 1
-                and statement.funcname[0].sval in self._trigger_functions
-            ):
-                self.local_trigger_calls.add(item.id)
+            parts = tuple(part.sval for part in statement.funcname)
+            target = self._trigger_functions.get(parts[-1])
+            if target and (len(parts) == 1 or parts[:-1] == (self.namespace,)):
+                if target.kind != "function" or (target.return_type or "").lower() != "trigger":
+                    raise DesignValidationError(
+                        f"Cannot create {path}. Its function must return trigger.",
+                        details={"object": path, "code": "unsupported_dependency"},
+                    )
+                self.trigger_targets[item.id] = target.id
+                if len(parts) == 1:
+                    self.local_trigger_calls.add(item.id)
         else:
             matches = False
         if not matches:

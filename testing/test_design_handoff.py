@@ -319,6 +319,40 @@ class DesignHandoff(TestCase):
                 self.assertNotIn("private", json.dumps(document))
                 self.assertEqual(document["checksum"], checksum(document))
 
+    def test_trigger_binding_distinguishes_local_and_external_qualifiers(self):
+        design = sample()
+        trigger = design.triggers[0]
+        for schema, required in (("private", (4, 7)), ("other", (4,))):
+            with self.subTest(schema=schema):
+                design.triggers = [
+                    DesignTrigger.model_validate(
+                        dict(
+                            id=trigger.id,
+                            definition=trigger.definition.replace(
+                                "touch(", f"{schema}.touch("
+                            ),
+                        )
+                    )
+                ]
+                plan = DIALECT.creation_plan(design, namespace="private")
+                self.assertEqual(plan.steps[-1].requires, required)
+                self.assertEqual(plan.steps[-1].external, schema != "private")
+                sql = DIALECT.export_design(design, "sql", namespace="private")
+                self.assertIn(f"EXECUTE FUNCTION {schema}.touch(", sql)
+
+    def test_only_qualified_non_catalog_calls_need_external_verification(self):
+        design = table_design()
+        for call, external in [
+            ("elsewhere.make_sku()", True),
+            ("books.missing()", True),
+            ("pg_catalog.now()", False),
+            ("now()", False),
+        ]:
+            with self.subTest(call=call):
+                design.views = [view(1, "v", f"SELECT {call} AS val")]
+                step = DIALECT.creation_plan(design, namespace="books").steps[-1]
+                self.assertEqual(step.external, external)
+
     def test_creation_requires_local_routines_before_their_callers(self):
         routine = function(
             "CREATE FUNCTION make_sku() RETURNS integer LANGUAGE SQL AS 'SELECT 1'"

@@ -23,7 +23,6 @@ def _steps(facts: Dependencies, order: list[str]) -> tuple[CreationStep, ...]:
     relations = {table.name: table.id for table in content.tables}
     relations.update({view.name: view.id for view in content.views})
     types = {item.name: item.id for item in content.types} | relations
-    calls = {f.name: f.id for f in content.functions if not f.identity_arguments}
     required: dict[str, set[str]] = defaultdict(set)
     external: set[str] = set()
 
@@ -39,8 +38,8 @@ def _steps(facts: Dependencies, order: list[str]) -> tuple[CreationStep, ...]:
         required[fk.id].update((fk.source_table_id, fk.target_table_id))
     for trigger in content.triggers:
         required[trigger.id].add(relations[trigger.relation_name])
-        if trigger.id in facts.local_trigger_calls:
-            required[trigger.id].add(calls[trigger.function_name])
+        if trigger.id in facts.trigger_targets:
+            required[trigger.id].add(facts.trigger_targets[trigger.id])
         else:
             external.add(trigger.id)
 
@@ -51,7 +50,7 @@ def _steps(facts: Dependencies, order: list[str]) -> tuple[CreationStep, ...]:
         required[owner].update(
             relations[name] for name in uses.relations if name in relations
         )
-        if uses.external:
+        if uses.external or uses.external_routine:
             external.add(owner)
 
     return tuple(
