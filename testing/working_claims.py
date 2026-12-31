@@ -194,6 +194,8 @@ def lose_publication(factory, *, approval=False):
 
 
 def check_upgrade(api, origin, writable, key, root, author):
+    from owner_handoff import check_handoffs
+
     env = settings("legacy", key)
     deleted, operations = seed_legacy(MetadataConfig.from_env(env), writable)
     # Normal startup upgrades the same metadata store, with no surviving profile to match.
@@ -215,6 +217,7 @@ def check_upgrade(api, origin, writable, key, root, author):
             """)
             assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False,
                                               allow_ai=True, allow_ai_write=False)]
+        check_handoffs(env, factory, user, actor, profile)
 
 
 def check_memory(choice):
@@ -281,7 +284,8 @@ def failure(error, *files):
         return dict(stage="restart", **error.args[0])
     files = (*files, working_reviews.__file__, adapter_fixtures.__file__, model_relationships.__file__)
     frames = traceback.extract_tb(error.__traceback__)
-    lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files]
+    lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files
+             or f.filename.endswith("/owner_handoff.py")]
     return dict(error=type(error).__name__, lines=lines)
 
 

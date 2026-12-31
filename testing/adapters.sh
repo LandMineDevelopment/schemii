@@ -5,6 +5,7 @@ extra_setup=
 target_setup=
 ddl_mount=()
 metric_options=()
+handoff_mount=()
 seed_options=()
 reader_tables='notes, pages, links'
 if [[ $# != 1 ]]; then
@@ -152,6 +153,19 @@ exercise() {
   writer=$(openssl rand -hex 24)
   reader=$(openssl rand -hex 24)
   metadata=$(openssl rand -hex 24)
+  if [[ ${1-} == --recovery ]]; then
+    local login secret
+    handoff_mount+=(--mount "type=bind,src=$ROOT_DIR/testing/owner_handoff.py,dst=/testing/owner_handoff.py,readonly")
+    for login in handoff_issuer handoff_executor handoff_other; do
+      secret=$(openssl rand -hex 24)
+      extra_setup+="
+CREATE ROLE $login LOGIN NOINHERIT PASSWORD '$secret';"
+      printf '%s\n' "$secret" > "$root/$login"
+      chgrp "$SCHEMII_WRITABLE_GID" "$root/$login"
+      chmod 440 "$root/$login"
+      handoff_mount+=(--mount "type=bind,src=$root/$login,dst=/run/$login,readonly")
+    done
+  fi
   if [[ ${1-} == --owners ]]; then
     # Shared, unprivileged LOGIN roles. The credentials and server exist only in this fixture.
     extra_setup="CREATE ROLE schemii_metadata_ordinary LOGIN NOINHERIT CONNECTION LIMIT 3 PASSWORD '$metadata';
@@ -246,7 +260,7 @@ SQL
     --mount "type=bind,src=$ROOT_DIR/testing/owner_processes.py,dst=/testing/owner_processes.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_owners.py,dst=/testing/test_owners.py,readonly" \
     --mount "type=bind,src=$ROOT_DIR/testing/test_adapters.py,dst=/testing/test_adapters.py,readonly" \
-    "${ddl_mount[@]}" "${metric_options[@]}" \
+    "${ddl_mount[@]}" "${metric_options[@]}" "${handoff_mount[@]}" \
     "$runner" timeout -k 1 "$adapter_seconds" sh -ec '
       python -c "import schemii,sys; sys.exit(not __debug__ or schemii.__file__ != \"/src/schemii/__init__.py\")"
       (cd /run/schemii/managed && sha256sum --strict --quiet -c /run/inputs)

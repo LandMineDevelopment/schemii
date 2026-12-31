@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 import hashlib
 from itertools import islice
+import re
 from time import time
 from typing import TYPE_CHECKING
 
@@ -74,6 +75,21 @@ class WriteSession:
     def __init__(self, auth: "AuthService", token: str | None) -> None:
         self._auth = auth
         self._token_hash = _token_hash(token) if token else None
+
+    def _handoff_reference(self, auth: "AuthService") -> str:
+        """Internal metadata key only. The pinned session still needs a live check."""
+        if auth is not self._auth or not auth.enabled or auth.store.factory is None or not self._token_hash:
+            raise SessionEndedError()
+        return self._token_hash
+
+    @classmethod
+    def _from_handoff(cls, auth: "AuthService", reference: str) -> "WriteSession":
+        """Called only with the session key returned by durable permit consumption."""
+        if type(reference) is not str or not re.fullmatch("[0-9a-f]{64}", reference):
+            raise SessionEndedError()
+        session = cls(auth, None)
+        session._token_hash = reference
+        return session
 
     def _require_memory(self, actor: str) -> None:
         user = _memory_user(self._auth.store, self._token_hash)
