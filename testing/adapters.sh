@@ -22,7 +22,8 @@ CREATE SCHEMA "A1.Live" AUTHORIZATION writer;
 CREATE SCHEMA "Transfer.New" AUTHORIZATION writer;
 CREATE SCHEMA ddl_refusal AUTHORIZATION writer;'
       ;;
-    --recovery:2) extra_setup='CREATE DATABASE legacy OWNER metadata_login;' ;;
+    --recovery:2) ;;
+    --recovery:3) [[ $3 == --claims || $3 == --upgrade ]] || fail "use --recovery [--claims | --upgrade]" ;;
     --metrics:2)
       metric_options=(--env SCHEMER_PREVIEW_ROWS=1
         --mount "type=bind,src=$ROOT_DIR/testing/metric_pivots.py,dst=/testing/metric_pivots.py,readonly"
@@ -144,7 +145,7 @@ exercise() {
     INSERT INTO children VALUES (7,1,1);"
   snapshot_operator --snapshot-add "$root/actions.sqlite" Actions >&2
   writable_operator --writable-add "$root/actions.sqlite" Actions >&2
-  if [[ ${1-} == --recovery ]]; then
+  if [[ ${1-} == --claims ]]; then
     writable_operator --writable-add "$root/actions.sqlite" Interrupted >&2
     writable_operator --writable-add "$root/actions.sqlite" Recovery >&2
   fi
@@ -153,7 +154,8 @@ exercise() {
   writer=$(openssl rand -hex 24)
   reader=$(openssl rand -hex 24)
   metadata=$(openssl rand -hex 24)
-  if [[ ${1-} == --recovery ]]; then
+  if [[ ${1-} == --upgrade ]]; then
+    extra_setup='CREATE DATABASE legacy OWNER metadata_login;'
     local login secret
     handoff_mount+=(--mount "type=bind,src=$ROOT_DIR/testing/owner_handoff.py,dst=/testing/owner_handoff.py,readonly")
     for login in handoff_issuer handoff_executor handoff_other; do
@@ -285,4 +287,10 @@ finish() {
 
 receipt=
 # Leave the same margins for container startup, supervision and forced teardown.
-supervise "$((adapter_seconds + 6))" "${@:2}"
+if [[ ${2-} == --recovery ]]; then
+  # Keep both mandatory proofs isolated. A failed part stops the whole run.
+  if [[ $# == 2 || ${3-} == --upgrade ]]; then supervise "$((adapter_seconds + 6))" --upgrade; fi
+  if [[ $# == 2 || ${3-} == --claims ]]; then supervise "$((adapter_seconds + 6))" --claims; fi
+else
+  supervise "$((adapter_seconds + 6))" "${@:2}"
+fi

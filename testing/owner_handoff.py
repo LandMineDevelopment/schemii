@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from hashlib import sha256
+import json
+from pathlib import Path
 from secrets import token_hex
 from threading import Barrier
 from time import CLOCK_BOOTTIME, clock_gettime_ns
@@ -25,6 +27,13 @@ from schemii.common.connections.owner_handoff import (
 )
 from schemii.common.metadata.config import MetadataConfig
 from schemii.common.metadata.database import MetadataConnectionFactory
+
+
+def fixture_id():
+    # The upgrade runs in its own disposable installation. Seed 0053 before boot.
+    manifest = json.loads(Path("/run/schemii/writable/manifest.json").read_bytes())
+    (key,) = (d["writable_id"] for d in manifest["databases"] if d["label"] == "Notes")
+    return key
 
 
 def _provision(db, site, other):
