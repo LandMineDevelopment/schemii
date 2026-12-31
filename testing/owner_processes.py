@@ -195,8 +195,11 @@ def run_scenario(count, suite, exercise):
         report.update(status="passed", stage="complete")
     except Exception as error:
         report["error"] = type(error).__name__
-        if isinstance(error, WorkerFailure):
-            report["worker_error"] = str(error)
+        # Fixture teardown can reach a pipe already closed by a failed owner.
+        # Keep the redacted original cause alongside the cleanup failure.
+        worker = error.__context__ if isinstance(error, BrokenPipeError) else error
+        if isinstance(worker, WorkerFailure):
+            report["worker_error"] = str(worker)
         print(
             json.dumps(dict(stage=report["stage"], error=report["error"])),
             file=sys.stderr,

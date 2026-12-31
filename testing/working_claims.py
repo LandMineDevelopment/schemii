@@ -72,6 +72,7 @@ def seed_legacy(config, writable):
                 WHERE writable_id = %s
             """, (writable,))
             assert cursor.rowcount == 1
+            working_reviews.legacy_receipt(cursor)
     return profile, operations
 
 
@@ -197,10 +198,8 @@ def lose_publication(factory, *, approval=False):
 
 def check_upgrade(api, origin, timings):
     from owner_handoff import check_handoffs, fixture_id
-
     with claim_settings() as (env, root, author), stage(timings, "upgrade"):
-        writable = fixture_id()
-        key = env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"]
+        writable, key = fixture_id(), env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"]
         env = settings("legacy", key)
         deleted, operations = seed_legacy(MetadataConfig.from_env(env), writable)
         with application(origin, env) as (admin, user, factory):
@@ -215,6 +214,7 @@ def check_upgrade(api, origin, timings):
                         AND claimed_at IS NULL AND writable_id IS NULL AND store_id IS NULL AND inode IS NULL
                 """, (deleted,))
                 assert {row["operation_id"] for row in cursor.fetchall()} == operations
+                working_reviews.upgraded_receipt(cursor)
                 cursor.execute("""
                     SELECT allow_schema_changes, allow_schema_apply, allow_import, allow_ai, allow_ai_write
                     FROM metadata.auth_role_connections WHERE role_id = 'prior'
@@ -262,7 +262,6 @@ def commit_row(editor, factory, writable, *, overlap=False):
 
 def check_exclusion(config, refusal):
     from schemii.common.backends.registry import BackendRegistry
-
     # Metadata-only helpers can coexist. Another serving runtime cannot.
     with closing(BackendRegistry.from_config(config)), refusal(WorkingError, "working_busy"):
         BackendRegistry.from_config(config, serving=True).close()
@@ -371,6 +370,7 @@ def check_restart(api, origin, env, root, author, actor, first, committed, uncer
         assert evidence(factory, saved, "committed", writable, current) == original
         admin.app.state.services.backends.close()
         editor.replay(saved, "committed")
+        working_reviews.file_identities(factory, actor)
 
 
 def approved_changes(api, admin, user, actor, case, factory):

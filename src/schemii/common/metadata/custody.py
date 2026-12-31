@@ -11,10 +11,11 @@ from uuid import UUID, uuid4
 
 from schemii.common.backends import BackendUnavailableError, TargetResource
 from schemii.common.backends.placement import Locality, SessionTrait
-from schemii.common.backends.working import StoreImage, WorkingFile
+from schemii.common.backends.working import StoreImage, WorkingIdentity
 
 from .membership import MemberRef, MembershipLost
 from .routing import Routes
+from .working_identity import file_columns, stored_file
 
 if TYPE_CHECKING:
     from schemii.common.backends.registry import Registration
@@ -63,24 +64,15 @@ def _require(condition: object) -> None:
         raise MembershipLost("Mutable storage is unavailable")
 
 
-def _files(cursor: Any, authority: UUID, store: str) -> tuple[WorkingFile, ...]:
+def _files(cursor: Any, authority: UUID, store: str) -> tuple[WorkingIdentity, ...]:
     cursor.execute(
         """
-        SELECT writable_id, device, inode, birth FROM metadata.store_resources
+        SELECT writable_id, device, inode, birth, android_file FROM metadata.store_resources
         WHERE authority=%s ORDER BY writable_id COLLATE "C" FOR SHARE
     """,
         (authority,),
     )
-    return tuple(
-        WorkingFile(
-            store,
-            row["writable_id"],
-            int(row["device"]),
-            int(row["inode"]),
-            row["birth"],
-        )
-        for row in cursor.fetchall()
-    )
+    return tuple(stored_file(store, row) for row in cursor.fetchall())
 
 
 class Custody:
@@ -89,7 +81,7 @@ class Custody:
     def __init__(
         self,
         routes: Routes,
-        require_clear: Callable[[Any, tuple[WorkingFile, ...]], None],
+        require_clear: Callable[[Any, tuple[WorkingIdentity, ...]], None],
     ):
         self.routes = routes
         self.require_clear = require_clear
@@ -174,15 +166,13 @@ class Custody:
                     cursor.execute(
                         """
                         INSERT INTO metadata.store_resources
-                            (authority,writable_id,device,inode,birth,public_label)
-                        VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
+                            (authority,writable_id,device,inode,birth,android_file,public_label)
+                        VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT DO NOTHING
                     """,
                         (
                             authority,
                             item.resource,
-                            item.device,
-                            item.inode,
-                            item.birth,
+                            *file_columns(item),
                             info.label,
                         ),
                     )
@@ -410,11 +400,11 @@ class Custodian:
 @dataclass(frozen=True)
 class CustodyPin:
     holder: Custodian
-    file: WorkingFile
+    file: WorkingIdentity
 
     def require_live(self) -> None:
         self.holder.require_live()
 
-    def pin(self, cursor: Any, file: WorkingFile, *, existing: bool = True) -> None:
+    def pin(self, cursor: Any, file: WorkingIdentity, *, existing: bool = True) -> None:
         _require(self.file == file)
         self.holder.pin(cursor, existing=existing)

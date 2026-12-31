@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import Protocol, runtime_checkable
 
 from .design import DefinitionDesign
-from .working import WorkingFile
+from .working import WorkingIdentity
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -15,7 +15,7 @@ class RebuildPlan:
     """Keep file identity and evidence private. Authorize the digest server-side."""
 
     evidence: bytes
-    file: WorkingFile
+    file: WorkingIdentity
     source_fingerprint: str
     desired_fingerprint: str
     result_fingerprint: str

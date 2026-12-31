@@ -76,9 +76,37 @@ The protocol rejects operations missing a required domain validator. This slice
 does not install an executor, resolve live product operations or open a target.
 The recovery fixture exercises the role split on a disposable metadata upgrade.
 
+## Versioned working-file evidence
+
+The private manifest and object fixtures in
+`src/schemii/common/sqlite/android/test_inventory.py` define version 2.
+The host supplies the installation, exact byte pin and live root records
+independently. It owns publication freshness, retirement of writable IDs,
+the generation probe, inode marks, backup qualification and kernel locks.
+Decoding a manifest alone grants no access.
+
+Migration 0083 keeps the untagged Linux file and its existing review bytes.
+Android stores the full directory and database records under a tagged
+`file` with no birth time. Its PostgreSQL physical key matches
+`physical_key` in the working-file contract and follows the database
+across aliases. A direct busy refusal never established a binding. A
+reservation that later finished busy did. Earlier receipts lack this
+distinction and conservatively keep their evidence.
+
+Use a fresh writable ID, profile, grants, baseline and approvals after
+replacement. An unresolved claim survives relabeling, restart and disposal
+of its old profile. Never downgrade metadata or a writer while tagged
+evidence is present. Android activation stays off pending joint acceptance.
+
 ## Verification
 
 Run `python -m unittest schemii.common.sqlite.android.test_frames schemii.common.sqlite.android.test_protocol schemii.common.sqlite.android.test_operations testing.test_owner_handoff`
 with `PYTHONPATH=src`, the project dependencies and Node installed. Run
 `./start.sh --test-adapters --recovery` for PostgreSQL concurrency and stale
 authority, and `./start.sh --test-adapters` for registered providers.
+
+
+Check both identity encodings with `python -m unittest testing.test_working_identity testing.test_working_review_identity schemii.common.sqlite.android.test_inventory`.
+The recovery and `./start.sh --test-adapters --owners 3 --files` fixtures
+exercise real PostgreSQL admission and custody with synthetic Android
+records. Device qualification is separate.

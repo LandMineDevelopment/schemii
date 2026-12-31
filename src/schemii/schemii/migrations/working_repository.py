@@ -15,9 +15,10 @@ from schemii.common.auth.service import AuthService, PROVISION_CAPABILITY
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.files import WorkingError
-from schemii.common.backends.working import WorkingFile
+from schemii.common.backends.working import WorkingIdentity, is_working_file, physical_key, read_file
 from schemii.common.connections.operations import TargetBinding, required_grants
 from schemii.common.metadata.database import METADATA_FAILURES
+from schemii.common.metadata.working_identity import file_columns
 from schemii.schemii.working_claims import Factory, Receipt
 from schemii.schemii.workspaces import snapshot_store
 
@@ -38,7 +39,7 @@ class WorkingReview:
     design_fingerprint: str | None
     role_id: str
     operation: TargetOperation
-    file: WorkingFile
+    file: WorkingIdentity
     plan_digest: str
     batch_digest: str | None
 
@@ -49,7 +50,7 @@ class WorkingReview:
             or not 1 <= self.revision < 2**31
             or type(self.role_id) is not str
             or not 0 < len(self.role_id) <= 256
-            or type(self.file) is not WorkingFile
+            or not is_working_file(self.file)
             or self.binding.identity.resource.parts != (self.file.resource,)
             or not _digest(self.source_fingerprint)
             or not _digest(self.plan_digest)
@@ -116,7 +117,7 @@ def _read(cursor: Any, actor_id: str, review_id: UUID) -> WorkingReview:
             doc["design_fingerprint"],
             doc["role_id"],
             TargetOperation(doc["operation"]),
-            WorkingFile(**doc["file"]),
+            read_file(doc["file"]),
             doc["plan_digest"],
             doc["batch_digest"],
         )
@@ -290,13 +291,8 @@ class WorkingRepository:
                 if cursor.fetchone() is None:
                     raise WorkingError("working_stale")
                 cursor.execute(
-                    "SELECT schemii.lock_working_target(%s, %s, %s, %s)",
-                    (
-                        fresh.file.resource,
-                        fresh.file.device,
-                        fresh.file.inode,
-                        fresh.file.birth,
-                    ),
+                    "SELECT schemii.lock_working_target(%s, %s, %s, %s, %s::jsonb)",
+                    (fresh.file.resource, *file_columns(fresh.file)),
                 )
                 self._record(cursor, operation_id, fresh, evidence_digest)
 
@@ -304,7 +300,7 @@ class WorkingRepository:
     def _record(
         cursor: Any, original: UUID, fresh: WorkingReview, evidence: str
     ) -> None:
-        file = fresh.file
+        key = physical_key(fresh.file)
         cursor.execute(
             """
             INSERT INTO schemii.working_dispositions
@@ -320,26 +316,16 @@ class WorkingRepository:
               AND p.created_at > o.claimed_at
               AND w.id IS DISTINCT FROM o.workspace_id AND p.id <> o.profile_id
               AND w.writable_id <> o.writable_id
-              AND (o.device, o.inode, o.birth) <> (%s, %s, %s)
+              AND schemii.working_file_key(o.device, o.inode, o.birth, o.android_file) <> %s
               AND NOT EXISTS (
                   SELECT FROM schemii.working_outcomes prior
                   WHERE prior.writable_id = w.writable_id
-                     OR (prior.device, prior.inode, prior.birth) = (%s, %s, %s)
+                     OR schemii.working_file_key(prior.device, prior.inode, prior.birth, prior.android_file) = %s
                      OR (prior.nonce IS NULL AND prior.outcome = 'uncertain')
               )
             ON CONFLICT DO NOTHING
             """,
-            (
-                evidence,
-                fresh.id,
-                original,
-                file.device,
-                file.inode,
-                file.birth,
-                file.device,
-                file.inode,
-                file.birth,
-            ),
+            (evidence, fresh.id, original, key, key),
         )
         if cursor.rowcount != 1:
             raise WorkingError("working_stale")

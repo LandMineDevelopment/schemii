@@ -330,3 +330,151 @@ def register(api, admin, writable):
 def resources(api, admin):
     choices = api(admin, "GET", REGISTRY + "/available")["workingCopies"]
     return {p["label"]: p["writableId"] for p in choices}
+
+
+def legacy_receipt(cursor):
+    """Prior to 0083 a complete known v1 receipt could coexist with 0053 rows."""
+    cursor.execute("""
+        INSERT INTO schemii.working_outcomes
+          (operation_id, actor_id, profile_id, revision, request_fingerprint, outcome,
+           nonce, operation, store_id, writable_id, device, inode, birth)
+        VALUES (gen_random_uuid(), 'linux61', 'work_' || repeat('4',32), 1,
+                decode(repeat('a',64),'hex'), 'rolled_back', gen_random_uuid(), 'update_row',
+                repeat('c',64), 'writable_' || repeat('d',32), 3, 12, '2025-02-03 04:05:06.000000000 +0000')
+    """)
+
+
+def upgraded_receipt(cursor):
+    from unittest import TestCase
+
+    from psycopg.errors import CheckViolation
+    from schemii.common.backends import TargetIdentity, TargetResource
+    from schemii.common.backends.working import AndroidFile, AndroidObject, WorkingFile
+    from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as owner
+    from schemii.common.connections.operations import TargetBinding
+
+    cursor.execute("""
+        SELECT outcome, device, inode, birth, android_file
+        FROM schemii.working_outcomes WHERE actor_id='linux61'
+    """)
+    assert cursor.fetchall() == [dict(outcome="rolled_back", device=3, inode=12,
+                                     birth="2025-02-03 04:05:06.000000000 +0000", android_file=None)]
+    resource = "writable_" + "d" * 32
+    target = TargetIdentity(TargetResource("sqlite", (resource,)), owner, "work_" + "4" * 32, 1, "working")
+    old = TargetBinding("linux61", "schemii", target)
+    marked = AndroidFile("c" * 64, resource, AndroidObject("3", "10", "00000001", "a" * 64),
+                         AndroidObject("3", "12", "00000002", "b" * 64))
+    # The terminal v1 receipt alone must prevent reinterpreting the same ID.
+    with TestCase().assertRaises(CheckViolation) as blocked, cursor.connection.transaction():
+        record_file(cursor, old, marked)
+    assert blocked.exception.diag.message_primary == "Working file binding changed"
+    record_file(cursor, old, WorkingFile("c" * 64, resource, 3, 12, "2025-02-03 04:05:06.000000000 +0000"))
+
+
+def record_file(db, binding, item):
+    from uuid import uuid4
+    from schemii.common.backends import TargetOperation
+    from schemii.schemii.migrations.working_repository import WorkingReview
+
+    plan = WorkingReview(uuid4(), binding, "sw_" + uuid4().hex, 1, "a" * 64, "b" * 64,
+                         "author", TargetOperation.MIGRATION_APPLY, item, "c" * 64, None)
+    db.execute("""
+        INSERT INTO schemii.working_reviews (id, actor_id, workspace_id, digest, envelope)
+        VALUES (%s,%s,%s,%s,%s::json)
+    """, (plan.id, binding.actor_id, plan.workspace_id, plan.digest, plan.canonical().decode()))
+
+
+def file_identities(factory, actor):
+    """Synthetic native evidence only. Real disposable metadata, locks and receipts."""
+    from secrets import token_hex
+    from unittest import TestCase
+    from uuid import uuid4
+
+    from psycopg.errors import CheckViolation
+    from schemii.common.backends import TargetIdentity, TargetOperation, TargetResource
+    from schemii.common.backends.files import WorkingError
+    from schemii.common.backends.working import AndroidFile, AndroidObject, WorkingFile, physical_key
+    from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as owner
+    from schemii.common.connections.operations import TargetBinding
+    from schemii.common.metadata.working_identity import file_columns
+    from schemii.schemii.working_claims import Receipt, ReservationBusy, WorkingClaim, require_clear
+
+    def profile():
+        resource, name = "writable_" + uuid4().hex, "work_" + uuid4().hex
+        with factory() as db:
+            saved = db.execute("""
+                INSERT INTO metadata.postgres_connections
+                    (id, owner_id, name, ownership, backend, writable_id)
+                VALUES (%s, %s, %s, 'schemii', 'sqlite', %s) RETURNING revision
+            """, (name, owner, name, resource)).fetchone()
+        target = TargetIdentity(TargetResource("sqlite", (resource,)), owner, name, saved["revision"], "working")
+        return TargetBinding(actor, "schemii", target)
+
+    def writer(binding):
+        receipt = Receipt(binding, uuid4(), TargetOperation.UPDATE_ROW, None, None)
+        return WorkingClaim(factory, receipt, bytes(32), None, None), receipt
+
+    binding, alias = profile(), profile()
+    folder = AndroidObject("1", "2", "1234abcd", token_hex(32))
+    database = AndroidObject("1", str(2**64 - 1), "00000001", token_hex(32))
+    file = AndroidFile(token_hex(32), binding.identity.resource.parts[0], folder, database)
+    moved = replace(file, resource=alias.identity.resource.parts[0], store=token_hex(32),
+                    directory=replace(folder, inode="3", creationId=token_hex(32)))
+    restored = replace(file, database=replace(database, creationId=token_hex(32)))
+    assert physical_key(file) == physical_key(moved) != physical_key(restored)
+    denied = TestCase().assertRaises
+    write, receipt = writer(binding)
+    nonce = write.reserve(binding, receipt.operation, file)
+    with factory() as db, db.cursor() as cursor:
+        cursor.execute("""SELECT birth, android_file, schemii.working_file_key(device,inode,birth,android_file) AS key
+                          FROM schemii.working_outcomes WHERE operation_id=%s""", (receipt.operation_id,))
+        assert cursor.fetchone() == dict(birth=None, android_file=json.loads(file_columns(file)[3]),
+                                        key=physical_key(file))
+        with denied(WorkingError):
+            require_clear(cursor, (moved,))
+        with denied(WorkingError):
+            require_clear(cursor, (restored,))
+        require_clear(cursor, (replace(moved, database=restored.database),))
+    conflict, other = writer(alias)
+    with denied(ReservationBusy):
+        conflict.reserve(alias, other.operation, moved)
+    assert other.lookup(factory) == "busy"
+    with denied(WorkingError):
+        write.started(restored, token_hex(32))
+    write.started(file, token_hex(32))
+    write.committing(file, token_hex(32))
+    with factory() as db, db.cursor() as cursor:
+        write.pin(cursor)
+    write.committed(file, nonce)
+    assert write.finish("committed") == receipt.lookup(factory) == "committed"
+    # An initial refusal cannot bind an alias. A reserved invocation still
+    # binds its evidence when native contention later makes it finish busy.
+    real, active = writer(alias)
+    real.reserve(alias, active.operation, replace(moved, database=restored.database))
+    real.rolled_back()
+    assert real.finish("busy") == active.lookup(factory) == "busy"
+    changed, rejected = writer(alias)
+    with denied(WorkingError):
+        changed.reserve(alias, rejected.operation, moved)
+    assert rejected.lookup(factory) is None
+    # No unresolved collision now. The durable binding still prevents recycling.
+    for invalid in (restored, replace(file, directory=moved.directory), replace(file, store=moved.store),
+                    WorkingFile(file.store, file.resource, 1, 4, "2024-01-01 00:00:00 +0000")):
+        stale, attempt = writer(binding)
+        with denied(WorkingError):
+            stale.reserve(binding, attempt.operation, invalid)
+        assert attempt.lookup(factory) is None
+    with factory() as db:
+        record_file(db, binding, file)
+        with denied(CheckViolation), db.transaction():
+            record_file(db, binding, restored)
+        dev, ino, _, value = file_columns(file)
+        for birth, raw in (("-", value), (None, "{}"), (None, value.replace('"version":2', '"version":3')),
+                           (None, value.replace('"generation":"00000001"', '"generation":null'))):
+            with denied(CheckViolation), db.transaction():
+                db.execute("""
+                    INSERT INTO schemii.working_outcomes
+                      (operation_id,actor_id,profile_id,revision,request_fingerprint,outcome,nonce,operation,
+                       store_id,writable_id,device,inode,birth,android_file)
+                    VALUES(gen_random_uuid(),%s,%s,1,%s,'busy',gen_random_uuid(),'update_row',%s,%s,%s,%s,%s,%s::jsonb)
+                """, (actor, binding.identity.profile_id, bytes(32), file.store, file.resource, dev, ino, birth, raw))

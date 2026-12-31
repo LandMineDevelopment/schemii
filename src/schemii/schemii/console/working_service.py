@@ -8,7 +8,7 @@ from uuid import UUID
 from schemii.common.auth.sessions import SessionEndedError
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.files import SnapshotReadError, WorkingError
-from schemii.common.backends.working import WorkingFile, WorkingWrite
+from schemii.common.backends.working import WorkingIdentity, WorkingWrite
 from schemii.common.connections.operations import TargetBinding, TargetChangedError
 from schemii.common.connections.store import ConnectionNotFoundError
 from schemii.schemii.working_claims import Factory, Outcome, Receipt, ReservationBusy, WorkingAttempt, WorkingClaim
@@ -54,7 +54,7 @@ class WorkingOutcomes:
         operation: TargetOperation = TargetOperation.UPDATE_ROW,
         workspace_id: str | None = None,
         review_digest: str | None = None,
-        expected_file: WorkingFile | None = None,
+        expected_file: WorkingIdentity | None = None,
         pin_review: Callable[[Any], None] | None = None,
         attempt: WorkingAttempt | None = None,
     ) -> Outcome:

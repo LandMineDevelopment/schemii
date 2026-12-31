@@ -13,7 +13,7 @@ from uuid import UUID
 from schemii.common.connections.operations import TargetBinding
 
 from .files import MAX_BYTES, MAX_COLUMNS, MAX_VALUE, Row, WorkingError, size
-from .working import WorkingFile
+from .working import WorkingIdentity, is_working_file
 
 
 def _identifier(name: str) -> None:
@@ -93,7 +93,7 @@ class ImportPlan:
     """Recompute from resupplied typed input. Persist only review digests."""
 
     batch: ImportBatch
-    file: WorkingFile
+    file: WorkingIdentity
     binding: TargetBinding
     role_id: str
     adapter_version: int
@@ -108,7 +108,7 @@ class ImportPlan:
             type(self.version) is not int
             or self.version != 1
             or type(self.batch) is not ImportBatch
-            or type(self.file) is not WorkingFile
+            or not is_working_file(self.file)
             or type(self.binding) is not TargetBinding
             or type(self.role_id) is not str
             or not self.role_id
