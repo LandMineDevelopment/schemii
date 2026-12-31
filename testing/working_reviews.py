@@ -345,12 +345,43 @@ def legacy_receipt(cursor):
 
 
 def upgraded_receipt(cursor):
+    from unittest import TestCase
+
+    from psycopg.errors import CheckViolation
+    from schemii.common.backends import TargetIdentity, TargetResource
+    from schemii.common.backends.working import AndroidFile, AndroidObject, WorkingFile
+    from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as owner
+    from schemii.common.connections.operations import TargetBinding
+
     cursor.execute("""
         SELECT outcome, device, inode, birth, android_file
         FROM schemii.working_outcomes WHERE actor_id='linux61'
     """)
     assert cursor.fetchall() == [dict(outcome="rolled_back", device=3, inode=12,
                                      birth="2025-02-03 04:05:06.000000000 +0000", android_file=None)]
+    resource = "writable_" + "d" * 32
+    target = TargetIdentity(TargetResource("sqlite", (resource,)), owner, "work_" + "4" * 32, 1, "working")
+    old = TargetBinding("linux61", "schemii", target)
+    marked = AndroidFile("c" * 64, resource, AndroidObject("3", "10", "00000001", "a" * 64),
+                         AndroidObject("3", "12", "00000002", "b" * 64))
+    # The terminal v1 receipt alone must prevent reinterpreting the same ID.
+    with TestCase().assertRaises(CheckViolation) as blocked, cursor.connection.transaction():
+        record_file(cursor, old, marked)
+    assert blocked.exception.diag.message_primary == "Working file binding changed"
+    record_file(cursor, old, WorkingFile("c" * 64, resource, 3, 12, "2025-02-03 04:05:06.000000000 +0000"))
+
+
+def record_file(db, binding, item):
+    from uuid import uuid4
+    from schemii.common.backends import TargetOperation
+    from schemii.schemii.migrations.working_repository import WorkingReview
+
+    plan = WorkingReview(uuid4(), binding, "sw_" + uuid4().hex, 1, "a" * 64, "b" * 64,
+                         "author", TargetOperation.MIGRATION_APPLY, item, "c" * 64, None)
+    db.execute("""
+        INSERT INTO schemii.working_reviews (id, actor_id, workspace_id, digest, envelope)
+        VALUES (%s,%s,%s,%s,%s::json)
+    """, (plan.id, binding.actor_id, plan.workspace_id, plan.digest, plan.canonical().decode()))
 
 
 def file_identities(factory, actor):
@@ -366,7 +397,6 @@ def file_identities(factory, actor):
     from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID as owner
     from schemii.common.connections.operations import TargetBinding
     from schemii.common.metadata.working_identity import file_columns
-    from schemii.schemii.migrations.working_repository import WorkingReview
     from schemii.schemii.working_claims import Receipt, ReservationBusy, WorkingClaim, require_clear
 
     def profile():
@@ -435,17 +465,9 @@ def file_identities(factory, actor):
             stale.reserve(binding, attempt.operation, invalid)
         assert attempt.lookup(factory) is None
     with factory() as db:
-        def record(item):
-            plan = WorkingReview(uuid4(), binding, "sw_" + uuid4().hex, 1, "a" * 64, "b" * 64,
-                                 "author", TargetOperation.MIGRATION_APPLY, item, "c" * 64, None)
-            db.execute("""
-                INSERT INTO schemii.working_reviews (id, actor_id, workspace_id, digest, envelope)
-                VALUES (%s,%s,%s,%s,%s::json)
-            """, (plan.id, actor, plan.workspace_id, plan.digest, plan.canonical().decode()))
-
-        record(file)
+        record_file(db, binding, file)
         with denied(CheckViolation), db.transaction():
-            record(restored)
+            record_file(db, binding, restored)
         dev, ino, _, value = file_columns(file)
         for birth, raw in (("-", value), (None, "{}"), (None, value.replace('"version":2', '"version":3')),
                            (None, value.replace('"generation":"00000001"', '"generation":null'))):
