@@ -11,9 +11,10 @@ from uuid import UUID, uuid4
 
 from schemii.common.backends import TargetOperation
 from schemii.common.backends.files import WorkingError
-from schemii.common.backends.working import WorkingFile
+from schemii.common.backends.working import WorkingIdentity, is_working_file, physical_key
 from schemii.common.connections.operations import TargetBinding
 from schemii.common.metadata.database import METADATA_FAILURES
+from schemii.common.metadata.working_identity import file_columns
 
 from .workspaces import snapshot_store
 from .workspaces.snapshot_models import valid_diagram_binding
@@ -121,23 +122,17 @@ def _cursor(factory: Factory, *, reading: bool = False) -> Iterator[Any]:
         raise WorkingError(code) from None
 
 
-def require_clear(cursor: Any, files: tuple[WorkingFile, ...]) -> None:
+def require_clear(cursor: Any, files: tuple[WorkingIdentity, ...]) -> None:
     """Check the whole retiring store, including unrelated aliases and legacy rows."""
     cursor.execute(
         """
         SELECT 1 FROM schemii.working_outcomes o
          WHERE o.outcome='uncertain' AND (
                o.nonce IS NULL OR o.writable_id = ANY(%s)
-               OR EXISTS (
-                   SELECT FROM unnest(%s::numeric[],%s::numeric[],%s::text[]) f(device,inode,birth)
-                    WHERE (o.device,o.inode,o.birth)=(f.device,f.inode,f.birth)
-               )
+               OR schemii.working_file_key(o.device, o.inode, o.birth, o.android_file) = ANY(%s)
          ) LIMIT 1
         """,
-        (
-            [f.resource for f in files], [f.device for f in files],
-            [f.inode for f in files], [f.birth for f in files],
-        ),
+        ([f.resource for f in files], [physical_key(f) for f in files]),
     )
     if cursor.fetchone():
         raise WorkingError("working_uncertain")
@@ -151,11 +146,11 @@ class WorkingClaim:
         factory: Factory,
         receipt: Receipt,
         fingerprint: bytes,
-        expected_file: WorkingFile | None,
+        expected_file: WorkingIdentity | None,
         pin_review: Callable[[Any], None] | None,
     ):
         if receipt.workspace_id is not None:
-            if type(expected_file) is not WorkingFile or not callable(pin_review):
+            if not is_working_file(expected_file) or not callable(pin_review):
                 raise WorkingError("working_denied")
         elif pin_review is not None:
             raise WorkingError("working_denied")
@@ -165,7 +160,7 @@ class WorkingClaim:
         self._expected = expected_file
         self._pin_review = pin_review
         self._nonce = uuid4()
-        self._file: WorkingFile | None = None
+        self._file: WorkingIdentity | None = None
         self._custody: CustodyPin | None = None
         self._start: str | None = None
         self._intent: str | None = None
@@ -185,7 +180,7 @@ class WorkingClaim:
         self._phase = "closed"
 
     def reserve(
-        self, binding: TargetBinding, operation: TargetOperation, file: WorkingFile,
+        self, binding: TargetBinding, operation: TargetOperation, file: WorkingIdentity,
         *, custody: CustodyPin | None = None,
     ) -> UUID:
         request = self._receipt
@@ -194,7 +189,7 @@ class WorkingClaim:
             raise WorkingError("working_denied")
         self._phase = "reserving"
         if (
-            type(file) is not WorkingFile
+            not is_working_file(file)
             or binding.identity.resource.parts != (file.resource,)
             or (self._expected is not None and file != self._expected)
         ):
@@ -208,7 +203,7 @@ class WorkingClaim:
                     cursor, binding.actor_id, request.workspace_id, lock="share"
                 )
                 binding.require_current(workspace.binding)
-            # Only the uncertain insert participates in the two file indexes.
+            # Only the uncertain insert participates in the exclusion indexes.
             # A busy receipt must still clear the same ID, nonce and legacy
             # checks. It cannot replace another invocation or open a writer.
             for outcome in ("uncertain", "busy"):
@@ -217,8 +212,8 @@ class WorkingClaim:
                     INSERT INTO schemii.working_outcomes
                         (operation_id, actor_id, profile_id, revision, operation, workspace_id,
                          review_digest, request_fingerprint, nonce, store_id, writable_id,
-                         device, inode, birth, outcome, storage_authority, custody_generation)
-                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                         device, inode, birth, android_file, outcome, storage_authority, custody_generation)
+                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s
                     WHERE NOT EXISTS (
                         SELECT FROM schemii.working_outcomes
                         WHERE nonce IS NULL AND outcome = 'uncertain'
@@ -231,9 +226,7 @@ class WorkingClaim:
                         self._nonce,
                         file.store,
                         file.resource,
-                        file.device,
-                        file.inode,
-                        file.birth,
+                        *file_columns(file),
                         outcome,
                         custody.holder.stamp.authority if custody else None,
                         custody.holder.stamp.generation if custody else None,
@@ -263,7 +256,8 @@ class WorkingClaim:
             """
             SELECT 1 FROM schemii.working_outcomes
             WHERE operation_id = %s AND nonce = %s AND outcome = 'uncertain'
-              AND store_id = %s AND writable_id = %s AND device = %s AND inode = %s AND birth = %s
+              AND store_id = %s AND writable_id = %s AND device = %s AND inode = %s
+              AND birth IS NOT DISTINCT FROM %s AND android_file IS NOT DISTINCT FROM %s::jsonb
               AND storage_authority IS NOT DISTINCT FROM %s
               AND custody_generation IS NOT DISTINCT FROM %s
               AND started_digest IS NOT DISTINCT FROM %s
@@ -275,9 +269,7 @@ class WorkingClaim:
                 self._nonce,
                 file.store,
                 file.resource,
-                file.device,
-                file.inode,
-                file.birth,
+                *file_columns(file),
                 self._custody.holder.stamp.authority if self._custody else None,
                 self._custody.holder.stamp.generation if self._custody else None,
                 self._start,
@@ -293,7 +285,7 @@ class WorkingClaim:
         if cursor.rowcount != 1:
             raise WorkingError("working_uncertain")
 
-    def started(self, file: WorkingFile, evidence: str) -> None:
+    def started(self, file: WorkingIdentity, evidence: str) -> None:
         if self._phase != "reserved" or file != self._file or not _digest(evidence):
             raise WorkingError("working_uncertain")
         with _cursor(self._factory) as cursor:
@@ -306,7 +298,7 @@ class WorkingClaim:
         self._start = evidence
         self._phase = "started"
 
-    def committing(self, file: WorkingFile, evidence: str) -> None:
+    def committing(self, file: WorkingIdentity, evidence: str) -> None:
         if self._phase != "started" or file != self._file or not _digest(evidence):
             raise WorkingError("working_uncertain")
         with _cursor(self._factory) as cursor:
@@ -338,7 +330,7 @@ class WorkingClaim:
             raise WorkingError("working_uncertain") from None
         self._phase = "pinned"
 
-    def committed(self, file: WorkingFile, nonce: UUID) -> None:
+    def committed(self, file: WorkingIdentity, nonce: UUID) -> None:
         if self._phase != "pinned" or file != self._file or nonce != self._nonce:
             raise WorkingError("working_uncertain")
         self._phase = "committed"

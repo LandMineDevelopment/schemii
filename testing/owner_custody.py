@@ -17,7 +17,7 @@ from schemii.common.backends.files import WorkingError, WritableInfo
 from schemii.common.backends.placement import SessionTrait
 from schemii.common.backends.registry import BackendRegistry
 from schemii.common.backends.results import RowPatch
-from schemii.common.backends.working import StoreImage, WorkingFile
+from schemii.common.backends.working import AndroidFile, AndroidObject, StoreImage, WorkingFile
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID
 from schemii.common.connections.service import ConnectionService
 from schemii.common.connections.store_routes import StoreRoutes
@@ -289,6 +289,39 @@ def missing_owner(state):
     )
     state.custody.fence(stamp, lambda value: FencingProof(value, uuid4()))
     fresh = state.custody.attach(stamp.authority, provider, previous=stamp)
+    assert fresh.stamp.generation == 2
+    fresh.detach()
+    marked_inventory(state)
+
+
+def marked_inventory(state):
+    """Metadata-only owner handoff. No Android provider or file is opened."""
+    directory = AndroidObject("7", "11", "00000004", token_hex(32))
+    database = AndroidObject("7", "12", "80000001", token_hex(32))
+    file = AndroidFile(token_hex(32), "writable_" + uuid4().hex, directory, database)
+    image = simulated_image(file)
+
+    def provider(current):
+        return replace(
+            state.holder.provider,
+            files=SimpleNamespace(inspect_store=lambda **kwargs: current, detach_store=lambda: None),
+        )
+
+    attach = state.custody.attach
+    holder = attach(uuid4(), provider(image))
+    stamp = holder.stamp
+    holder.detach()
+    alias = replace(file, store=token_hex(32), resource="writable_" + uuid4().hex)
+    refused(MembershipLost, attach, uuid4(), provider(simulated_image(alias)))
+    for changed in (
+        replace(file, database=replace(database, creationId=token_hex(32))),
+        replace(file, directory=replace(directory, creationId=token_hex(32))),
+        replace(file, database=replace(database, generation="80000002")),
+        WorkingFile(file.store, file.resource, 7, 12, "2025-02-03 04:05:06 +0000"),
+    ):
+        altered = replace(simulated_image(changed), backup=image.backup)
+        refused(MembershipLost, attach, stamp.authority, provider(altered), previous=stamp)
+    fresh = attach(stamp.authority, provider(image), previous=stamp)
     assert fresh.stamp.generation == 2
     fresh.detach()
 

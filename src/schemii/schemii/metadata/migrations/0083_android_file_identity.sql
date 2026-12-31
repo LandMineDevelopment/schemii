@@ -35,8 +35,8 @@ RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
         AND schemii.valid_android_object(f -> 'directory')
         AND schemii.valid_android_object(f -> 'database')
         AND f #>> '{directory,creationId}' <> f #>> '{database,creationId}'
-        AND (f #>> '{directory,device}', f #>> '{directory,inode}')
-            <> (f #>> '{database,device}', f #>> '{database,inode}')
+        AND f #>> '{directory,device}' = f #>> '{database,device}'
+        AND f #>> '{directory,inode}' <> f #>> '{database,inode}'
     ) IS TRUE
 $$;
 
