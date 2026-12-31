@@ -207,7 +207,7 @@ def check_upgrade(api, origin, timings):
             actor, profile = setup(api, admin, user, writable, root, author)
             adapter_fixtures.check_store_contention(origin, key)
             assert profile["id"] != deleted
-            Editor(api, user, actor, profile).blocked(legacy=True)
+            Editor(api, user, actor, profile).blocked("Café", legacy=True)
             with factory() as connection, connection.cursor() as cursor:
                 cursor.execute("""
                     SELECT operation_id FROM schemii.working_outcomes
