@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from .frames import ProtocolError, decode_frame
-from .protocol import Bootstrap, Transcript
+from .protocol import Bootstrap, ExpiredReply, Transcript
 from .version import CONTRACT
 
 
@@ -40,6 +40,7 @@ class WireTests(TestCase):
 
         frame = self.client.issue(op, args, deadline, handle=handle, authorize=issue)
         request = self.owner.request(decode_frame(frame))
+        assert not isinstance(request, bytes)
         if request.permit:
             self.assertEqual(request.permit, PERMIT)
             self.assertEqual(request.binding(), self.issued[-1])
@@ -77,9 +78,9 @@ class WireTests(TestCase):
         self.assertEqual(vectors["contract"], CONTRACT)
         request = self.client.issue("HELLO", BOOT.hello(), 3000)
         self.assertEqual(request.hex(), vectors["requestHex"])
-        reply = self.owner.answer(
-            self.owner.request(decode_frame(request)), result=BOOT.hello()
-        )
+        inbound = self.owner.request(decode_frame(request))
+        assert not isinstance(inbound, bytes)
+        reply = self.owner.answer(inbound, result=BOOT.hello())
         self.assertEqual(reply.hex(), vectors["replyHex"])
         self.client.reply(decode_frame(reply))
         self.assertEqual(self.client.phase, "ready")
@@ -136,6 +137,100 @@ class WireTests(TestCase):
             self.client.reply(decode_frame(replay))
         self.assertFalse(self.client.handles)
 
+    def test_crossed_cancellation_never_interrupts_a_sibling(self):
+        self.acquire()
+        other = "d" * 64
+        for handle in (READ, other):
+            self.done(self.send("OPEN_READ", OPEN, LEASE), dict(handle=handle))
+        first = self.send("CALL", QUERY, READ)
+        sibling = self.send("CALL", QUERY, other)
+        stop = self.client.issue("CANCEL", {"seq": first.seq}, 3000, handle=READ)
+        result = dict(columns=["?"], rows=[QUERY["parameters"]], truncated=False)
+        answer = self.owner.answer(first, result=result)
+        stale = self.owner.request(decode_frame(stop))
+        assert isinstance(stale, bytes)
+        self.assertEqual(decode_frame(stale)["error"], "STALE")
+        self.assertEqual(self.client.reply(decode_frame(answer)), first)
+        self.assertEqual(self.client.reply(decode_frame(stale)).op, "CANCEL")
+        self.assertEqual(self.owner.pending, {sibling.seq: sibling})
+        self.done(sibling, result)
+        self.assertEqual(self.client.phase, "serving")
+
+    def test_active_cancel_with_wrong_handle_still_retires_channel(self):
+        self.acquire()
+        self.done(self.send("OPEN_READ", OPEN, LEASE), dict(handle=READ))
+        first = self.send("CALL", QUERY, READ)
+        stop = self.client.issue("CANCEL", {"seq": first.seq}, 3000, handle=READ)
+        with self.assertRaises(ProtocolError):
+            self.owner.request(dict(decode_frame(stop), handle=LEASE))
+        self.assertEqual(self.owner.phase, "closed")
+
+    def test_expired_arrival_returns_timeout_before_dispatch(self):
+        self.acquire()
+        frame = self.client.issue(
+            "OPEN_READ", OPEN, 1100, handle=LEASE, authorize=lambda _: PERMIT
+        )
+        self.now = 1100
+        response = self.owner.request(decode_frame(frame))
+        assert isinstance(response, bytes)
+        self.assertEqual(decode_frame(response)["error"], "TIMEOUT")
+        with self.assertRaises(TimeoutError):
+            self.client.reply(decode_frame(response))
+        self.assertEqual(self.owner.handles, self.client.handles)
+        self.done(self.send("DRAIN", {}, LEASE), {})
+        self.done(self.send("RELEASE", {}, LEASE), {})
+
+    def test_late_open_reply_only_retains_handle_for_cleanup(self):
+        self.acquire()
+        opening = self.send("OPEN_READ", OPEN, LEASE, deadline=1100)
+        answer = self.owner.answer(opening, result=dict(handle=READ))
+        self.now = 1100
+        with self.assertRaises(ExpiredReply) as expired:
+            self.client.reply(decode_frame(answer))
+        self.assertEqual(expired.exception.retired_handle, READ)
+        with self.assertRaises(ProtocolError):
+            self.send("CALL", QUERY, READ)
+        self.done(self.send("CLOSE", {}, READ), {})
+        self.assertEqual(self.owner.handles, self.client.handles)
+
+    def test_owner_times_out_only_the_expired_work(self):
+        self.acquire()
+        other = "d" * 64
+        for handle in (READ, other):
+            self.done(self.send("OPEN_READ", OPEN, LEASE), dict(handle=handle))
+        first = self.send("CALL", QUERY, READ, deadline=1100)
+        second = self.send("CALL", QUERY, other)
+        self.now = 1100
+        result = dict(columns=["?"], rows=[QUERY["parameters"]], truncated=False)
+        expired = decode_frame(self.owner.answer(first, result=result))
+        self.assertEqual(expired["error"], "TIMEOUT")
+        self.assertIsNone(expired["result"])
+        with self.assertRaises(TimeoutError):
+            self.client.reply(expired)
+        self.done(self.send("CLOSE", {}, READ), {})
+        self.done(second, result)
+        self.done(self.send("CLOSE", {}, other), {})
+        self.done(self.send("DRAIN", {}, LEASE), {})
+        self.done(self.send("RELEASE", {}, LEASE), {})
+
+    def test_expired_write_never_reports_rollback_or_success(self):
+        self.acquire(["MUTATE"])
+        args = dict(
+            resource=OPEN["resource"],
+            evidence=PIN,
+            kind="migration_apply",
+            review=dict(digest=PIN, confirmed=True),
+            operationId="0" * 12 + "40008000" + "1" * 12,
+        )
+        mutation = self.send("MUTATE", args, LEASE, deadline=1100)
+        self.now = 1100
+        expired = decode_frame(self.owner.answer(mutation, error="TIMEOUT"))
+        self.assertEqual(expired["error"], "UNCERTAIN")
+        with self.assertRaises(ExpiredReply) as result:
+            self.client.reply(expired)
+        self.assertEqual(result.exception.outcome, "UNCERTAIN")
+        self.assertFalse(self.owner.pending or self.client.pending)
+
     def test_request_replay_and_opaque_errors(self):
         self.acquire()
         message = decode_frame(self.client.issue("PING", {}, 3000))
@@ -183,7 +278,7 @@ class WireTests(TestCase):
         self.now = 3000
         with self.assertRaises(TimeoutError):
             self.owner.check(request)
-        with self.assertRaises(ProtocolError):
+        with self.assertRaises(TimeoutError):
             self.client.reply(
                 dict(
                     v=1,

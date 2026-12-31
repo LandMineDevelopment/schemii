@@ -1,3 +1,3 @@
 """Paired v1 codec fingerprint. Verified by test_protocol and the release fixtures."""
 
-CONTRACT = "e8bdda0af60fe52701126b3fab67be84f86a1d867278fb515f9db23fa22d5794"
+CONTRACT = "2805e69a11aa5b3859c13fc70f0986992244a05cf672068a41046ac0e10b6c11"

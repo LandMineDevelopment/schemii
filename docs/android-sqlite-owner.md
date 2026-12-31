@@ -42,8 +42,16 @@ installation state independently of the stream.
   waits. The host must bound I/O and interrupt stalled workers independently of
   frame decoding. Ping every 5 seconds when idle. Check for expiry at 15 seconds
   without peer traffic. Never extend a handle's deadline for paging or retry.
-  Keep control processing available during work. Cancel the exact request, await
+  Keep control processing available during work. If a cancellation crosses a
+  completed reply, `request` returns an encoded `STALE` reply. Send those bytes
+  directly without dispatching work. Otherwise cancel the exact request, await
   its disposition, close retained handles, drain and release before detaching.
+- An already expired data request also returns reply bytes without dispatch.
+  Discard any owner-side allocation that `answer` did not register. The client
+  must call `reply` before delivering anything. On `ExpiredReply`, discard the
+  payload, close its `retired_handle` if present and leave siblings running.
+  A timed-out mutation is uncertain. Never replay it. A timed-out lease
+  transition invalidates the channel.
 
 ## Private authority
 

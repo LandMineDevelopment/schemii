@@ -107,6 +107,20 @@ class Request:
         )
 
 
+# Timeouts during lease/connection transitions are fatal. For ordinary work
+# the sequence can be retired without discarding the rest of the channel.
+_TIMED = DATA | {"CANCEL", "INSPECT", "VERIFY", "PING"}
+
+
+class ExpiredReply(TimeoutError):
+    """Never deliver the late payload. Close any returned handle without using it."""
+
+    def __init__(self, request: Request, retired_handle: str | None):
+        super().__init__("Owner deadline elapsed")
+        self.outcome = "UNCERTAIN" if request.op == "MUTATE" else "TIMEOUT"
+        self.retired_handle = retired_handle
+
+
 class Transcript:
     """One per endpoint, used on both sides of the same authenticated stream.
 
@@ -171,11 +185,14 @@ class Transcript:
             fields(args, "seq")
             seq = args["seq"]
             if seq is not None:
-                require(integer(seq) and seq in self.pending)
-                target = self.pending[seq]
-                require(target.handle == handle and target.op in DATA)
+                require(integer(seq) and seq <= self.last_seq)
+                if seq in self.pending:
+                    target = self.pending[seq]
+                    require(target.handle == handle and target.op in DATA)
+                else:
+                    require(self.owner)
             else:
-                require(handle is not None and handle in self.handles)
+                require(handle is not None and (self.owner or handle in self.handles))
             return
         if handle is None or self.phase not in ("serving", "draining", "drained"):
             raise ProtocolError("Invalid owner handle")
@@ -261,8 +278,8 @@ class Transcript:
         self._record(request)
         return frame
 
-    def request(self, message: dict) -> Request:
-        """Owner receive. The caller supplies only a decoded, bounded frame."""
+    def request(self, message: dict) -> Request | bytes:
+        """Return work to dispatch or a complete control reply to send directly."""
         try:
             require(self.owner)
             request = self._stage(message)
@@ -271,6 +288,18 @@ class Transcript:
             )
             self._record(request)
             self.last_seen = self.clock()
+            if self.last_seen >= request.deadline_ms:
+                return self.answer(request, error="TIMEOUT")
+            if request.op == "CANCEL":
+                # A finished reply can cross an already issued stop. Never
+                # redirect a late stop to a different operation on that handle.
+                target = request.args["seq"]
+                if (
+                    request.handle not in self.handles
+                    if target is None
+                    else target not in self.pending
+                ):
+                    return self.answer(request, error="STALE")
             return request
         except (ValueError, KeyError, TypeError, TimeoutError):
             self.invalidate()
@@ -290,7 +319,7 @@ class Transcript:
         else:
             absent = op in ("HELLO", "PING", "ACQUIRE", "VALIDATE_DESIGN")
             require(handle is None if absent else digest(handle))
-        if self.clock() >= deadline:
+        if not self.owner and self.clock() >= deadline:
             raise TimeoutError
         self._operation(op, handle, args)
         if op in ("NEXT", "CALL", "PLAN") and handle:
@@ -304,7 +333,9 @@ class Transcript:
 
     def _record(self, request: Request) -> None:
         self.check()
-        if self.clock() >= request.deadline_ms:
+        if self.clock() >= request.deadline_ms and not (
+            self.owner and request.op in _TIMED
+        ):
             raise TimeoutError
         if request.op == "DRAIN":
             self.phase = "draining"
@@ -368,7 +399,12 @@ class Transcript:
     ) -> bytes:
         """Validate and retire a reply before sending any of its bytes."""
         require(self.owner)
-        self.check(request)
+        self.check()
+        require(self.pending.get(request.seq) is request)
+        if self.clock() >= request.deadline_ms:
+            result, error = None, "TIMEOUT"
+        if request.op == "MUTATE" and error == "TIMEOUT":
+            error = "UNCERTAIN"
         message = dict(
             v=1,
             epoch=self.boot.epoch,
@@ -378,7 +414,15 @@ class Transcript:
             error=error,
         )
         frame = encode_frame(message)
-        self._reply(message)
+        try:
+            self._reply(message)
+        except ExpiredReply as late:
+            # Encoding or result validation may itself consume the last tick.
+            if late.retired_handle:
+                self.handles.pop(late.retired_handle, None)
+            return encode_frame(
+                dict(message, status="error", error=late.outcome, result=None)
+            )
         return frame
 
     def reply(self, message: dict) -> Request:
@@ -390,7 +434,6 @@ class Transcript:
             fields(message, "v", "epoch", "seq", "status", "result", "error")
             seq = self._header(message)
             request = self.pending[seq]
-            self.check(request)
             error, result = message["error"], message["result"]
             if message["status"] == "ok":
                 require(error is None and type(result) is dict)
@@ -402,12 +445,21 @@ class Transcript:
                 require(error != "BACKUP_REQUIRED" or request.op in ("MUTATE", "PLAN"))
                 if request.op in ("HELLO", "DRAIN"):
                     self.invalidate()
-            if self.clock() >= request.deadline_ms:
-                raise TimeoutError
             self.pending.pop(seq, None)
+            now = self.clock()
             if not self.owner:
-                self.last_seen = self.clock()
+                self.last_seen = now
+            if now >= request.deadline_ms:
+                require(request.op in _TIMED)
+                allocated = (
+                    result.get("handle")
+                    if result and request.op in ("OPEN_READ", "CALL")
+                    else None
+                )
+                raise ExpiredReply(request, allocated)
             return request
+        except ExpiredReply:
+            raise
         except (ValueError, KeyError, TypeError, TimeoutError):
             self.invalidate()
             raise ProtocolError("Invalid owner reply") from None
