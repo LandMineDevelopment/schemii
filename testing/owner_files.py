@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from owner_grants import ACTOR
 from owner_permits import FixtureOwner, refused
 
+from schemii.common.admin_config import AdminConfig
 from schemii.common.auth.service import AuthService, PROVISION_CAPABILITY
 from schemii.common.auth.sessions import WriteSession
 from schemii.common.auth.store import FILE_FLAGS
@@ -174,6 +175,7 @@ def reports(state, profile):
     state.ledger.renew(state.member)
     factory = state.metadata.connection_factory
     services = SimpleNamespace(
+        admin_config=AdminConfig(),
         connections=state.public.connections,
         console=None,
         model_catalogs=ModelCatalogs(),
@@ -266,6 +268,10 @@ def reports(state, profile):
                 saved.id, request, SimpleNamespace(user_id=actor), include_dashboard=True
             )
         assert response["dashboard"].id == saved.id and bool(response["catalog"]) == (actor == ACTOR)
+        if actor == ACTOR:
+            assert 0 < response["maximumTiles"] <= services.admin_config.console.maximum_statements_per_run
+        else:
+            assert "maximumTiles" not in response
     auth.logout(token)
 
 
