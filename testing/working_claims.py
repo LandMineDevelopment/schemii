@@ -91,6 +91,8 @@ def application(origin, env):
     options = dict(base_url=origin, headers={"Origin": origin}, follow_redirects=False)
     with patch.dict(os.environ, env):
         with TestClient(create_app(), **options) as admin, closing(TestClient(admin.app, **options)) as user:
+            # Keep separate cookie jars on the one event loop that owns the application.
+            user.portal = admin.portal
             yield admin, user, admin.app.state.services.metadata.connection_factory
 
 
@@ -193,28 +195,34 @@ def lose_publication(factory, *, approval=False):
             cursor.execute("DROP SEQUENCE schemii.lost_publication")
 
 
-def check_upgrade(api, origin, writable, key, root, author):
-    env = settings("legacy", key)
-    deleted, operations = seed_legacy(MetadataConfig.from_env(env), writable)
-    # Normal startup upgrades the same metadata store, with no surviving profile to match.
-    with application(origin, env) as (admin, user, factory):
-        actor, profile = setup(api, admin, user, writable, root, author)
-        adapter_fixtures.check_store_contention(origin, key)
-        assert profile["id"] != deleted
-        Editor(api, user, actor, profile).blocked(legacy=True)
-        with factory() as connection, connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT operation_id FROM schemii.working_outcomes
-                WHERE profile_id = %s AND outcome = 'uncertain' AND nonce IS NULL
-                    AND claimed_at IS NULL AND writable_id IS NULL AND store_id IS NULL AND inode IS NULL
-            """, (deleted,))
-            assert {row["operation_id"] for row in cursor.fetchall()} == operations
-            cursor.execute("""
-                SELECT allow_schema_changes, allow_schema_apply, allow_import, allow_ai, allow_ai_write
-                FROM metadata.auth_role_connections WHERE role_id = 'prior'
-            """)
-            assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False,
-                                              allow_ai=True, allow_ai_write=False)]
+def check_upgrade(api, origin, timings):
+    from owner_handoff import check_handoffs, fixture_id
+
+    with claim_settings() as (env, root, author), stage(timings, "upgrade"):
+        writable = fixture_id()
+        key = env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"]
+        env = settings("legacy", key)
+        deleted, operations = seed_legacy(MetadataConfig.from_env(env), writable)
+        with application(origin, env) as (admin, user, factory):
+            actor, profile = setup(api, admin, user, writable, root, author)
+            adapter_fixtures.check_store_contention(origin, key)
+            assert profile["id"] != deleted
+            Editor(api, user, actor, profile).blocked("Café", legacy=True)
+            with factory() as connection, connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT operation_id FROM schemii.working_outcomes
+                    WHERE profile_id = %s AND outcome = 'uncertain' AND nonce IS NULL
+                        AND claimed_at IS NULL AND writable_id IS NULL AND store_id IS NULL AND inode IS NULL
+                """, (deleted,))
+                assert {row["operation_id"] for row in cursor.fetchall()} == operations
+                cursor.execute("""
+                    SELECT allow_schema_changes, allow_schema_apply, allow_import, allow_ai, allow_ai_write
+                    FROM metadata.auth_role_connections WHERE role_id = 'prior'
+                """)
+                assert cursor.fetchall() == [dict(allow_schema_changes=True, allow_schema_apply=False, allow_import=False,
+                                                  allow_ai=True, allow_ai_write=False)]
+            with stage(timings, "handoff"):
+                check_handoffs(env, factory, user, actor, profile)
 
 
 def check_memory(choice):
@@ -281,7 +289,8 @@ def failure(error, *files):
         return dict(stage="restart", **error.args[0])
     files = (*files, working_reviews.__file__, adapter_fixtures.__file__, model_relationships.__file__)
     frames = traceback.extract_tb(error.__traceback__)
-    lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files]
+    lines = [f.lineno for f in frames if f.filename == __file__ or f.filename in files
+             or f.filename.endswith("/owner_handoff.py")]
     return dict(error=type(error).__name__, lines=lines)
 
 
@@ -293,15 +302,12 @@ def restart_worker(check, api, *args):
 
 
 def restart(timings, check, api, *args):
-    # The new interpreter shares only durable storage and the fixture inputs.
     with stage(timings, "restart"), ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
         process.submit(restart_worker, check, api, *args).result()
 
 
 def check_assistant(api, origin, timings):
     with claim_settings() as (env, root, author), application(origin, env) as (admin, user, factory):
-        # Keep separate cookie jars on the one event loop that owns the application.
-        user.portal = admin.portal
         with stage(timings, "review"):
             actor, _ = setup(api, admin, user, None, root, author)
             work = Reviews(api, user, actor)
@@ -341,8 +347,6 @@ def check_recovery(api, origin, timings):
 
         restart(timings, check_restart, api, origin, env, root, author, actor, first,
                 (saved, current, original), (pending, latest, claim), interrupted)
-        with stage(timings, "upgrade"):
-            check_upgrade(api, origin, writable, env["SCHEMII_METADATA_ENCRYPTION_KEY_FILE"], root, author)
 
 
 def check_restart(api, origin, env, root, author, actor, first, committed, uncertain, interrupted):

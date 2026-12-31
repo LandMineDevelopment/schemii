@@ -440,7 +440,8 @@ if __name__ == "__main__":
     suites = {
         (): ("adapters", None),
         ("--managed",): ("managed-files", inputs.check_managed),
-        ("--recovery",): ("working-recovery", working_claims.check_recovery),
+        ("--claims",): ("working-recovery", working_claims.check_recovery),
+        ("--upgrade",): ("working-upgrade", working_claims.check_upgrade),
         ("--assistant",): ("working-assistant", working_claims.check_assistant),
     }
     evidence = [__file__, bulk.__file__]

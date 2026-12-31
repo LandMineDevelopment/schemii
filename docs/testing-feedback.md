@@ -66,9 +66,12 @@ relevant check and record its result and elapsed time.
   `managed-files` report passed with timings for `registration` and `restart`,
   followed by a successful cleanup record.
 - For working-copy recovery, use the same prepared images and run
-  `./start.sh --test-adapters --recovery` separately. Check that the
-  `working-recovery` report passed with timings for `interruption`,
-  `restart` and `upgrade`, followed by a successful cleanup record.
+  `./start.sh --test-adapters --recovery` separately. Require both disposable
+  fixtures to pass with their own cleanup records. The `working-upgrade`
+  report includes `upgrade` and its nested `handoff` check. The
+  `working-recovery` report includes `interruption` and `restart`.
+  Append `--upgrade` or `--claims` to select one half for focused work.
+  Count each enclosing run once and verify both halves on matching source.
 - For changes to working-copy assistant grants, attachment, approval or
   recovery, require both the paired adapters and a separate
   `./start.sh --test-adapters --assistant` run on the same source. Use the
@@ -170,7 +173,7 @@ The restart changes grants in the active session and checks that the
 second profile cannot unlock the first profile's saved work. Record this
 run separately. It adds no cases to the shared CI count.
 
-The separate recovery command uses a fresh disposable fixture. It checks
+The recovery command uses two fresh disposable fixtures. It checks
 overlapping saves, lost receipts after commit and interrupted approvals.
 After restart, a second profile must stay blocked on the original file
 while recovery proceeds on an isolated copy. It also checks upgrades from
