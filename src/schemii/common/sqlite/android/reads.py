@@ -10,7 +10,7 @@ from __future__ import annotations
 from schemii.common.backends import TargetIdentity
 from schemii.common.backends.adapter import ConnectionTest, Namespace
 from schemii.common.backends.design import DefinitionDesign
-from schemii.common.backends.files import MAX_BYTES
+from schemii.common.backends.files import MAX_BYTES, MAX_ROWS
 from schemii.common.backends.results import EditableRow, QueryResult, RowPage, Statement
 from schemii.common.backends.schema import ReadableSchema, SchemaModel
 
@@ -111,6 +111,8 @@ def _check_browse(args: dict, page: RowPage, identity: TargetIdentity) -> None:
     require(page.table.name == args["table"])
     require(len(page.result.rows) <= args["limit"])
     require(not page.has_more or len(page.result.rows) == args["limit"])
+    # The snapshot cap leaves no room for a lookahead row.
+    require(len(page.result.rows) < MAX_ROWS or page.has_more)
     working = page.table.key is not None or page.table.reason is not None
     require(working == (identity.role == "working"))
     require(not args["offset"] or (working and page.table.stable_key))

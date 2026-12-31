@@ -156,6 +156,18 @@ class ReadWireTests(TestCase):
             )
         self.assertFalse(self.owner.pending)
 
+    def test_snapshot_at_hard_cap_cannot_claim_a_complete_result(self):
+        args = dict(method="browse", table="t", offset=0, limit=1000)
+        result = ReadResult(("id",), tuple((n,) for n in range(1000))).as_query_result(
+            page_size=1000
+        )
+        page = RowPage(TableAccess("t", True), result, result.truncated)
+        self.assertTrue(self.call(args, page, SNAPSHOT).has_more)
+        packet = encode_page(page)
+        packet["result"]["truncated"] = False
+        with self.assertRaises(ProtocolError):
+            self.call(args, dict(document=packet), SNAPSHOT)
+
     def test_editable_row_rejects_a_different_valid_key(self):
         args = dict(method="row", table="t", key=pack_value(2**63 - 1))
         cells = (11, 2**63 - 1)
