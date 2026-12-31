@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "protocol": "2805e69a11aa5b3859c13fc70f0986992244a05cf672068a41046ac0e10b6c11",
+  "host": {
+    "repository": "LandMineDevelopment/android-shell-app",
+    "commit": "5ffaa47336232ca36cb4597a573f8c289a84deab",
+    "sha256": {
+      "sqlite_ipc/__init__.py": "d0e4529189f4fcc22472ca1efb125d026ba8de7e3f02978884969b36e74a0bbc",
+      "sqlite_ipc/host.py": "2f3e3697ff989261a48af9c64e23a391c9219355ded9a29149d5f5daa9d04496",
+      "sqlite_ipc/control.py": "212bfefb6f434d0938853ed615b1cb5c3b3cb6de6711898892a8dad95798bdb8",
+      "sqlite_owner/__init__.py": "93b83a38f76b23c35a8a637a2554ae610ab1f057fd2309798c9e9bf31cfa21f0",
+      "sqlite_owner/evidence.py": "76245847a77b21d3b6057bd8887c249a3336cac70db6d577725e228625c0f75b",
+      "sqlite_owner/native.py": "708a0950c98f0b1bfa1134eff45e316264409b84608419e45205ac2958ac1af2",
+      "sqlite_owner/seed.py": "e5764c0bc38fea3885ca7f71360d326f321f81d0634db79fce5b18a2380d718e",
+      "sqlite_owner/store.py": "cb6e6a879e6df1185bc47900111381790ceb360977cb8f8f8947a5a40388042a"
+    }
+  },
+  "packages": {
+    "annotated-types": {
+      "file": "annotated_types-0.8.0-py3-none-any.whl",
+      "sha256": "f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0",
+      "url": "https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl",
+      "version": "0.8.0"
+    },
+    "psycopg": {
+      "file": "psycopg-3.3.4-py3-none-any.whl",
+      "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a",
+      "url": "https://files.pythonhosted.org/packages/5c/e0/7b3dee031daae7743609ce3c746565d4a3ed7c2c186479eb48e34e838c64/psycopg-3.3.4-py3-none-any.whl",
+      "version": "3.3.4"
+    },
+    "psycopg-c": {
+      "file": "psycopg_c-3.3.4.tar.gz",
+      "sha256": "ed8106128b2d04359c185fc9641b4409abfce4d0b6fb1d1ff6800646e27f1a22",
+      "url": "https://files.pythonhosted.org/packages/21/7c/c08364f2eab2913e4068b3b955d963e7a3491986a85429990969525def30/psycopg_c-3.3.4.tar.gz",
+      "version": "3.3.4"
+    },
+    "pydantic": {
+      "file": "pydantic-2.13.5-py3-none-any.whl",
+      "sha256": "346a034f080da3755d8e9cb5e00e8b07de1d39e4f6e2c87d8ab7cafa0b269a73",
+      "url": "https://files.pythonhosted.org/packages/eb/47/c95ffc2009878c7aac0c5e08528022dcb885933252a88b5f170058014464/pydantic-2.13.5-py3-none-any.whl",
+      "version": "2.13.5"
+    },
+    "pydantic-core": {
+      "file": "pydantic_core-2.46.5.tar.gz",
+      "sha256": "10416c15b8839ecc4ef4d0885da76da6fd0f67333a0eb8aff6d93c4b8f2910fc",
+      "url": "https://files.pythonhosted.org/packages/af/f9/8a06bea35ef8daf588f707784c973a7046e0034c8d8cfb08828eeffb8b75/pydantic_core-2.46.5.tar.gz",
+      "version": "2.46.5"
+    },
+    "sqlglot": {
+      "file": "sqlglot-28.10.1-py3-none-any.whl",
+      "sha256": "214aef51fd4ce16407022f81cfc80c173409dab6d0f6ae18c52b43f43b31d4dd",
+      "url": "https://files.pythonhosted.org/packages/55/ff/5a768b34202e1ee485737bfa167bd84592585aa40383f883a8e346d767cc/sqlglot-28.10.1-py3-none-any.whl",
+      "version": "28.10.1"
+    },
+    "typing-extensions": {
+      "file": "typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "version": "4.16.0"
+    },
+    "typing-inspection": {
+      "file": "typing_inspection-0.4.4-py3-none-any.whl",
+      "sha256": "65b8397ba37ccbce054456aaccddfc91e6e3083c92824df348d96ca832f3f147",
+      "url": "https://files.pythonhosted.org/packages/67/81/4add07e5172b7ac40d8ed5ff580409a7801a4fe26d529bdd915401dabfbe/typing_inspection-0.4.4-py3-none-any.whl",
+      "version": "0.4.4"
+    }
+  },
+  "initializers": {
+    "pydantic_core._pydantic_core": "PyInit__pydantic_core",
+    "psycopg_c.pq": "PyInit_pq",
+    "psycopg_c._psycopg": "PyInit__psycopg"
+  }
+}
