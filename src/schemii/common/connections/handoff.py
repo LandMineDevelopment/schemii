@@ -18,10 +18,10 @@ from schemii.common.metadata.membership import MembershipLost
 from schemii.common.metadata.permits import Ticket
 from schemii.common.metadata.routing import Dispatch, ReservationConflict, Selection
 
+from .action import Action as Action
 from .directory import Directory
 from .enrollment import Enrollment
 from .operations import (
-    OperationPlacement,
     TargetBinding,
     TargetChangedError,
     TargetPermissions,
@@ -35,48 +35,6 @@ class Intent:
     purpose: str
     resource: str
     item: str | None = None
-
-
-@dataclass(frozen=True)
-class Action:
-    plan: OperationPlacement
-    path: str
-    revisions: tuple[str | int, ...] = ()
-    method: str = "POST"
-    query: bytes = b""
-
-    def evidence(self) -> bytes:
-        p = self.plan
-        i = p.binding.identity
-        need = p.requirement
-        # Include the operator's target revision and every authorization version,
-        # never the submitted document, SQL, mount, host or browser credentials.
-        return sha256(
-            json.dumps(
-                [
-                    self.method,
-                    self.path,
-                    self.query.hex(),
-                    self.revisions,
-                    p.binding.actor_id,
-                    p.binding.product,
-                    i.profile_id,
-                    i.owner_id,
-                    i.revision,
-                    p.role_id,
-                    p.grant_revision,
-                    p.primary.value,
-                    need.resource.backend,
-                    need.resource.parts,
-                    need.resource.generation,
-                    need.profile_version,
-                    need.locality.value,
-                    sorted(x.value for x in need.operations),
-                    sorted(x.value for x in need.traits),
-                ],
-                separators=(",", ":"),
-            ).encode()
-        ).digest()
 
 
 @dataclass(frozen=True)

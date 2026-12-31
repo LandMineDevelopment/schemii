@@ -52,6 +52,23 @@ def scope(primary=Op.CONSOLE_READ, *also):
 
 
 class OwnerHandoffTests(TestCase):
+    def test_restricted_imports_preserve_desktop_exports(self):
+        from schemii.common import api, metadata
+        from schemii.common.api import errors, middleware, routes
+        from schemii.common.connections import action, handoff
+        from schemii.common.metadata import factory, models
+
+        self.assertIs(handoff.Action, action.Action)
+        for package, modules in (
+            (api, (errors, middleware, routes)),
+            (metadata, (factory, models)),
+        ):
+            for name in package.__all__:
+                source = next(module for module in modules if hasattr(module, name))
+                self.assertIs(getattr(package, name), getattr(source, name))
+            with self.assertRaises(AttributeError):
+                getattr(package, "unknown_export")
+
     def test_closed_binding(self):
         request = binding()
         for field, value in dict(
