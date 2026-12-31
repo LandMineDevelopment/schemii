@@ -163,7 +163,7 @@ def decode_page(doc: dict) -> RowPage:
     return page
 
 
-def _check_row(row: EditableRow) -> None:
+def _check_row(row: EditableRow, *, expected_key: int | None = None) -> None:
     result = row.result
     require(not result.truncated and len(result.rows) == 1)
     require(digest(row.schema_fingerprint) and digest(row.row_digest))
@@ -184,6 +184,7 @@ def _check_row(row: EditableRow) -> None:
             if type(value) is int:
                 # Only the INTEGER PRIMARY KEY is a read-only integer.
                 require(not field.nullable)
+                require(expected_key is None or value == expected_key)
                 keys += 1
     require(keys == 1)
 
@@ -203,7 +204,7 @@ def encode_row(row: EditableRow) -> dict:
     )
 
 
-def decode_row(doc: dict) -> EditableRow:
+def decode_row(doc: dict, *, expected_key: int | None = None) -> EditableRow:
     fields(doc, "result", "fields", "schemaFingerprint", "rowDigest")
     result = _decode_result(doc["result"])
     items = doc["fields"]
@@ -215,5 +216,5 @@ def decode_row(doc: dict) -> EditableRow:
     row = EditableRow(
         result, tuple(metadata), doc["schemaFingerprint"], doc["rowDigest"]
     )
-    _check_row(row)
+    _check_row(row, expected_key=expected_key)
     return row
