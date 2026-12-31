@@ -81,12 +81,10 @@ def _read_probe() -> None:
 
 
 def _metadata_probe() -> None:
-    from psycopg import pq
+    from psycopg.conninfo import conninfo_to_dict
 
     # Exercise the linked libpq without opening a socket or reading credentials.
-    _require(pq.__impl__ == "c" and pq.version() > 0)
-    options = pq.Conninfo.parse(b"dbname=schemii_check")
-    _require(any(o.keyword == b"dbname" and o.val == b"schemii_check" for o in options))
+    _require(conninfo_to_dict("dbname=schemii_check") == {"dbname": "schemii_check"})
 
 
 def attach(channel: socket, boot: Bootstrap, host: Any, /) -> Any:

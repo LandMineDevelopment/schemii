@@ -67,7 +67,7 @@ Use a separate target directory containing exactly the locked distributions
 built for this host, including the C implementation of Psycopg.
 
 ```sh
-python -ISB dev/android_owner_graph.py "$PHONE_SOURCES" "$HOST_SITE" > owner-graph.json
+python -ISB src/schemii/common/sqlite/android/build_graph.py "$PHONE_SOURCES" "$HOST_SITE" > owner-graph.json
 ```
 
 The inventory separates the interpreter and build tool from bootstrap, phone
@@ -82,7 +82,10 @@ also authenticate the archives, final binaries and paired release.
   order, and leave `sys.path` empty. Set `PSYCOPG_IMPL=c` before initialization.
   Register the lock's dotted module names and initializers with
   [PyImport_AppendInittab](https://docs.python.org/3.14/c-api/import.html#c.PyImport_AppendInittab)
-  and supply the appropriate built-in standard library modules.
+  and supply the appropriate built-in standard library modules. Include
+  ASCII, UTF-8, the inventory timestamp parser and the target's sysconfig
+  data. Android ctypes needs the matching libpython in the same namespace.
+  Do not copy Linux sysconfig or assume the host extension list is portable.
 - Link both Psycopg modules against the same packaged libpq. Record its actual
   TLS libraries, the host's libffi dependency and all remaining transitive
   native dependencies. The existing phone file primitives use `_ctypes`.

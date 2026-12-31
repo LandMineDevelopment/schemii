@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[5]
 LOCK = ROOT / "dev/android-owner.lock.json"
 
 
@@ -83,10 +83,24 @@ def graph(host: Path, site: Path) -> dict:
     executor = import_module("schemii.common.sqlite.android.executor")
     if executor.CONTRACT != lock["protocol"]:
         raise ValueError("Unpaired Schemii protocol")
+    # Isolated CPython may request ASCII before it has any import paths.
+    import_module("encodings.ascii")
+    import_module("encodings.utf_8")
     record("bootstrap")
     control = import_module("sqlite_ipc.control")
     if control.V1 != executor.CONTRACT:
         raise ValueError("Unpaired host protocol")
+    # Both manifest decoders lazy-load the timestamp parser at first acquisition.
+    from datetime import datetime
+
+    stamp = "2026-12-31T03:04:05Z"
+    formats = (
+        import_module("sqlite_owner.evidence").STAMP,
+        import_module("schemii.common.sqlite.android.inventory").STAMP,
+    )
+    for fmt in formats:
+        if datetime.strptime(stamp, fmt).strftime(fmt) != stamp:
+            raise ValueError("Incompatible owner inventory timestamp")
     record("hostControl")
     executor._read_probe()
     import_module("schemii.common.sqlite.adapter")
