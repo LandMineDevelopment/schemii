@@ -197,7 +197,15 @@ def encode_readable(result: ReadableSchema) -> dict:
         def visible(table: str, names: tuple[str, ...]) -> bool:
             return all((table, name) in result.allowed_columns for name in names)
 
-        tables = []
+        # A REFERENCES with omitted columns can repeat a very long parent
+        # key thousands of times. Refer only to visible tables and ordinals.
+        indexes: dict[str, int] = {}
+        ordinals: dict[tuple[str, str], int] = {}
+
+        def refs(table: str, parts: tuple[str, ...]) -> list[int]:
+            return [ordinals[table, name] for name in parts]
+
+        tables: list[dict] = []
         for table in schema.tables:
             if table.namespace != "main" or table.kind != "table":
                 continue
@@ -214,19 +222,23 @@ def encode_readable(result: ReadableSchema) -> dict:
                 if (table.name, c.name) in result.allowed_columns
             ]
             if columns:
+                indexes[table.name] = len(tables)
+                for column in table.columns:
+                    if (table.name, column.name) in result.allowed_columns:
+                        ordinals[table.name, column.name] = column.ordinal
                 primary = table.primary_key
                 tables.append(
                     dict(
                         name=table.name,
                         fingerprint=table.fingerprint,
                         columns=columns,
-                        primaryKey=list(primary.columns)
+                        primaryKey=refs(table.name, primary.columns)
                         if primary
                         and primary.validated is True
                         and visible(table.name, primary.columns)
                         else None,
                         uniqueKeys=[
-                            list(k.columns)
+                            refs(table.name, k.columns)
                             for k in table.unique_constraints
                             if k.validated is True and visible(table.name, k.columns)
                         ],
@@ -234,10 +246,10 @@ def encode_readable(result: ReadableSchema) -> dict:
                 )
         relationships = [
             dict(
-                source=r.source_table,
-                sourceColumns=list(r.source_columns),
-                target=r.target_table,
-                targetColumns=list(r.target_columns),
+                source=indexes[r.source_table],
+                sourceColumns=refs(r.source_table, r.source_columns),
+                target=indexes[r.target_table],
+                targetColumns=refs(r.target_table, r.target_columns),
             )
             for r in schema.relationships
             if r.source_namespace == r.target_namespace == "main"
@@ -253,17 +265,21 @@ def encode_readable(result: ReadableSchema) -> dict:
         )
         # The single transmitted set of columns is the mask. No separate field
         # can widen access or reveal names outside the projection.
-        require(decode_readable(doc).allowed_columns == result.allowed_columns)
-        return doc
+        require(ordinals.keys() == result.allowed_columns)
+    if len(encode_frame(doc)) - 4 > MAX_BYTES:
+        raise SnapshotReadError("snapshot_limit")
+    return doc
 
 
-def _parts(columns: dict[str, SchemaColumn], names: list) -> tuple[str, ...]:
-    require(type(names) is list and 0 < len(names) <= MAX_COLUMNS)
-    require(len(set(names)) == len(names))
-    for name in names:
-        column = columns[name]
-        require(column.collation_name and column.family != "unknown")
-    return tuple(names)
+def _parts(
+    columns: dict[int, SchemaColumn], ordinals: list
+) -> tuple[SchemaColumn, ...]:
+    require(type(ordinals) is list and 0 < len(ordinals) <= MAX_COLUMNS)
+    require(all(integer(n, 1, MAX_COLUMNS) for n in ordinals))
+    require(len(set(ordinals)) == len(ordinals))
+    parts = tuple(columns[n] for n in ordinals)
+    require(all(c.collation_name and c.family != "unknown" for c in parts))
+    return parts
 
 
 def _table(doc: dict) -> SchemaObject:
@@ -274,7 +290,7 @@ def _table(doc: dict) -> SchemaObject:
     require(type(entries) is list and 0 < len(entries) <= MAX_COLUMNS)
     previous = 0
     names = set()
-    columns: dict[str, SchemaColumn] = {}
+    columns: dict[int, SchemaColumn] = {}
     for entry in entries:
         fields(entry, "name", "ordinal", "dataType", "family", "nullable", "collation")
         name, ordinal, declared = entry["name"], entry["ordinal"], entry["dataType"]
@@ -288,7 +304,7 @@ def _table(doc: dict) -> SchemaObject:
             else (temporal_family(declared) or _FAMILIES[_affinity(declared, None)])
         )
         require(entry["family"] == family)
-        columns[name] = SchemaColumn(
+        columns[ordinal] = SchemaColumn(
             name=name,
             ordinal=ordinal,
             data_type=declared,
@@ -302,10 +318,9 @@ def _table(doc: dict) -> SchemaObject:
     keys: set[tuple[str, ...]] = set()
 
     def key(parts: list) -> SchemaKey:
-        labels = _parts(columns, parts)
-        require(
-            labels not in keys and all(columns[c].nullable is False for c in labels)
-        )
+        facts = _parts(columns, parts)
+        labels = tuple(c.name for c in facts)
+        require(labels not in keys and all(c.nullable is False for c in facts))
         keys.add(labels)
         return SchemaKey(columns=labels, validated=True)
 
@@ -332,37 +347,48 @@ def decode_readable(document: dict) -> ReadableSchema:
         )
         remaining = MAX_ROWS
         objects, relationships = [], []
-        tables: dict[str, dict[str, SchemaColumn]] = {}
+        tables: list[dict[int, SchemaColumn]] = []
         names = set()
         for entry in document["tables"]:
             table = _table(entry)
             require(_fold(table.name) not in names)
             names.add(_fold(table.name))
-            tables[table.name] = {c.name: c for c in table.columns}
+            tables.append({c.ordinal: c for c in table.columns})
             objects.append(table)
             remaining -= 1 + len(table.columns) + len(table.unique_constraints)
             require(remaining >= 0)
         for edge in document["relationships"]:
             fields(edge, "source", "sourceColumns", "target", "targetColumns")
-            left, right = tables[edge["source"]], tables[edge["target"]]
-            source = _parts(left, edge["sourceColumns"])
-            target = _parts(right, edge["targetColumns"])
+            left, right = edge["source"], edge["target"]
             require(
-                all(
-                    left[s].family == right[t].family
-                    for s, t in zip(source, target, strict=True)
-                )
+                integer(left, 0, len(tables) - 1) and integer(right, 0, len(tables) - 1)
             )
+            source = _parts(tables[left], edge["sourceColumns"])
+            target = _parts(tables[right], edge["targetColumns"])
+            require(
+                all(s.family == t.family for s, t in zip(source, target, strict=True))
+            )
+            # Nullable UNIQUE proves equality joins but does not appear
+            # in the stable keys. A fully non-null target must be present.
+            parent = objects[right]
+            target_names = tuple(c.name for c in target)
+            if all(c.nullable is False for c in target):
+                require(
+                    any(
+                        key is not None and set(key.columns) == set(target_names)
+                        for key in (parent.primary_key, *parent.unique_constraints)
+                    )
+                )
             remaining -= len(source)
             require(remaining >= 0)
             relationships.append(
                 SchemaRelationship(
                     source_namespace="main",
-                    source_table=edge["source"],
-                    source_columns=source,
+                    source_table=objects[left].name,
+                    source_columns=tuple(c.name for c in source),
                     target_namespace="main",
-                    target_table=edge["target"],
-                    target_columns=target,
+                    target_table=parent.name,
+                    target_columns=target_names,
                 )
             )
         schema = SchemaModel(
@@ -376,5 +402,5 @@ def decode_readable(document: dict) -> ReadableSchema:
         )
         return ReadableSchema(
             schema,
-            frozenset((table, name) for table in tables for name in tables[table]),
+            frozenset((table.name, c.name) for table in objects for c in table.columns),
         )

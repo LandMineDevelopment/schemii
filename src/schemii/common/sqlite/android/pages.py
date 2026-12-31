@@ -1,6 +1,8 @@
-"""Paired v1 browse and editable-row documents for the SQLite owner."""
+"""Bounded SQLite results, browse pages and editable rows for paired v1 builds."""
 
 from __future__ import annotations
+
+from math import isfinite
 
 from schemii.common.backends.console import ConsoleResultColumn
 from schemii.common.backends.files import (
@@ -8,6 +10,7 @@ from schemii.common.backends.files import (
     MAX_COLUMNS,
     MAX_ROWS,
     MAX_VALUE,
+    SnapshotReadError,
     size,
 )
 from schemii.common.backends.results import (
@@ -19,17 +22,23 @@ from schemii.common.backends.results import (
 )
 
 from ..catalog import _fold
-from ..working_rows import _NO_FIELDS, _TOO_LARGE, _digest
+from ..working_rows import TABLE_REASONS, _NO_FIELDS, _NO_KEY, _TOO_LARGE, _digest
 from .fields import digest, fields, integer, require
 from .frames import pack_value, unpack_value
 from .operations import _columns, _text
 
 
-def _budget(columns: list, count: int | None, length: int, truncated: bool) -> int:
+def _budget(
+    columns: list, count: int | None, length: int, truncated: bool, method: str
+) -> int:
     remaining = MAX_BYTES - _columns(columns)
     require(remaining >= 0 and length <= MAX_ROWS)
-    # SELECT * from a single table has no aliases to disambiguate.
-    require(len(set(map(_fold, columns))) == len(columns))
+    if method == "table":
+        # SELECT * from a single table has no aliases to disambiguate.
+        require(len(set(map(_fold, columns))) == len(columns))
+    else:
+        # Query projections are positional and always report their actual count.
+        require(method in ("query", "explain") and count is not None)
     require(count is None or integer(count, length, length))
     require(type(truncated) is bool and (not truncated or length > 0))
     return remaining
@@ -43,10 +52,10 @@ def _charge(remaining: int, row: tuple) -> int:
     return remaining
 
 
-def _encode_result(result: QueryResult) -> dict:
-    # Only SQLite's single, non-replayable SELECT can produce these records.
+def encode_result(result: QueryResult, *, method: str = "table") -> dict:
     require(type(result) is QueryResult and integer(result.statement_index, 0, 0))
-    require(result.command == "SELECT" and result.replayable is False)
+    command = "EXPLAIN" if method == "explain" else "SELECT"
+    require(result.command == command and result.replayable is False)
     require(1 <= len(result.columns) <= MAX_COLUMNS)
     require(
         all(
@@ -56,21 +65,29 @@ def _encode_result(result: QueryResult) -> dict:
     )
     columns = [column.name for column in result.columns]
     count = result.row_count
-    remaining = _budget(columns, count, len(result.rows), result.truncated)
+    remaining = _budget(columns, count, len(result.rows), result.truncated, method)
     rows = []
     for row in result.rows:
         require(len(row) == len(columns))
+        # SQLite can return +/-Inf. Refuse that native read before framing.
+        # Nonfinite input *on the wire* remains a fatal protocol violation.
+        if any(type(value) is float and not isfinite(value) for value in row):
+            raise SnapshotReadError("snapshot_invalid")
         rows.append(list(map(pack_value, row)))
         remaining = _charge(remaining, row)
-    return dict(columns=columns, rows=rows, rowCount=count, truncated=result.truncated)
+    doc: dict = dict(columns=columns, rows=rows, truncated=result.truncated)
+    if method == "table":
+        doc["rowCount"] = count
+    return doc
 
 
-def _decode_result(doc: dict) -> QueryResult:
-    fields(doc, "columns", "rows", "rowCount", "truncated")
+def decode_result(doc: dict, *, method: str = "table") -> QueryResult:
+    extra = ("rowCount",) if method == "table" else ()
+    fields(doc, "columns", "rows", "truncated", *extra)
     columns, rows = doc["columns"], doc["rows"]
-    count, truncated = doc["rowCount"], doc["truncated"]
     require(type(rows) is list)
-    remaining = _budget(columns, count, len(rows), truncated)
+    count, truncated = doc.get("rowCount", len(rows)), doc["truncated"]
+    remaining = _budget(columns, count, len(rows), truncated, method)
     values = []
     for row in rows:
         require(type(row) is list and len(row) == len(columns))
@@ -78,7 +95,8 @@ def _decode_result(doc: dict) -> QueryResult:
         remaining = _charge(remaining, cells)
         values.append(cells)
     labels = tuple(ConsoleResultColumn(name=n, data_type="dynamic") for n in columns)
-    return QueryResult(0, "SELECT", labels, tuple(values), truncated, count)
+    command = "EXPLAIN" if method == "explain" else "SELECT"
+    return QueryResult(0, command, labels, tuple(values), truncated, count)
 
 
 def _original_size(value: object, length: int | None) -> int:
@@ -109,7 +127,8 @@ def _check_page(page: RowPage) -> None:
         require(type(table.key) is str and table.key in names)
         index = names.index(table.key)
         require(all(type(row[index]) is int for row in result.rows))
-    require(table.reason is None or _text(table.reason))
+    require(table.reason is None or table.reason in TABLE_REASONS)
+    require((not table.key) == (table.reason == _NO_KEY))
     require(len(page.row_reasons) == len(page.truncated) == len(result.rows) <= 100)
     for row, reason, lengths in zip(
         result.rows, page.row_reasons, page.truncated, strict=True
@@ -126,7 +145,7 @@ def _check_page(page: RowPage) -> None:
 
 def encode_page(page: RowPage) -> dict:
     require(type(page) is RowPage)
-    result = _encode_result(page.result)
+    result = encode_result(page.result)
     _check_page(page)
     table = page.table
     return dict(
@@ -149,7 +168,7 @@ def decode_page(doc: dict) -> RowPage:
     access = TableAccess(
         table["name"], table["stableKey"], table["key"], table["reason"]
     )
-    result = _decode_result(doc["result"])
+    result = decode_result(doc["result"])
     reasons, lengths = doc["rowReasons"], doc["truncated"]
     require(type(reasons) is list and type(lengths) is list)
     require(len(reasons) == len(lengths) <= 100)
@@ -189,10 +208,10 @@ def _check_row(row: EditableRow, *, expected_key: int | None = None) -> None:
     require(keys == 1)
 
 
-def encode_row(row: EditableRow) -> dict:
+def encode_row(row: EditableRow, *, expected_key: int | None = None) -> dict:
     require(type(row) is EditableRow)
-    result = _encode_result(row.result)
-    _check_row(row)
+    result = encode_result(row.result)
+    _check_row(row, expected_key=expected_key)
     return dict(
         result=result,
         fields=[
@@ -206,7 +225,7 @@ def encode_row(row: EditableRow) -> dict:
 
 def decode_row(doc: dict, *, expected_key: int | None = None) -> EditableRow:
     fields(doc, "result", "fields", "schemaFingerprint", "rowDigest")
-    result = _decode_result(doc["result"])
+    result = decode_result(doc["result"])
     items = doc["fields"]
     require(type(items) is list and len(items) == len(result.columns))
     metadata = []

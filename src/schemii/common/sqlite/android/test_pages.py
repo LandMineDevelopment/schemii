@@ -60,6 +60,11 @@ class PageTests(TestCase):
         self.assertTrue(large.row_reasons[0])
         unkeyed = self.session.browse(BrowseRequest("unkeyed"))
         self.assertTrue(unkeyed.table.reason)
+        leaked = encode_page(unkeyed)
+        leaked["table"]["reason"] = "unexpected native diagnostic"
+        leaked["rowReasons"] = [leaked["table"]["reason"]] * len(unkeyed.result.rows)
+        with self.assertRaises(ProtocolError):
+            decode_page(leaked)
         empty = self.session.browse(BrowseRequest("t", offset=3))
         for original in (page, large, unkeyed, empty):
             doc = decode_frame(encode_frame(encode_page(original)))

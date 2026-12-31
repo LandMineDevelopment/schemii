@@ -18,12 +18,18 @@ from ..codec import database_key
 from ..ddl.document import SQLiteDesignDocument
 from ..ddl.export import export_sqlite_json
 from ..policy import _MAX_BINDS, validate_read
-from ..reader import ReadResult
 from .catalogs import decode_catalog, decode_readable, encode_catalog, encode_readable
 from .fields import fields, require
 from .frames import ProtocolError, _decode, encode_frame, pack_value, unpack_value
 from .operations import validate_args
-from .pages import decode_page, decode_row, encode_page, encode_row
+from .pages import (
+    decode_page,
+    decode_result,
+    decode_row,
+    encode_page,
+    encode_result,
+    encode_row,
+)
 from .protocol import Request
 
 _Doc = SchemaModel | ReadableSchema | RowPage | EditableRow
@@ -94,30 +100,48 @@ def user_statement(args: dict) -> Statement:
     )
 
 
-def encode_read(request: Request, value: _Doc | ReadResult | str | None) -> dict:
-    """Build a CALL success body for Transcript.answer from owner-native results."""
-    require(request.op == "CALL")
-    method = request.args["method"]
-    if method == "test_connection" and type(value) is str:
-        return dict(version=value)
+def _key(args: dict, identity: TargetIdentity) -> int:
+    key = unpack_value(args["key"])
+    if identity.role != "working" or type(key) is not int:
+        raise ProtocolError("Invalid row request")
+    return key
+
+
+def _check_browse(args: dict, page: RowPage, identity: TargetIdentity) -> None:
+    require(page.table.name == args["table"])
+    require(len(page.result.rows) <= args["limit"])
+    require(not page.has_more or len(page.result.rows) == args["limit"])
+    working = page.table.key is not None or page.table.reason is not None
+    require(working == (identity.role == "working"))
+    require(not args["offset"] or (working and page.table.stable_key))
+    require(not working or args["limit"] <= 100)
+
+
+def encode_read(request: Request, value: _Result, *, identity: TargetIdentity) -> dict:
+    """Build a CALL success body directly from the existing adapter's result."""
+    require(request.op == "CALL" and identity.resource.backend == "sqlite")
+    args = request.args
+    method = args["method"]
+    if method == "test_connection" and type(value) is ConnectionTest:
+        require(value.ok is True and value.database == database_key(identity))
+        return dict(version=value.server_version)
     if method == "validate_grant" and value is None:
         return {}
-    if method == "namespaces" and value is None:
+    if method == "namespaces" and value == (Namespace("main"),):
         return dict(namespaces=["main"])
     if method == "catalog" and type(value) is SchemaModel:
+        require(value.identity == identity)
         return dict(document=encode_catalog(value))
     if method == "readable" and type(value) is ReadableSchema:
+        require(value.schema.identity == identity)
         return dict(document=encode_readable(value))
     if method == "browse" and type(value) is RowPage:
+        _check_browse(args, value, identity)
         return dict(document=encode_page(value))
     if method == "row" and type(value) is EditableRow:
-        return dict(document=encode_row(value))
-    if method in ("query", "explain") and type(value) is ReadResult:
-        return dict(
-            columns=list(value.columns),
-            rows=[list(map(pack_value, row)) for row in value.rows],
-            truncated=value.truncated,
-        )
+        return dict(document=encode_row(value, expected_key=_key(args, identity)))
+    if method in ("query", "explain") and type(value) is QueryResult:
+        return encode_result(value, method=method)
     raise ProtocolError("Unexpected SQLite result")
 
 
@@ -133,26 +157,14 @@ def decode_read(request: Request, body: dict, *, identity: TargetIdentity) -> _R
     if method == "namespaces":
         return (Namespace("main"),)
     if method in ("query", "explain"):
-        rows = tuple(tuple(map(unpack_value, row)) for row in body["rows"])
-        # Ordinary SQLite returns INTEGER for booleans.
-        require(all(type(v) is not bool for row in rows for v in row))
-        raw = ReadResult(tuple(body["columns"]), rows, body["truncated"])
-        return raw.as_query_result(explain=method == "explain")
+        return decode_result(body, method=method)
     fields(body, "document")
     if method == "row":
-        key = unpack_value(args["key"])
-        if identity.role != "working" or type(key) is not int:
-            raise ProtocolError("Invalid row request")
-        return decode_row(body["document"], expected_key=key)
+        return decode_row(body["document"], expected_key=_key(args, identity))
     result = _decode_document(method + "_result", body["document"])
     if isinstance(result, (SchemaModel, ReadableSchema)):
         schema = result.schema if isinstance(result, ReadableSchema) else result
         require(schema.identity == identity)
     elif isinstance(result, RowPage):
-        require(result.table.name == args["table"])
-        require(len(result.result.rows) <= args["limit"])
-        working = result.table.key is not None or result.table.reason is not None
-        require(working == (identity.role == "working"))
-        require(not args["offset"] or (working and result.table.stable_key))
-        require(not working or args["limit"] <= 100)
+        _check_browse(args, result, identity)
     return result

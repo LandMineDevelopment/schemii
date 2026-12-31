@@ -32,9 +32,11 @@ SNAPSHOT = TargetIdentity(
 )
 
 
-def inspect(identity=WORKING):
+def inspect(identity=WORKING, *, ddl=None):
     with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript("""
+        db.executescript(
+            ddl
+            or """
             CREATE TABLE parent(
                 id INTEGER PRIMARY KEY,
                 code TEXT COLLATE NOCASE NOT NULL UNIQUE,
@@ -48,7 +50,8 @@ def inspect(identity=WORKING):
             );
             CREATE VIEW concealed AS SELECT private_note FROM parent;
             CREATE TRIGGER parent AFTER INSERT ON parent BEGIN SELECT 1; END;
-        """)
+        """
+        )
 
         def query(sql, args):
             cursor = db.execute(sql, args)
@@ -58,6 +61,28 @@ def inspect(identity=WORKING):
 
 
 class CatalogTests(TestCase):
+    def test_implicit_long_parent_names_are_transmitted_once(self):
+        name = "k" * 7100
+        ddl = f'CREATE TABLE p("{name}" INTEGER PRIMARY KEY);' + "".join(
+            f"CREATE TABLE child{i}(f INTEGER REFERENCES p);" for i in range(150)
+        )
+        projection = readable(inspect(ddl=ddl))
+        packet = encode_frame(encode_readable(projection))
+        self.assertEqual(packet.count(name.encode()), 1)
+        self.assertEqual(len(projection.schema.relationships), 150)
+        self.assertEqual(decode_readable(decode_frame(packet)), projection)
+
+    def test_nullable_unique_and_reordered_nonnull_keys_survive(self):
+        ddl = """
+            CREATE TABLE p(a INTEGER NOT NULL, b INTEGER NOT NULL, c TEXT UNIQUE,
+                           UNIQUE(a,b));
+            CREATE TABLE t(x INTEGER, y INTEGER, z TEXT REFERENCES p(c),
+                           FOREIGN KEY(x,y) REFERENCES p(b,a));
+        """
+        projection = readable(inspect(ddl=ddl))
+        self.assertEqual(len(projection.schema.relationships), 2)
+        self.assertEqual(decode_readable(encode_readable(projection)), projection)
+
     def test_inspection_round_trips_native_and_readable_facts(self):
         for identity in (WORKING, SNAPSHOT):
             catalog = inspect(identity)
@@ -189,8 +214,13 @@ class CatalogTests(TestCase):
                 )
         for invalid in (
             dict(doc, tables=[parent, child, dict(child, name="CHILD")]),
-            dict(doc, tables=[dict(parent, primaryKey=["private_note"]), child]),
-            dict(doc, tables=[dict(parent, uniqueKeys=[["code", "code"]]), child]),
+            dict(doc, tables=[dict(parent, primaryKey=[3]), child]),
+            dict(doc, tables=[dict(parent, uniqueKeys=[[2, 2]]), child]),
+            dict(doc, tables=[dict(parent, uniqueKeys=[]), child]),
+            dict(doc, relationships=[dict(doc["relationships"][0], target=False)]),
+            dict(
+                doc, relationships=[dict(doc["relationships"][0], targetColumns=[True])]
+            ),
             dict(
                 doc,
                 relationships=[

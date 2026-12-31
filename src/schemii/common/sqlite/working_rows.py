@@ -37,22 +37,28 @@ if TYPE_CHECKING:
 
 _TOO_LARGE = "This record exceeds the 65,536-byte editing limit."
 _NO_FIELDS = "This record has no editable text or integer fields."
+_NO_KEY = "Editing requires a single INTEGER PRIMARY KEY that aliases the rowid."
+_UNRESOLVED = "This table has an unresolved foreign key."
+_TRIGGER = "Tables with triggers are read-only."
+_INDEX = "Tables with partial or expression indexes are read-only."
+_CASCADE = "Updating this table could change other records."
+TABLE_REASONS = (_NO_KEY, _UNRESOLVED, _TRIGGER, _INDEX, _CASCADE)
 
 
 def _describe(catalog: SQLiteCatalog, table: SQLiteObject, stable: bool) -> TableAccess:
     key = rowid_key(catalog, table)
     reason = None
     if not key:
-        reason = "Editing requires a single INTEGER PRIMARY KEY that aliases the rowid."
+        reason = _NO_KEY
     elif table.warnings:
-        reason = "This table has an unresolved foreign key."
+        reason = _UNRESOLVED
     else:
         for item in catalog.objects:
             if _fold(item.table_name) == _fold(table.name):
                 if item.kind == "trigger":
-                    reason = "Tables with triggers are read-only."
+                    reason = _TRIGGER
                 if item.kind == "index" and item.warnings:
-                    reason = "Tables with partial or expression indexes are read-only."
+                    reason = _INDEX
             for fk in item.foreign_keys or ():
                 if (
                     _fold(fk.target_table) == _fold(table.name)
@@ -60,7 +66,7 @@ def _describe(catalog: SQLiteCatalog, table: SQLiteObject, stable: bool) -> Tabl
                     and fk.target_columns
                     and any(_fold(name) != _fold(key) for name in fk.target_columns)
                 ):
-                    reason = "Updating this table could change other records."
+                    reason = _CASCADE
     return TableAccess(table.name, stable, key, reason)
 
 
