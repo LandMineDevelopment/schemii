@@ -10,7 +10,6 @@ import re
 from time import time
 from typing import TYPE_CHECKING
 
-from schemii.common.api.errors import ApiProblem
 from schemii.common.connections.models import SCHEMII_CONNECTION_OWNER_ID, is_working_id
 from schemii.common.connections.store import ConnectionNotFoundError
 
@@ -269,6 +268,8 @@ def _next_attempt(previous, now):
     if not previous or previous["expires_at"] <= now:
         return dict(attempts=1, expires_at=now + 900)
     if previous["attempts"] >= 10:
+        from schemii.common.api.errors import ApiProblem
+
         raise ApiProblem(
             429,
             "sign_in_rate_limited",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -48,7 +48,7 @@ _FUNCTIONS = policy._FUNCTIONS[policy.Scope.READ] | {
 _LIMITS = {**policy._LIMITS, "TRIGGER_DEPTH": 8, "VARIABLE_NUMBER": 0}
 
 
-def _configure(db: sqlite3.Connection) -> frozenset[str]:
+def _configure(db: sqlite3.Connection, *, file_temp: bool) -> frozenset[str]:
     import sqlite3
 
     for name, limit in _LIMITS.items():
@@ -78,7 +78,7 @@ def _configure(db: sqlite3.Connection) -> frozenset[str]:
     for pragma, value in (
         ("trusted_schema", 0),
         ("foreign_keys", 1),
-        ("temp_store", 2),
+        ("temp_store", 1 if file_temp else 2),
         ("automatic_index", 0),
         ("main.page_size", 4096),
         ("main.max_page_count", 2048),
@@ -99,7 +99,7 @@ def _configure(db: sqlite3.Connection) -> frozenset[str]:
 
 
 class _Scratch:
-    def __init__(self, db: sqlite3.Connection, budget: ReadBudget):
+    def __init__(self, db: sqlite3.Connection, budget: ReadBudget, *, file_temp: bool):
         self._db = db
         self._budget = budget
         self._steps = 0
@@ -111,7 +111,7 @@ class _Scratch:
         self.ordinal: int | None = None
         self._created = False
         self._reason = "sqlite_unavailable"
-        self.modules = _configure(db)
+        self.modules = _configure(db, file_temp=file_temp)
         db.set_progress_handler(self._progress, 1)
         db.set_authorizer(self._authorize)
 
@@ -300,22 +300,28 @@ class _Scratch:
 
 
 @contextmanager
-def _scratch(budget: ReadBudget) -> Iterator[_Scratch]:
+def _scratch(
+    budget: ReadBudget, owner_memory: sqlite3.Connection | None = None
+) -> Iterator[_Scratch]:
     import sqlite3
 
     if sqlite3.sqlite_version_info < (3, 37, 0) or not sqlite3.threadsafety:
         raise DefinitionError("sqlite_unavailable")
     with (
         admit(budget, "sqlite-design", ":memory:"),
-        closing(
+        nullcontext(owner_memory)
+        if owner_memory is not None
+        else closing(
             sqlite3.connect(
                 ":memory:", isolation_level=None, timeout=0, cached_statements=0
             )
         ) as db,
-        budget.cancel.attach(db.interrupt),
+        nullcontext()
+        if owner_memory is not None
+        else budget.cancel.attach(db.interrupt),
     ):
         budget.check()
-        scratch = _Scratch(db, budget)
+        scratch = _Scratch(db, budget, file_temp=owner_memory is not None)
         try:
             scratch.verify_controls()
             yield scratch

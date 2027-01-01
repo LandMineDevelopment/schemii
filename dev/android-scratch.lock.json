@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "abi": 1,
+  "host": {
+    "repository": "LandMineDevelopment/android-shell-app",
+    "commit": "452f1b7e46325f034770f40bffe03dc91535b082",
+    "sha256": {
+      "sqlite_owner/arena.py": "b6e63ccd5080ccd8923cffd9fb8b83cb1b7ddbe6dca4fda2d3e57c5272c97144",
+      "sqlite_owner/native/arena.h": "7a38aaa068fb40c7a7186c6ca83fd3e79ef581178306369f8a74c85f73d342b5",
+      "sqlite_owner/native/arena.c": "4d1c2ddd26f6b2776a2f469efe25f2d65922e456ab6486f95a40e34db4ac9171"
+    }
+  },
+  "sqliteSourceId": "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56alt1",
+  "initializer": "PyInit__schemii_vfs",
+  "module": "_schemii_vfs"
+}

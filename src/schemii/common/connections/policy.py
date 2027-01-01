@@ -6,8 +6,6 @@ from dataclasses import dataclass
 import ipaddress
 from typing import Protocol, cast
 
-from psycopg.conninfo import conninfo_to_dict
-
 from .models import PostgresConnectionMetadata, ResolvedPostgresConnection
 
 
@@ -117,6 +115,8 @@ class MetadataControlPlaneTargetPolicy:
         host_aliases: tuple[str, ...] = (),
         endpoint_aliases: tuple[tuple[str, int], ...] = (),
     ) -> "MetadataControlPlaneTargetPolicy":
+        from psycopg.conninfo import conninfo_to_dict
+
         # Without keyword overrides, libpq's parsed values are decoded strings.
         values = cast(dict[str, str], conninfo_to_dict(dsn))
         database = values.get("dbname") or values.get("user")

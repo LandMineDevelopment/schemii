@@ -17,7 +17,7 @@ from schemii.common.backends import TargetOperation as Op
 from schemii.common.backends.placement import Locality
 from schemii.common.metadata.database import transaction_active
 
-from .handoff import Action
+from .action import Action
 from .models import SCHEMII_CONNECTION_OWNER_ID
 from .operations import FILE_WRITES, OperationPlacement
 

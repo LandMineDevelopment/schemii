@@ -53,6 +53,118 @@ installation state independently of the stream.
   A timed-out mutation is uncertain. Never replay it. A timed-out lease
   transition invalidates the channel.
 
+## Owner build inputs and local entry
+
+Use [the build lock](../dev/android-owner.lock.json) with the named
+android-shell-app commit. Verify each artifact's SHA-256 **before** unpacking.
+The pure wheels supply Python sources. Build the two source archives with
+the phone toolchain. Neither Linux wheels nor workstation shared objects
+are Android inputs. Keep installation and compilation outside the APK.
+
+Generate the import inventory on a clean CPython 3.14 build host. Stage the
+eight pinned phone files and the three inputs from the separate
+[scratch lock](../dev/android-scratch.lock.json) under their relative paths
+in a private directory. The base package and protocol lock stays unchanged.
+Use a separate target directory containing exactly the locked distributions
+built for this host, including the C implementation of Psycopg.
+
+```sh
+python -ISB src/schemii/common/sqlite/android/build_graph.py "$PHONE_SOURCES" "$HOST_SITE" > owner-graph.json
+```
+
+The inventory separates the interpreter and build tool from bootstrap, phone
+control, SQLite reads and authority. It includes first-loaded modules, source
+hashes and native modules observed on this host. It does not prove the Android
+link map or cover future lazy imports. Repeat it for changed inputs. The build
+tool checks host sources, versions and import boundaries. The packager must
+also authenticate the archives, final binaries and paired release.
+
+- Freeze Python packages into isolated CPython with no site, writable imports
+  or bytecode writes. Install only the built-in and frozen importers, in that
+  order, and leave `sys.path` empty. Set `PSYCOPG_IMPL=c` before initialization.
+  Register the lock's dotted module names and initializers with
+  [PyImport_AppendInittab](https://docs.python.org/3.14/c-api/import.html#c.PyImport_AppendInittab)
+  and supply the appropriate built-in standard library modules. Include
+  ASCII, UTF-8, the inventory timestamp parser and the target's sysconfig
+  data. Android ctypes needs the matching libpython in the same namespace.
+  Do not copy Linux sysconfig or assume the host extension list is portable.
+- Link both Psycopg modules against the same packaged libpq. Record its actual
+  TLS libraries, the host's libffi dependency and all remaining transitive
+  native dependencies. The existing phone file primitives use `_ctypes`.
+  No SQLite probe or driver may use ctypes. Link `_sqlite3` and the scratch
+  VFS to **one** SQLite image. Require deserialize. Web routes, the app's
+  credential vault and the Python cryptography distribution are outside this
+  import set. The owner still redeems permits with its own restricted login.
+- The signed host must verify its client, CPython build, SOABI, ABI, native
+  initializers, release digest and SQLite linkage before Python runs. Call
+  [`schemii.common.sqlite.android.executor.attach(channel, boot, host)`](../src/schemii/common/sqlite/android/executor.py)
+  with the local connected socket, verified `Bootstrap` and one `sqlite_ipc.host.Host`.
+  The call takes ownership of the socket. Retain the returned control and
+  invoke `serve()` once. On withdrawal call `invalidate()` and wait for service
+  exit and confirmed cleanup. Never recycle a failed attachment or its epoch.
+- This pairing advertises **no data operations**. Its startup probes check
+  strict model decoding, an exact integer, deserialize availability and
+  libpq parsing without opening files or logging in. Before product reads,
+  prove these checks before unlock on the signed device, restricted redemption
+  against disposable metadata, and actual native cleanup with the slice 6 VFS.
+  Bind the final build inputs and outputs to both releases. A host graph or
+  a successful HELLO alone cannot qualify the provider.
+
+## Read-only VFS qualification
+
+The bridge builds [binding.c](../src/schemii/common/sqlite/android/native/binding.c)
+and [module.c](../src/schemii/common/sqlite/android/native/module.c) as C11.
+Include the paired `arena.h`, SQLite and CPython headers. Link directly to
+`libschemii_scratch.so` and the same private SQLite image as `_sqlite3`.
+Register `_schemii_vfs` with `PyInit__schemii_vfs` before initializing CPython.
+The graph records source digests separately from the observed host modules.
+Keep `native/qualification` entirely outside the APK.
+
+1. After acquiring the installation lock and before admitting workers, call
+   `schemii_vfs_register_v1(locked_home_fd, driver_sqlite3_vfs_register)`.
+   Pass the registrar from the actual driver linkage. Require `SQLITE_OK`.
+   The default VFS remains unchanged. The host retains all anchors and supplies
+   the scratch adapter around its already loaded image.
+2. A trusted worker calls `vfs.working_read` with the retained READ scope after
+   redemption. Keep the worker on one thread through cursor and connection
+   close. The path comes from the verified directory. The VFS accepts only
+   the fixed private read URI, verifies the database anchor around the Unix
+   open, delegates shared locking and refuses sidecars. The operation uses
+   one host reservation or one zero-size scope. The memory-only main database
+   for `vfs.validate_design` keeps the existing 2,048-page ceiling. Both
+   openings use file-backed TEMP with no SQLite worker threads.
+3. Interrupt through the operation's cancellation object. Discard results on
+   a failed check and revalidate delivery separately. Treat `UnconfirmedClose`
+   as a failed worker even after its thread exits. Before SQLite closes, the
+   binding blocks new operations and checks the disk or memory witness. New
+   reads receive `snapshot_busy` until all overlapping closes finish. A missing
+   witness or deferred close permanently fences the pool.
+   After successful host drain call `schemii_vfs_stop_v1()` before
+   releasing physical custody. A nonzero result forbids release or reuse.
+
+For a Linux-only qualification, use a private build directory, matching
+CPython 3.14 development files, the staged phone inputs and an SDK containing
+the pinned SQLite header and shared libraries. Run from the checkout root
+with the project Python dependencies. Use the same SDK for the Python driver.
+The test executable registers the binding as a built-in and the fixture
+substitutes disposable directories for device custody.
+
+```sh
+native=src/schemii/common/sqlite/android/native
+cc -std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden -pthread \
+  -I"$SDK/include" -I"$PHONE_SOURCES/sqlite_owner/native" -I"$native" \
+  $(python3.14-config --includes) "$native/binding.c" "$native/module.c" \
+  "$native/qualification/probe.c" -L"$SDK/lib" -lschemii_scratch -lsqlite3 \
+  $(python3.14-config --embed --ldflags) -o "$BUILD/probe"
+LD_LIBRARY_PATH="$SDK/lib" PYTHONPATH="$PWD/src:$PHONE_SOURCES:$HOST_SITE" \
+  "$BUILD/probe" -B "$native/qualification/verify.py"
+```
+
+The fixture checks the process lock from a separate interpreter, actual
+TEMP and sorter use including after deserialize, quota refusal and recovery,
+withdrawal, cancellation, file-free validation and deferred close. It does
+not qualify a device, select the web service provider or authorize reads.
+
 ## Private authority
 
 Installation controls require the authenticated host lease. For each data request
