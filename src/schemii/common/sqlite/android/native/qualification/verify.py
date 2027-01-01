@@ -355,6 +355,9 @@ if __name__ == "__main__":
         )
         with case.assertRaises(UnconfirmedClose), ctx as connection:
             leaked = connection.execute("SELECT 1 UNION ALL SELECT 2")
+        # stop() also seals admission. Prove failure alone did so first.
+        with ThreadPoolExecutor(1) as workers, case.assertRaises(RuntimeError):
+            workers.submit(native.begin, 0).result(timeout=2)
         case.assertEqual(fixture.stop(), sqlite3.SQLITE_BUSY)
         if sys.argv[2] == "disk":
             with case.assertRaises(ipc.Refused):

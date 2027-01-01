@@ -51,6 +51,15 @@ int owner_begin(scratch_op *token) {
     return rc;
 }
 
+void owner_fence(void) {
+    /* Cleanup failed. Keep the operation live and require process retirement,
+     * even if a deferred SQLite close eventually releases its last handle. */
+    pthread_mutex_lock(&lifecycle);
+    accepting = 0;
+    op.failed = SQLITE_IOERR_CLOSE;
+    pthread_mutex_unlock(&lifecycle);
+}
+
 int owner_finish(void) {
     if (!op.token || op.live || op.failed)
         return SQLITE_BUSY;

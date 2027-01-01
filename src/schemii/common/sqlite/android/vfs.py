@@ -176,6 +176,7 @@ def _connection(
             if binding.finish() != sqlite3.SQLITE_OK:
                 raise UnconfirmedClose
         except BaseException:
+            binding.fence()
             raise UnconfirmedClose from None
         budget.check()
         if status == getattr(sqlite3, "SQLITE_FULL"):

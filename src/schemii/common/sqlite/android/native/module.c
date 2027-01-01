@@ -53,10 +53,20 @@ static PyObject *finish(PyObject *self, PyObject *args) {
     return PyLong_FromLong(owner_finish());
 }
 
-static PyMethodDef methods[] = {
-    {"begin", begin, METH_O, NULL},        {"bind_read", bind_read, METH_VARARGS, NULL},
-    {"cancel", cancel, METH_O, NULL},      {"status", status, METH_NOARGS, NULL},
-    {"finish", finish, METH_NOARGS, NULL}, {NULL, NULL, 0, NULL}};
+static PyObject *fence(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    owner_fence();
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef methods[] = {{"begin", begin, METH_O, NULL},
+                                {"bind_read", bind_read, METH_VARARGS, NULL},
+                                {"cancel", cancel, METH_O, NULL},
+                                {"status", status, METH_NOARGS, NULL},
+                                {"finish", finish, METH_NOARGS, NULL},
+                                {"fence", fence, METH_NOARGS, NULL},
+                                {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, .m_name = "_schemii_vfs", .m_size = -1,
                                     .m_methods = methods};

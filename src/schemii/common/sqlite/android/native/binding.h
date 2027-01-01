@@ -12,5 +12,6 @@ int owner_begin(scratch_op *token);
 int owner_bind(int directory, int database);
 int owner_status(void);
 int owner_finish(void);
+void owner_fence(void);
 
 #endif
