@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from schemii.common.backends.budgets import ReadBudget
 from schemii.common.backends.design import DefinitionError
@@ -21,6 +22,10 @@ from ..tokens import definition_tokens, identifier
 
 from .definitions import SQLiteDefinition
 from .scratch import _Scratch, _scratch
+
+
+if TYPE_CHECKING:
+    import sqlite3
 
 
 _MAX_VIEW_EXPANSIONS = 64
@@ -261,13 +266,22 @@ def validate_sqlite_definitions(
     definitions: tuple[SQLiteDefinition, ...], *, budget: ReadBudget | None = None
 ) -> SQLiteCatalog:
     """Return fresh native evidence or a fixed, source-free design error."""
+    return _validate(definitions, budget=budget, owner_memory=None)
+
+
+def _validate(
+    definitions: tuple[SQLiteDefinition, ...],
+    *,
+    budget: ReadBudget | None,
+    owner_memory: sqlite3.Connection | None,
+) -> SQLiteCatalog:
     try:
         deadline = monotonic() + QUERY_SECONDS
         if budget is not None:
             budget.check()
             deadline = min(deadline, budget.deadline)
         bounded = ReadBudget.start(deadline, budget.cancel if budget else None)
-        with _scratch(bounded) as db:
+        with _scratch(bounded, owner_memory) as db:
             triggers = _prepare(definitions, db)
             for item in definitions:
                 db.create(item)

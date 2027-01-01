@@ -62,7 +62,9 @@ the phone toolchain. Neither Linux wheels nor workstation shared objects
 are Android inputs. Keep installation and compilation outside the APK.
 
 Generate the import inventory on a clean CPython 3.14 build host. Stage the
-eight pinned phone files under their package names in a private directory.
+eight pinned phone files and the three inputs from the separate
+[scratch lock](../dev/android-scratch.lock.json) under their relative paths
+in a private directory. The base package and protocol lock stays unchanged.
 Use a separate target directory containing exactly the locked distributions
 built for this host, including the C implementation of Psycopg.
 
@@ -107,6 +109,58 @@ also authenticate the archives, final binaries and paired release.
   against disposable metadata, and actual native cleanup with the slice 6 VFS.
   Bind the final build inputs and outputs to both releases. A host graph or
   a successful HELLO alone cannot qualify the provider.
+
+## Read-only VFS qualification
+
+The bridge builds [binding.c](../src/schemii/common/sqlite/android/native/binding.c)
+and [module.c](../src/schemii/common/sqlite/android/native/module.c) as C11.
+Include the paired `arena.h`, SQLite and CPython headers. Link directly to
+`libschemii_scratch.so` and the same private SQLite image as `_sqlite3`.
+Register `_schemii_vfs` with `PyInit__schemii_vfs` before initializing CPython.
+The graph records source digests separately from the observed host modules.
+Keep `native/qualification` entirely outside the APK.
+
+1. After acquiring the installation lock and before admitting workers, call
+   `schemii_vfs_register_v1(locked_home_fd, driver_sqlite3_vfs_register)`.
+   Pass the registrar from the actual driver linkage. Require `SQLITE_OK`.
+   The default VFS remains unchanged. The host retains all anchors and supplies
+   the scratch adapter around its already loaded image.
+2. A trusted worker calls `vfs.working_read` with the retained READ scope after
+   redemption. Keep the worker on one thread through cursor and connection
+   close. The path comes from the verified directory. The VFS accepts only
+   the fixed private read URI, verifies the database anchor around the Unix
+   open, delegates shared locking and refuses sidecars. The operation uses
+   one host reservation or one zero-size scope. The memory-only main database
+   for `vfs.validate_design` keeps the existing 2,048-page ceiling. Both
+   openings use file-backed TEMP with no SQLite worker threads.
+3. Interrupt through the operation's cancellation object. Discard results on
+   a failed check and revalidate delivery separately. Treat `UnconfirmedClose`
+   as a failed worker even after its thread exits. A deferred close fences
+   the pool. After successful host drain call `schemii_vfs_stop_v1()` before
+   releasing physical custody. A nonzero result forbids release or reuse.
+
+For a Linux-only qualification, use a private build directory, matching
+CPython 3.14 development files, the staged phone inputs and an SDK containing
+the pinned SQLite header and shared libraries. Run from the checkout root
+with the project Python dependencies. Use the same SDK for the Python driver.
+The test executable registers the binding as a built-in and the fixture
+substitutes disposable directories for device custody.
+
+```sh
+native=src/schemii/common/sqlite/android/native
+cc -std=c11 -O2 -Wall -Wextra -Werror -fvisibility=hidden -pthread \
+  -I"$SDK/include" -I"$PHONE_SOURCES/sqlite_owner/native" -I"$native" \
+  $(python3.14-config --includes) "$native/binding.c" "$native/module.c" \
+  "$native/qualification/probe.c" -L"$SDK/lib" -lschemii_scratch -lsqlite3 \
+  $(python3.14-config --embed --ldflags) -o "$BUILD/probe"
+LD_LIBRARY_PATH="$SDK/lib" PYTHONPATH="$PWD/src:$PHONE_SOURCES:$HOST_SITE" \
+  "$BUILD/probe" -B "$native/qualification/verify.py"
+```
+
+The fixture checks the process lock from a separate interpreter, actual
+TEMP and sorter use including after deserialize, quota refusal and recovery,
+withdrawal, cancellation, file-free validation and deferred close. It does
+not qualify a device, select the web service provider or authorize reads.
 
 ## Private authority
 

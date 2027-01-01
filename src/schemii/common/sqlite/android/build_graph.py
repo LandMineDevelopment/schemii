@@ -11,6 +11,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[5]
 LOCK = ROOT / "dev/android-owner.lock.json"
+SCRATCH = ROOT / "dev/android-scratch.lock.json"
+NATIVE = Path(__file__).resolve().parent / "native"
 
 
 def digest(path: Path) -> str:
@@ -34,6 +36,8 @@ def graph(host: Path, site: Path) -> dict:
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         raise ValueError("Run with python -ISB")
     lock = json.loads(LOCK.read_bytes())
+    scratch = json.loads(SCRATCH.read_bytes())
+    lock["host"]["sha256"].update(scratch["host"]["sha256"])
     check_inputs(host, site, lock)
     os.environ["PSYCOPG_IMPL"] = "c"
     sys.path.extend(map(str, (ROOT / "src", host, site)))
@@ -104,6 +108,8 @@ def graph(host: Path, site: Path) -> dict:
     record("hostControl")
     executor._read_probe()
     import_module("schemii.common.sqlite.adapter")
+    import_module("schemii.common.sqlite.android.vfs")
+    import_module("sqlite_owner.arena")
     record("read")
     if any(name.startswith("psycopg") for name in sys.modules):
         raise ValueError("Read path loaded the metadata driver")
@@ -117,6 +123,11 @@ def graph(host: Path, site: Path) -> dict:
         "scope": "build-host cold imports only",
         "python": sys.version.split()[0],
         "lockSha256": digest(LOCK),
+        "scratchLockSha256": digest(SCRATCH),
+        "bindingSha256": {
+            str(NATIVE.relative_to(ROOT) / name): digest(NATIVE / name)
+            for name in ("binding.c", "binding.h", "module.c")
+        },
         "firstLoaded": modules,
         "sourceSha256": sources,
         "hostExtensions": sorted(native),
