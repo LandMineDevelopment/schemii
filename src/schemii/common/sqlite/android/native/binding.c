@@ -18,7 +18,7 @@
 
 typedef struct {
     scratch_op token;
-    int owns_token, bound, opened, live, failed, directory, database;
+    int owns_token, bound, opened, live, closing, failed, directory, database;
     char path[PATH_MAX];
 } Operation;
 
@@ -27,7 +27,7 @@ static _Thread_local Operation op;
  * Calls into scratch never call back into this lifecycle lock. */
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static int accepting;
-static unsigned active;
+static unsigned active, closing;
 static sqlite3_vfs binding;
 static sqlite3_vfs *driver;
 
@@ -41,6 +41,10 @@ int owner_begin(scratch_op *token) {
         pthread_mutex_unlock(&lifecycle);
         return SQLITE_BUSY;
     }
+    if (closing) {
+        pthread_mutex_unlock(&lifecycle);
+        return SQLITE_LOCKED;
+    }
     int own = *token == 0;
     int rc = own ? scratch_begin_v1(0, token) : scratch_status_v1(*token);
     if (rc == SQLITE_OK) {
@@ -49,6 +53,19 @@ int owner_begin(scratch_op *token) {
     }
     pthread_mutex_unlock(&lifecycle);
     return rc;
+}
+
+/* sqlite3_close_v2 can release the GIL and return with statements still
+ * alive. Stop admission until every overlapping close has been witnessed.
+ * Never hold the mutex across SQLite or a Python callback. */
+int owner_prepare_close(void) {
+    if (!op.token || op.closing)
+        return SQLITE_MISUSE;
+    pthread_mutex_lock(&lifecycle);
+    op.closing = 1;
+    ++closing;
+    pthread_mutex_unlock(&lifecycle);
+    return op.bound && !op.live ? SQLITE_IOERR_CLOSE : SQLITE_OK;
 }
 
 void owner_fence(void) {
@@ -65,8 +82,10 @@ int owner_finish(void) {
         return SQLITE_BUSY;
     int rc = op.owns_token ? scratch_end_v1(op.token) : SQLITE_OK;
     if (rc == SQLITE_OK) {
-        op = (Operation){0};
         pthread_mutex_lock(&lifecycle);
+        if (op.closing)
+            --closing;
+        op = (Operation){0};
         --active;
         pthread_mutex_unlock(&lifecycle);
     }

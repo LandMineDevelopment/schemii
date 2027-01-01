@@ -128,7 +128,10 @@ def working_read(
 def _connection(
     binding: Any, charge: Any, anchors: Any, budget: ReadBudget
 ) -> Iterator[sqlite3.Connection]:
-    token = binding.begin(charge.token if charge is not None else 0)
+    try:
+        token = binding.begin(charge.token if charge is not None else 0)
+    except BlockingIOError:
+        raise SnapshotReadError("snapshot_busy") from None
     db = None
     marker = None
     try:
@@ -166,6 +169,12 @@ def _connection(
         try:
             if db is not None:
                 try:
+                    # Confirm the close witness is armed before SQLite can
+                    # release the GIL. Only finish() can reopen admission.
+                    if binding.prepare_close() != sqlite3.SQLITE_OK:
+                        raise UnconfirmedClose
+                    if anchors is None and (marker is None or marker() is None):
+                        raise UnconfirmedClose
                     if db.in_transaction:
                         _rollback(db)
                 finally:

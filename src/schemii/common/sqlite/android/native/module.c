@@ -17,6 +17,8 @@ static PyObject *begin(PyObject *self, PyObject *arg) {
     if (!token_arg(arg, &token))
         return NULL;
     int rc = owner_begin(&token);
+    if (rc == SQLITE_LOCKED)
+        return PyErr_Format(PyExc_BlockingIOError, "Owner close in progress");
     if (rc != SQLITE_OK)
         return PyErr_Format(PyExc_RuntimeError, "Owner scope refused (%d)", rc);
     PyObject *result = PyLong_FromUnsignedLongLong(token);
@@ -47,6 +49,12 @@ static PyObject *status(PyObject *self, PyObject *args) {
     return PyLong_FromLong(owner_status());
 }
 
+static PyObject *prepare_close(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyLong_FromLong(owner_prepare_close());
+}
+
 static PyObject *finish(PyObject *self, PyObject *args) {
     (void)self;
     (void)args;
@@ -64,6 +72,7 @@ static PyMethodDef methods[] = {{"begin", begin, METH_O, NULL},
                                 {"bind_read", bind_read, METH_VARARGS, NULL},
                                 {"cancel", cancel, METH_O, NULL},
                                 {"status", status, METH_NOARGS, NULL},
+                                {"prepare_close", prepare_close, METH_NOARGS, NULL},
                                 {"finish", finish, METH_NOARGS, NULL},
                                 {"fence", fence, METH_NOARGS, NULL},
                                 {NULL, NULL, 0, NULL}};

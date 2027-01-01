@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import ctypes
 import fcntl
+from functools import partial
 import os
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase, main
+from unittest.mock import patch
 
 from importlib import import_module
 
@@ -44,6 +46,17 @@ SORT = """
 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
 SELECT i, zeroblob(2048) FROM n ORDER BY i DESC
 """
+
+
+def try_begin():
+    """Run on a different thread so the current worker's token cannot mask admission."""
+    try:
+        native.begin(0)
+    except (BlockingIOError, RuntimeError):
+        return False
+    if native.finish() != sqlite3.SQLITE_OK:
+        raise AssertionError("failed to release sibling scope")
+    return True
 
 
 class OwnerTests(TestCase):
@@ -157,8 +170,45 @@ class OwnerTests(TestCase):
             with self.assertRaises(RuntimeError):
                 workers.submit(native.begin, 0).result(timeout=2)
 
+    def test_overlapping_clean_closes(self):
+        inside, resume = Event(), Event()
+
+        class PausedClose(sqlite3.Connection):
+            def close(self):
+                inside.set()
+                try:
+                    if not resume.wait(3):
+                        raise AssertionError("close was never released")
+                finally:
+                    super().close()
+
+        def sibling():
+            with self.read():
+                pass
+
+        with ThreadPoolExecutor(1) as workers:
+            try:
+                with (
+                    self.read(),
+                    patch.object(
+                        sqlite3,
+                        "connect",
+                        partial(sqlite3.connect, factory=PausedClose),
+                    ),
+                ):
+                    closing_peer = workers.submit(sibling)
+                    self.assertTrue(inside.wait(2))
+                # The first close completed while the other is still in progress.
+                with self.assertRaises(SnapshotReadError) as busy, self.read():
+                    self.fail("admitted while a peer was still closing")
+                self.assertEqual(busy.exception.code, "snapshot_busy")
+            finally:
+                resume.set()
+            closing_peer.result(timeout=2)
+            self.assertTrue(try_begin())
+
     def test_unfinished(self):
-        for kind in ("disk", "memory"):
+        for kind in ("disk", "memory", "disarmed"):
             subprocess.run(
                 [sys.executable, "-B", __file__, "--defer", kind], check=True, timeout=5
             )
@@ -353,11 +403,30 @@ if __name__ == "__main__":
             if sys.argv[2] == "disk"
             else _connection(native, None, None, ReadBudget.start())
         )
-        with case.assertRaises(UnconfirmedClose), ctx as connection:
-            leaked = connection.execute("SELECT 1 UNION ALL SELECT 2")
-        # stop() also seals admission. Prove failure alone did so first.
-        with ThreadPoolExecutor(1) as workers, case.assertRaises(RuntimeError):
-            workers.submit(native.begin, 0).result(timeout=2)
+        attempts = []
+
+        class Overlap(sqlite3.Connection):
+            def close(self):
+                # Give a real sibling a deterministic turn inside close(),
+                # on both sides of sqlite3_close_v2, before the caller resumes.
+                attempts.append(workers.submit(try_begin).result(timeout=2))
+                super().close()
+                attempts.append(workers.submit(try_begin).result(timeout=2))
+
+        with (
+            ThreadPoolExecutor(1) as workers,
+            patch.object(sqlite3, "connect", partial(sqlite3.connect, factory=Overlap)),
+        ):
+            with case.assertRaises(UnconfirmedClose), ctx as connection:
+                if sys.argv[2] == "disarmed":
+                    # A witness lost before close cannot prove finalization.
+                    connection.create_function("_schemii_close_witness", 0, None)
+                else:
+                    leaked = connection.execute("SELECT 1 UNION ALL SELECT 2")
+            case.assertEqual(attempts, [False, False])
+            # stop() also seals admission. Check the permanent fence first.
+            with case.assertRaises(RuntimeError):
+                workers.submit(native.begin, 0).result(timeout=2)
         case.assertEqual(fixture.stop(), sqlite3.SQLITE_BUSY)
         if sys.argv[2] == "disk":
             with case.assertRaises(ipc.Refused):

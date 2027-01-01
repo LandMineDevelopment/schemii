@@ -178,13 +178,16 @@ def _parse(raw: bytes) -> list[tuple[SnapshotInfo, str]]:
 def _directory(root: Path) -> Iterator[tuple[int, _Stamp]]:
     # Never resolve an operator path through a symlink, even in a parent.
     try:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open("/", flags)
+        # Android ancestors can be searchable without being listable. Only
+        # the final registry needs read permission for the inventory scan.
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW
+        search = flags | os.O_PATH
+        fd = os.open("/", search)
         try:
-            for part in root.parts[1:]:
-                child = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = child
+            for index, part in enumerate(root.parts[1:], start=1):
+                mode = flags | os.O_RDONLY if index == len(root.parts) - 1 else search
+                previous, fd = fd, os.open(part, mode, dir_fd=fd)
+                os.close(previous)
             info = os.fstat(fd)
             if stat.S_IMODE(info.st_mode) not in (0o500, 0o550):
                 raise SnapshotError("snapshot_unavailable")

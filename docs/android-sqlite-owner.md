@@ -135,8 +135,11 @@ Keep `native/qualification` entirely outside the APK.
    openings use file-backed TEMP with no SQLite worker threads.
 3. Interrupt through the operation's cancellation object. Discard results on
    a failed check and revalidate delivery separately. Treat `UnconfirmedClose`
-   as a failed worker even after its thread exits. A deferred close fences
-   the pool. After successful host drain call `schemii_vfs_stop_v1()` before
+   as a failed worker even after its thread exits. Before SQLite closes, the
+   binding blocks new operations and checks the disk or memory witness. New
+   reads receive `snapshot_busy` until all overlapping closes finish. A missing
+   witness or deferred close permanently fences the pool.
+   After successful host drain call `schemii_vfs_stop_v1()` before
    releasing physical custody. A nonzero result forbids release or reuse.
 
 For a Linux-only qualification, use a private build directory, matching
